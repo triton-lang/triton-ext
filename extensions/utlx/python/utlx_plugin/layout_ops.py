@@ -376,11 +376,11 @@ class swizzled_layout:
 
 # --- AMD buffer ops --------------------------------------------------------
 #
-# Plain tl.load/tl.store against base+offsets. Triton's AMD backend already
-# rewrites these into amdgpu.buffer_load/buffer_store in
-# add_convert_to_buffer_ops (gated on knobs.amd.use_buffer_ops), so naming them
-# explicitly buys nothing over letting the backend do it -- and this way they
-# work unchanged on non-AMD targets.
+# On AMD, with laid-out offsets, the amdg buffer ops themselves (amd_ops).
+# Otherwise a tl.load/tl.store of base+offsets, so they work unchanged on
+# non-AMD targets; on AMD the utlx_lower_buffer_accesses pass makes those
+# buffer ops after the stock add_convert_to_buffer_ops, which does not convert
+# all of them.
 
 _TRITON_3_9 = triton_at_least(3, 9)
 
@@ -452,14 +452,14 @@ def buffer_load(base,
     ``base + offsets``, with ``contiguity`` as axis-analysis hints.
     """
     from ._compat import checked_handle
-    from .amd_ops import (_buffer_operands, _check_contiguity,
-                          _native_buffer_ops, _set_cache_policy, _trusted_ptrs,
-                          _verify_buffer_ops)
+    from .amd_ops import (_buffer_access_ptrs, _buffer_operands,
+                          _check_contiguity, _native_buffer_ops,
+                          _set_cache_policy, _verify_buffer_ops)
     _verify_buffer_ops(base, offsets, _uw(mask), _uw(other))
     _check_contiguity(contiguity)
     if not _native_buffer_ops(_semantic, offsets, cache):
-        return _load_keeping_layout(_trusted_ptrs(_semantic, base, offsets,
-                                                  contiguity),
+        return _load_keeping_layout(_buffer_access_ptrs(
+            _semantic, base, offsets, contiguity),
                                     mask,
                                     other,
                                     cache,
@@ -489,13 +489,14 @@ def buffer_store(value,
     As :func:`buffer_load`: amdg.buffer_store for laid-out offsets on AMD,
     otherwise, or with a cache modifier, a store to ``base + offsets``.
     """
-    from .amd_ops import (_buffer_operands, _check_contiguity, _like_offsets,
-                          _native_buffer_ops, _trusted_ptrs,
+    from .amd_ops import (_buffer_access_ptrs, _buffer_operands,
+                          _check_contiguity, _like_offsets, _native_buffer_ops,
                           _verify_buffer_ops)
     _verify_buffer_ops(base, offsets, _uw(mask))
     _check_contiguity(contiguity)
     if not _native_buffer_ops(_semantic, offsets, cache, has_result=False):
-        return tlang.store(_trusted_ptrs(_semantic, base, offsets, contiguity),
+        return tlang.store(_buffer_access_ptrs(_semantic, base, offsets,
+                                               contiguity),
                            value,
                            mask=mask,
                            cache_modifier=cache,

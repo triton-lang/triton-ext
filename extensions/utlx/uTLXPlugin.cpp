@@ -1009,6 +1009,24 @@ static void registerRestoreBufferOpBasesPassFn() {
   utlx::registerRestoreBufferOpBasesPass();
 }
 
+static void addMarkBufferAccessesPass(mlir::PassManager *pm,
+                                      const std::vector<std::string> &) {
+  pm->addPass(utlx::createMarkBufferAccessesPass());
+}
+
+static void registerMarkBufferAccessesPassFn() {
+  utlx::registerMarkBufferAccessesPass();
+}
+
+static void addLowerBufferAccessesPass(mlir::PassManager *pm,
+                                       const std::vector<std::string> &) {
+  pm->addPass(utlx::createLowerBufferAccessesPass());
+}
+
+static void registerLowerBufferAccessesPassFn() {
+  utlx::registerLowerBufferAccessesPass();
+}
+
 // --- Ported AMD passes ---
 // NOTE: AMD barrier passes are disabled until triton-tlx-core-changes patch
 // is applied. Uncomment when patched triton is available:
@@ -1085,6 +1103,10 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
        addHideBufferOpBasesPass, registerHideBufferOpBasesPassFn},
       {"utlx_restore_buffer_op_bases", TRITON_EXT_VERSION,
        addRestoreBufferOpBasesPass, registerRestoreBufferOpBasesPassFn},
+      {"utlx_mark_buffer_accesses", TRITON_EXT_VERSION,
+       addMarkBufferAccessesPass, registerMarkBufferAccessesPassFn},
+      {"utlx_lower_buffer_accesses", TRITON_EXT_VERSION,
+       addLowerBufferAccessesPass, registerLowerBufferAccessesPassFn},
       // Ported AMD passes (disabled until patched triton is available)
       // {"utlx_amd_lower_barrier_ops", TRITON_EXT_VERSION,
       //  addAMDLowerBarrierOpsPass, registerAMDLowerBarrierOpsPassFn},

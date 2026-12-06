@@ -164,6 +164,9 @@ def inspect_stages_hook(self=None,
                     str(warp_size),
                     str(options.num_ctas)
                 ])
+            # uTLX: find the tt.load / tt.store of tlx.buffer_load /
+            # buffer_store (see utlx_lower_buffer_accesses below).
+            passes.plugin.utlx_mark_buffer_accesses(pm, [])
             pm.run(mod, 'make_ttgir_early')
 
             # Phase 2: AMD TTGIR pipeline with uTLX layout pass
@@ -236,6 +239,9 @@ def inspect_stages_hook(self=None,
             # uTLX: the layout passes are done; put tlx.buffer_* ops back in
             # the layout their contiguity was promised for.
             passes.plugin.utlx_keep_buffer_op_layout(pm, [])
+            # uTLX: again, for the accesses a pass above rebuilt (e.g.
+            # OptimizeEpilogue's stores).
+            passes.plugin.utlx_mark_buffer_accesses(pm, [])
             if knobs.amd.use_buffer_ops:
                 # uTLX: stock CanonicalizePointers cannot rewrite the buffer
                 # ops tlx.buffer_load and friends create; keep their bases out
@@ -250,9 +256,16 @@ def inspect_stages_hook(self=None,
                     knobs.amd.use_buffer_atomics,
                     knobs.amd.buffer_ops_analyze_small_tensor_range,
                 )
-                # uTLX: likewise for the vector width buffer_loads record.
+                # uTLX: tlx.buffer_load / buffer_store accesses the stock pass
+                # left (pointer behind a layout conversion, offsets it cannot
+                # bound) become buffer ops too, as on the fork.
+                passes.plugin.utlx_lower_buffer_accesses(pm, [])
+                # uTLX: gfx942/gfx950 vector loads need no base alignment;
+                # raise the vector width buffer_loads record.
                 passes.plugin.utlx_widen_unaligned_buffer_loads(pm, [])
                 amd.passes.ttgpuir.add_optimize_buffer_op_ptr(pm)
+            else:
+                passes.plugin.utlx_lower_buffer_accesses(pm, [])
 
             amd.passes.ttgpuir.add_fold_true_cmpi(pm)
             amd.passes.ttgpuir.add_prepare_if_combining(pm)

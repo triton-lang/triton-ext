@@ -102,6 +102,19 @@ def _trusted_ptrs(semantic, ptr, offsets, contiguity):
     return ptrs
 
 
+def _buffer_access_ptrs(semantic, ptr, offsets, contiguity):
+    """:func:`_trusted_ptrs` for a buffer_load / buffer_store that does not
+    create the amdg op itself. On AMD the addptr is marked so that the access
+    still becomes one when the stock ConvertToBufferOps leaves it
+    (passes/amd/BufferOps.cpp)."""
+    ptrs = _trusted_ptrs(semantic, ptr, offsets, contiguity)
+    if (getattr(semantic.builder.options, "backend_name", None) == "hip"
+            and ptrs.type.is_block()):
+        ptrs.handle.set_attr("utlx.buffer_ptr",
+                             semantic.builder.get_unit_attr())
+    return ptrs
+
+
 def _set_cache_policy(semantic, handle, cache):
     """Give the buffer op defining ``handle`` the cache modifier ``cache``."""
     cache = _uw(cache)
