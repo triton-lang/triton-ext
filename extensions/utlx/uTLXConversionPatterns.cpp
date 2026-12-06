@@ -745,6 +745,14 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
 #ifdef UTLX_TRITON_HAS_CAT_OP
   patterns.insert<TritonCatPattern>(typeConverter, context);
 #endif
+#ifdef UTLX_TRITON_HAS_ATOMIC_LOAD_STORE
+  // As upstream's populateTritonPatterns (triton-lang/triton#11591): without
+  // these, tl.atomic_load / atomic_poll / atomic_store fail to legalize.
+  patterns.insert<GenericOpPattern<triton::AtomicLoadOp>,
+                  GenericOpPattern<triton::AtomicPollOp>,
+                  GenericOpPattern<triton::AtomicStoreOp>>(typeConverter,
+                                                           context);
+#endif
 }
 
 //
