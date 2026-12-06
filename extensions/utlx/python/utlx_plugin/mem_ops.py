@@ -169,8 +169,7 @@ def local_alloc(
                                  unwrapped_num)
 
     layout = tl._unwrap_if_constexpr(layout)
-    if isinstance(layout, (tlx.padded_shared_layout_encoding,
-                           tlx.shared_linear_layout_encoding)):
+    if _is_pinned_shared_layout(layout):
         return _local_alloc_pinned(_semantic, dtype, full_shape,
                                    unwrapped_shape, unwrapped_num, layout)
 
@@ -195,16 +194,36 @@ def local_alloc(
                                unwrapped_num, storage, py_layout)
 
 
+def _is_pinned_shared_layout(layout):
+    """Whether ``layout=`` on an SMEM alloc is kept as given.
+
+    Padded, shared-linear and swizzled-shared encodings describe a physical
+    image the kernel was written against (an XOR swizzle chosen against bank
+    conflicts, or a padding / linear image its async copies are sized for).
+    Other values (e.g. NVMMA shared) are left to the layout pass.
+    """
+    return isinstance(
+        layout,
+        (tlx.padded_shared_layout_encoding, tlx.shared_linear_layout_encoding,
+         tlx.swizzled_shared_layout_encoding))
+
+
+# Marks an alloc whose encoding the kernel gave explicitly; the uTLX layout
+# passes do not retag its memdesc chain (TLXInsertAndPropagateLayout).
+_PINNED_ALLOC_ATTR = "utlx.pinned_layout"
+
+
 def _local_alloc_pinned(semantic, dtype, full_shape, unwrapped_shape,
                         unwrapped_num, layout):
-    """Allocate SMEM with an explicit padded/shared-linear encoding.
+    """Allocate SMEM with an explicit padded/shared-linear/swizzled encoding.
 
     Other ``layout=`` values are ignored and the layout pass picks the
-    encoding from the consumers. These two describe a physical image the
-    kernel was written against (and that the AMD async copies are sized for),
-    so the encoding goes on the alloc as given and the layout pass leaves it
-    alone. The encoding may cover only the per-buffer dims; the leading
-    ``num`` dim is the multi-buffering dim upstream's verifier accepts.
+    encoding from the consumers. These describe a physical image the kernel
+    was written against (a swizzle against bank conflicts, or an image the AMD
+    async copies are sized for), so the encoding goes on the alloc as given and
+    the layout pass leaves it alone. The encoding may cover only the
+    per-buffer dims; the leading ``num`` dim is the multi-buffering dim
+    upstream's verifier accepts.
     """
     builder = semantic.builder
     mem_desc_ty = builder.get_shared_mem_desc_ty(dtype.to_ir(builder),
@@ -212,6 +231,7 @@ def _local_alloc_pinned(semantic, dtype, full_shape, unwrapped_shape,
                                                  layout.to_ir(builder),
                                                  full_shape)
     tensor_handle = builder.create_local_alloc(mem_desc_ty)
+    tensor_handle.set_attr(_PINNED_ALLOC_ATTR, builder.get_unit_attr())
     return tlx.buffered_tensor(tensor_handle, dtype, unwrapped_shape,
                                unwrapped_num, tlx.storage_kind.smem, layout)
 
@@ -285,9 +305,7 @@ def _local_alloc_with_alias(semantic,
         raise ValueError(
             f"reuse tensor has storage {reuse_tensor.type.storage} but "
             f"allocation requests {storage}")
-    if storage == storage_kind.smem and isinstance(
-            layout, (tlx.padded_shared_layout_encoding,
-                     tlx.shared_linear_layout_encoding)):
+    if storage == storage_kind.smem and _is_pinned_shared_layout(layout):
         builder = semantic.builder
         mem_desc_ty = builder.get_shared_mem_desc_ty(dtype.to_ir(builder),
                                                      full_shape,
