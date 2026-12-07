@@ -189,6 +189,14 @@ if(EXISTS "${_utlx_tt_ops_td}")
         message(STATUS "uTLX: TT_CatOp found — enabling UTLX_TRITON_HAS_CAT_OP")
         target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_CAT_OP)
     endif()
+    # Triton 3.9 added tt.atomic_load / tt.atomic_poll / tt.atomic_store
+    # (triton-lang/triton#11591); release/3.8 has none of them.
+    string(FIND "${_utlx_tt_ops_td_content}" "def TT_AtomicStoreOp"
+           _utlx_atomic_store_op_pos)
+    if(NOT _utlx_atomic_store_op_pos EQUAL -1)
+        message(STATUS "uTLX: TT_AtomicStoreOp found — enabling UTLX_TRITON_HAS_ATOMIC_LOAD_STORE")
+        target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_ATOMIC_LOAD_STORE)
+    endif()
 endif()
 
 # Triton 3.9 replaced the cache/evict enums of LoadOp and

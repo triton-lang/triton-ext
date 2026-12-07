@@ -272,9 +272,20 @@ class UTLXSemantic(_BaseSemantic[_TensorTy], Generic[_TensorTy]):
         return super().store(self._drop_layout(ptr), self._drop_layout(val),
                              self._drop_layout(mask), *args, **kwargs)
 
+    def _atomic_typechecking_impl(self, ptr, val, mask, op):
+        """As :meth:`store`, for every atomic on Triton 3.9 and newer:
+        tl.atomic_load / atomic_store / atomic_poll check their operands here,
+        not in :meth:`atom_red_typechecking_impl`. ``val`` is None for a
+        load."""
+        ptr, val, mask = super()._atomic_typechecking_impl(ptr, val, mask, op)
+        return (self._drop_layout(ptr), self._drop_layout(val),
+                self._drop_layout(mask))
+
     def atom_red_typechecking_impl(self, ptr, val, mask, op):
         """As :meth:`store`; the default mask is built plain, so an encoded
-        pointer or value would disagree with it."""
+        pointer or value would disagree with it. (Triton 3.9 routes this
+        through :meth:`_atomic_typechecking_impl` too; dropping twice is a
+        no-op.)"""
         ptr, val, mask = super().atom_red_typechecking_impl(ptr, val, mask, op)
         return (self._drop_layout(ptr), self._drop_layout(val),
                 self._drop_layout(mask))
