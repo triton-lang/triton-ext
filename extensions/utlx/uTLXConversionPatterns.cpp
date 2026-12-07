@@ -1169,6 +1169,30 @@ public:
     return resultEncoding;
   }
 
+  // Set by tlx.local_alloc(layout=...) on the alloc it creates with the
+  // kernel's encoding (mem_ops._PINNED_ALLOC_ATTR).
+  static constexpr llvm::StringLiteral kPinnedAllocAttr = "utlx.pinned_layout";
+
+  // Whether the memdesc view chain of `memDesc` starts at such an alloc.
+  static bool reachesPinnedAlloc(Value memDesc) {
+    DenseSet<Value> seen;
+    SmallVector<Value> work{memDesc};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        continue;
+      if (def->hasAttr(kPinnedAllocAttr))
+        return true;
+      for (Value operand : def->getOperands())
+        if (isa<triton::gpu::MemDescType>(operand.getType()))
+          work.push_back(operand);
+    }
+    return false;
+  }
+
   // Give `memDesc` the encoding `targetEncoding`, then carry it to every view
   // of the same buffer: backward through the def chain to the allocation, and
   // forward from each value to the views taken of it (e.g. the memdesc_index a
@@ -1265,6 +1289,13 @@ public:
         if (isa_and_nonnull<triton::gpu::PaddedSharedEncodingAttr,
                             triton::gpu::SharedLinearEncodingAttr>(
                 srcType.getEncoding()))
+          continue;
+        // Likewise any alloc the kernel gave a layout (e.g. a swizzled
+        // shared layout chosen against bank conflicts). The encoding alone
+        // cannot tell: an alloc without layout= is swizzled too (the
+        // default), and that one is ours to retag, so mem_ops marks the
+        // explicit ones.
+        if (reachesPinnedAlloc(localLoadOp->getOperand(0)))
           continue;
         if (isa_and_nonnull<triton::gpu::SharedEncodingTrait>(
                 srcType.getEncoding())) {
