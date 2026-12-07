@@ -57,6 +57,10 @@ std::unique_ptr<mlir::Pass> createHideBufferOpBasesPass();
 void registerHideBufferOpBasesPass();
 std::unique_ptr<mlir::Pass> createRestoreBufferOpBasesPass();
 void registerRestoreBufferOpBasesPass();
+std::unique_ptr<mlir::Pass> createMarkBufferAccessesPass();
+void registerMarkBufferAccessesPass();
+std::unique_ptr<mlir::Pass> createLowerBufferAccessesPass();
+void registerLowerBufferAccessesPass();
 
 std::unique_ptr<mlir::Pass> createAMDLowerBarrierOpsPass();
 void registerAMDLowerBarrierOpsPass();

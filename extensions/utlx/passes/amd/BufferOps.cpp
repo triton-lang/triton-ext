@@ -29,11 +29,39 @@
 /// - utlx-restore-buffer-op-bases, run directly after it, before anything
 ///   can fold the round trip, feeds the materialized pointer to the buffer op
 ///   again, so axis analysis sees the base as before.
+///
+/// The calls that cannot create the ops at TTIR level (offsets without an
+/// explicit layout, which Coalesce has to lay out, and stores with a cache
+/// modifier) are a tt.load / tt.store of `base + offsets`, left to the stock
+/// ConvertToBufferOps. That pass only converts an access whose pointer operand
+/// is `splat(base) + offsets` itself and whose offsets it can prove below
+/// 2 GB. It skips one whose pointer RemoveLayoutConversions or OptimizeEpilogue
+/// put behind a ttg.convert_layout, or whose offsets are runtime values with
+/// no `tt.pointer_range = 32` base. Such an access stays global, and a `.cv`
+/// load or `.wt` store then lowers to a volatile access, which the backend
+/// follows with `s_waitcnt vmcnt(0)`. The caller already promised a scalar
+/// base and int32 offsets, so, as the fork does, uTLX makes it a buffer op
+/// anyway:
+///
+/// - The frontend marks that `base + offsets` tt.addptr `utlx.buffer_ptr`.
+/// - utlx-mark-buffer-accesses sets `utlx.buffer_access` on each tt.load /
+///   tt.store whose pointer is a marked addptr, looking through layout
+///   conversions. It runs right after ConvertTritonToTritonGPU and again right
+///   before CanonicalizePointers: OptimizeEpilogue rebuilds stores without
+///   their attributes, and CanonicalizePointers rebuilds the addptrs.
+/// - utlx-lower-buffer-accesses, right after ConvertToBufferOps, makes each
+///   marked access the stock pass left whose pointer is `splat(base) + i32
+///   offsets` (possibly behind conversions) an amdg buffer op, with the
+///   offsets converted to the access's layout and the contiguity the stock
+///   pass would have given it.
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
+#include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 namespace tt = mlir::triton;
@@ -200,6 +228,199 @@ public:
   }
 };
 
+// Set by the frontend on the `base + offsets` of a tlx.buffer_load /
+// buffer_store it built as a tt.load / tt.store.
+constexpr llvm::StringLiteral kBufferPtrAttr = "utlx.buffer_ptr";
+constexpr llvm::StringLiteral kBufferAccessAttr = "utlx.buffer_access";
+
+// `ptr` with layout conversions of the pointer tensor looked through.
+mlir::Value throughConversions(mlir::Value ptr) {
+  while (mlir::Operation *def = ptr.getDefiningOp()) {
+    llvm::StringRef name = def->getName().getStringRef();
+    if (def->getNumOperands() != 1 || def->getNumResults() != 1 ||
+        (name != "ttg.convert_layout" && name != "tlx.require_layout" &&
+         name != "tlx.release_layout"))
+      break;
+    ptr = def->getOperand(0);
+  }
+  return ptr;
+}
+
+// The pointer operand of a tensor tt.load / tt.store, or null.
+mlir::Value getAccessPtr(mlir::Operation *op) {
+  if (auto load = mlir::dyn_cast<tt::LoadOp>(op))
+    return mlir::isa<mlir::RankedTensorType>(load.getType()) ? load.getPtr()
+                                                             : mlir::Value();
+  if (auto store = mlir::dyn_cast<tt::StoreOp>(op))
+    return mlir::isa<mlir::RankedTensorType>(store.getValue().getType())
+               ? store.getPtr()
+               : mlir::Value();
+  return {};
+}
+
+// The `splat(base) + offsets` with int32 offsets behind `ptr`, or null.
+tt::AddPtrOp getBufferPtr(mlir::Value ptr) {
+  auto addPtr = throughConversions(ptr).getDefiningOp<tt::AddPtrOp>();
+  if (!addPtr)
+    return {};
+  auto splat = addPtr.getPtr().getDefiningOp<tt::SplatOp>();
+  if (!splat || !mlir::isa<tt::PointerType>(splat.getSrc().getType()))
+    return {};
+  auto offsetsTy =
+      mlir::dyn_cast<mlir::RankedTensorType>(addPtr.getOffset().getType());
+  if (!offsetsTy || !offsetsTy.getElementType().isInteger(32))
+    return {};
+  return addPtr;
+}
+
+bool isSplatTrue(mlir::Value v) {
+  mlir::DenseIntElementsAttr attr;
+  return v && mlir::matchPattern(v, mlir::m_Constant(&attr)) &&
+         attr.isSplat() && attr.getSplatValue<llvm::APInt>().isOne();
+}
+
+bool isZero(mlir::Value v) {
+  return v && (mlir::matchPattern(v, mlir::m_Zero()) ||
+               mlir::matchPattern(v, mlir::m_AnyZeroFloat()));
+}
+
+class UTLXMarkBufferAccessesPass
+    : public mlir::PassWrapper<UTLXMarkBufferAccessesPass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UTLXMarkBufferAccessesPass)
+
+  llvm::StringRef getArgument() const override {
+    return "utlx-mark-buffer-accesses";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Mark the tt.load / tt.store of tlx.buffer_load / buffer_store";
+  }
+
+  void runOnOperation() override {
+    mlir::UnitAttr unit = mlir::UnitAttr::get(&getContext());
+    getOperation().walk([&](mlir::Operation *op) {
+      mlir::Value ptr = getAccessPtr(op);
+      if (!ptr)
+        return;
+      auto addPtr = throughConversions(ptr).getDefiningOp<tt::AddPtrOp>();
+      if (addPtr && addPtr->hasAttr(kBufferPtrAttr))
+        op->setAttr(kBufferAccessAttr, unit);
+    });
+  }
+};
+
+class UTLXLowerBufferAccessesPass
+    : public mlir::PassWrapper<UTLXLowerBufferAccessesPass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UTLXLowerBufferAccessesPass)
+
+  llvm::StringRef getArgument() const override {
+    return "utlx-lower-buffer-accesses";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Make the marked accesses ConvertToBufferOps left amdg buffer ops";
+  }
+
+  void runOnOperation() override {
+    mlir::ModuleOp mod = getOperation();
+    // Contiguity as ConvertToBufferOps gives it, from the analysis of the IR
+    // before any rewrite.
+    tt::ModuleAxisInfoAnalysis axisInfo(mod);
+    llvm::SmallVector<std::pair<mlir::Operation *, unsigned>> accesses;
+    mod.walk([&](mlir::Operation *op) {
+      if (!op->hasAttr(kBufferAccessAttr))
+        return;
+      op->removeAttr(kBufferAccessAttr);
+      mlir::Value ptr = getAccessPtr(op);
+      if (!ptr || !getBufferPtr(ptr))
+        return;
+      auto ptrTy = mlir::cast<mlir::RankedTensorType>(ptr.getType());
+      unsigned contiguity = std::min<unsigned>(
+          128 / tt::getPointeeBitWidth(ptrTy), axisInfo.getContiguity(ptr));
+      auto load = mlir::dyn_cast<tt::LoadOp>(op);
+      mlir::Value mask =
+          load ? load.getMask() : mlir::cast<tt::StoreOp>(op).getMask();
+      if (mask && !isSplatTrue(mask))
+        contiguity = std::min(contiguity, axisInfo.getMaskAlignment(mask));
+      accesses.emplace_back(op, contiguity);
+    });
+    // The marks are spent; keep them out of the IR that follows.
+    mod.walk([](tt::AddPtrOp addPtr) { addPtr->removeAttr(kBufferPtrAttr); });
+
+    for (auto [op, contiguity] : accesses)
+      if (mlir::failed(lower(op, contiguity)))
+        return signalPassFailure();
+  }
+
+private:
+  // `op` (a tensor tt.load / tt.store on `splat(base) + offsets`) as the amdg
+  // buffer op, created by name: uTLX does not link the AMD dialect.
+  mlir::LogicalResult lower(mlir::Operation *op, unsigned contiguity) {
+    mlir::OpBuilder b(op);
+    mlir::Location loc = op->getLoc();
+    tt::AddPtrOp addPtr = getBufferPtr(getAccessPtr(op));
+    mlir::Value base = addPtr.getPtr().getDefiningOp<tt::SplatOp>().getSrc();
+    auto load = mlir::dyn_cast<tt::LoadOp>(op);
+    auto store = mlir::dyn_cast<tt::StoreOp>(op);
+    auto accessTy = mlir::cast<mlir::RankedTensorType>(
+        load ? load.getType() : store.getValue().getType());
+
+    // The offsets in the access's layout: the pointer may have been laid out
+    // anew after the addptr.
+    mlir::Value offsets = addPtr.getOffset();
+    auto offsetsTy = mlir::cast<mlir::RankedTensorType>(offsets.getType());
+    if (offsetsTy.getEncoding() != accessTy.getEncoding())
+      offsets = ttg::ConvertLayoutOp::create(
+          b, loc, offsetsTy.cloneWithEncoding(accessTy.getEncoding()), offsets);
+
+    mlir::Value mask = load ? load.getMask() : store.getMask();
+    if (isSplatTrue(mask))
+      mask = {};
+    mlir::Value other = load ? load.getOther() : mlir::Value();
+    if (isZero(other))
+      other = {};
+
+    // Operand segments: [value,] ptr, offsets, stride, mask[, other].
+    llvm::SmallVector<mlir::Value> operands;
+    llvm::SmallVector<int32_t> segments;
+    if (store) {
+      operands.push_back(store.getValue());
+      segments.push_back(1);
+    }
+    operands.append({base, offsets});
+    segments.append({1, 1, 0, mask ? 1 : 0});
+    if (mask)
+      operands.push_back(mask);
+    if (load) {
+      segments.push_back(other ? 1 : 0);
+      if (other)
+        operands.push_back(other);
+    }
+
+    llvm::StringRef name = load ? "amdg.buffer_load" : "amdg.buffer_store";
+    auto opName = mlir::RegisteredOperationName::lookup(name, b.getContext());
+    if (!opName)
+      return op->emitError("uTLX: ") << name << " is not registered";
+    mlir::OperationState state(loc, *opName);
+    state.addOperands(operands);
+    if (load)
+      state.addTypes(load.getType());
+    state.addAttribute("operandSegmentSizes", b.getDenseI32ArrayAttr(segments));
+    if (std::optional<mlir::Attribute> cachePolicy =
+            op->getInherentAttr("cachePolicy");
+        cachePolicy && *cachePolicy)
+      state.addAttribute("cachePolicy", *cachePolicy);
+    state.addAttribute("contiguity", b.getI32IntegerAttr(contiguity));
+    mlir::Operation *bufferOp = b.create(state);
+    if (load)
+      load.getResult().replaceAllUsesWith(bufferOp->getResult(0));
+    op->erase();
+    return mlir::success();
+  }
+};
+
 } // namespace
 
 namespace utlx {
@@ -226,6 +447,22 @@ std::unique_ptr<mlir::Pass> createRestoreBufferOpBasesPass() {
 
 void registerRestoreBufferOpBasesPass() {
   mlir::PassRegistration<UTLXRestoreBufferOpBasesPass>();
+}
+
+std::unique_ptr<mlir::Pass> createMarkBufferAccessesPass() {
+  return std::make_unique<UTLXMarkBufferAccessesPass>();
+}
+
+void registerMarkBufferAccessesPass() {
+  mlir::PassRegistration<UTLXMarkBufferAccessesPass>();
+}
+
+std::unique_ptr<mlir::Pass> createLowerBufferAccessesPass() {
+  return std::make_unique<UTLXLowerBufferAccessesPass>();
+}
+
+void registerLowerBufferAccessesPass() {
+  mlir::PassRegistration<UTLXLowerBufferAccessesPass>();
 }
 
 } // namespace utlx
