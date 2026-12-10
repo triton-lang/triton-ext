@@ -285,12 +285,17 @@ def inspect_stages_hook(self=None,
                 amd.passes.ttgpuir.add_canonicalize_pointers(pm)
                 passes.plugin.utlx_restore_buffer_op_bases(pm, [])
                 passes.common.add_canonicalizer(pm)
+                # uTLX: stock ConvertToBufferOps would turn a volatile load into a
+                # side-effect-free buffer load, erasing spin-wait loops (cross-rank
+                # barriers). fbtriton's pass skips volatile loads; hide them here.
+                passes.plugin.utlx_hide_volatile_loads(pm, [])
                 amd.passes.ttgpuir.add_convert_to_buffer_ops(
                     pm,
                     options.arch,
                     knobs.amd.use_buffer_atomics,
                     knobs.amd.buffer_ops_analyze_small_tensor_range,
                 )
+                passes.plugin.utlx_restore_volatile_loads(pm, [])
                 # uTLX: tlx.buffer_load / buffer_store accesses the stock pass
                 # left (pointer behind a layout conversion, offsets it cannot
                 # bound) become buffer ops too, as on the fork.

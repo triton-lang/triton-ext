@@ -228,6 +228,80 @@ public:
   }
 };
 
+// Volatile tt.load pointers hidden from the stock ConvertToBufferOps. Stock
+// triton-rocm 3.9 converts a volatile load like any other, but amdg.buffer_load
+// cannot represent volatile semantics: the load becomes side-effect free, and a
+// spin-wait loop around it (a cross-rank barrier) is erased as dead code.
+// fbtriton's pass refuses volatile loads ("volatile access cannot use buffer
+// ops"); routing the pointer through an integer gives the same result here.
+constexpr llvm::StringLiteral kHiddenVolatileAttr = "utlx.hidden_volatile_ptr";
+
+class UTLXHideVolatileLoadsPass
+    : public mlir::PassWrapper<UTLXHideVolatileLoadsPass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UTLXHideVolatileLoadsPass)
+
+  llvm::StringRef getArgument() const override {
+    return "utlx-hide-volatile-loads";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Route volatile tt.load pointers through an integer so "
+           "ConvertToBufferOps keeps them as global loads";
+  }
+
+  void runOnOperation() override {
+    mlir::OpBuilder builder(&getContext());
+    getOperation().walk([&](tt::LoadOp op) {
+      if (!op.getIsVolatile())
+        return;
+      mlir::Value ptr = op.getPtr();
+      mlir::Type intType = builder.getI64Type();
+      if (auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(ptr.getType()))
+        intType = tensorTy.clone(builder.getI64Type());
+      builder.setInsertionPoint(op);
+      auto asInt = builder.create<tt::PtrToIntOp>(op.getLoc(), intType, ptr);
+      auto asPtr =
+          builder.create<tt::IntToPtrOp>(op.getLoc(), ptr.getType(), asInt);
+      asPtr->setAttr(kHiddenVolatileAttr, builder.getUnitAttr());
+      op.getPtrMutable().assign(asPtr);
+    });
+  }
+};
+
+class UTLXRestoreVolatileLoadsPass
+    : public mlir::PassWrapper<UTLXRestoreVolatileLoadsPass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UTLXRestoreVolatileLoadsPass)
+
+  llvm::StringRef getArgument() const override {
+    return "utlx-restore-volatile-loads";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Undo utlx-hide-volatile-loads";
+  }
+
+  void runOnOperation() override {
+    llvm::SmallVector<tt::IntToPtrOp> hidden;
+    getOperation().walk([&](tt::IntToPtrOp op) {
+      if (op->hasAttr(kHiddenVolatileAttr))
+        hidden.push_back(op);
+    });
+    for (tt::IntToPtrOp asPtr : hidden) {
+      auto asInt = asPtr.getSrc().getDefiningOp<tt::PtrToIntOp>();
+      if (!asInt || asInt.getSrc().getType() != asPtr.getType()) {
+        asPtr->removeAttr(kHiddenVolatileAttr);
+        continue;
+      }
+      asPtr.replaceAllUsesWith(asInt.getSrc());
+      asPtr.erase();
+      if (asInt->use_empty())
+        asInt.erase();
+    }
+  }
+};
+
 // Set by the frontend on the `base + offsets` of a tlx.buffer_load /
 // buffer_store it built as a tt.load / tt.store.
 constexpr llvm::StringLiteral kBufferPtrAttr = "utlx.buffer_ptr";
@@ -431,6 +505,22 @@ std::unique_ptr<mlir::Pass> createKeepBufferOpLayoutPass() {
 
 void registerKeepBufferOpLayoutPass() {
   mlir::PassRegistration<UTLXKeepBufferOpLayoutPass>();
+}
+
+std::unique_ptr<mlir::Pass> createHideVolatileLoadsPass() {
+  return std::make_unique<UTLXHideVolatileLoadsPass>();
+}
+
+void registerHideVolatileLoadsPass() {
+  mlir::PassRegistration<UTLXHideVolatileLoadsPass>();
+}
+
+std::unique_ptr<mlir::Pass> createRestoreVolatileLoadsPass() {
+  return std::make_unique<UTLXRestoreVolatileLoadsPass>();
+}
+
+void registerRestoreVolatileLoadsPass() {
+  mlir::PassRegistration<UTLXRestoreVolatileLoadsPass>();
 }
 
 std::unique_ptr<mlir::Pass> createHideBufferOpBasesPass() {
