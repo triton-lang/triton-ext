@@ -27,11 +27,6 @@ void createNamedBarrierWait(TritonOpBuilder &, std::vector<mlir::Value> &);
 // AMD ops
 void createReadBarrierPhase(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createWorkgroupBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
-void createWaveVote(TritonOpBuilder &, std::vector<mlir::Value> &);
-void createAMDSchedBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
-void createAMDSchedGroupBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
-void createAMDIglpOpt(TritonOpBuilder &, std::vector<mlir::Value> &);
-void createAMDReadFirstLane(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createBufferLoad(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createBufferLoadToLocal(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createBufferStore(TritonOpBuilder &, std::vector<mlir::Value> &);
