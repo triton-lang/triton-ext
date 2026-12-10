@@ -910,6 +910,24 @@ static void addLowerWaveVotePass(mlir::PassManager *pm,
 
 static void registerLowerWaveVotePassFn() { utlx::registerLowerWaveVotePass(); }
 
+static void addHideVolatileLoadsPass(mlir::PassManager *pm,
+                                     const std::vector<std::string> &) {
+  pm->addPass(utlx::createHideVolatileLoadsPass());
+}
+
+static void registerHideVolatileLoadsPassFn() {
+  utlx::registerHideVolatileLoadsPass();
+}
+
+static void addRestoreVolatileLoadsPass(mlir::PassManager *pm,
+                                        const std::vector<std::string> &) {
+  pm->addPass(utlx::createRestoreVolatileLoadsPass());
+}
+
+static void registerRestoreVolatileLoadsPassFn() {
+  utlx::registerRestoreVolatileLoadsPass();
+}
+
 static void
 addOptimizeDescriptorEncodingPass(mlir::PassManager *pm,
                                   const std::vector<std::string> &) {
@@ -1108,6 +1126,10 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
        registerWidenUnalignedBufferLoadsPassFn},
       {"utlx_keep_buffer_op_layout", TRITON_EXT_VERSION,
        addKeepBufferOpLayoutPass, registerKeepBufferOpLayoutPassFn},
+      {"utlx_hide_volatile_loads", TRITON_EXT_VERSION, addHideVolatileLoadsPass,
+       registerHideVolatileLoadsPassFn},
+      {"utlx_restore_volatile_loads", TRITON_EXT_VERSION,
+       addRestoreVolatileLoadsPass, registerRestoreVolatileLoadsPassFn},
       {"utlx_hide_buffer_op_bases", TRITON_EXT_VERSION,
        addHideBufferOpBasesPass, registerHideBufferOpBasesPassFn},
       {"utlx_restore_buffer_op_bases", TRITON_EXT_VERSION,

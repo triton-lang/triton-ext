@@ -53,6 +53,10 @@ void registerWidenUnalignedBufferLoadsPass();
 
 std::unique_ptr<mlir::Pass> createKeepBufferOpLayoutPass();
 void registerKeepBufferOpLayoutPass();
+std::unique_ptr<mlir::Pass> createHideVolatileLoadsPass();
+void registerHideVolatileLoadsPass();
+std::unique_ptr<mlir::Pass> createRestoreVolatileLoadsPass();
+void registerRestoreVolatileLoadsPass();
 std::unique_ptr<mlir::Pass> createHideBufferOpBasesPass();
 void registerHideBufferOpBasesPass();
 std::unique_ptr<mlir::Pass> createRestoreBufferOpBasesPass();
