@@ -302,6 +302,17 @@ createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
   auto contiguity = extractConstInt(contiguityVal);
   if (!contiguity || *contiguity < 1)
     return nullptr;
+  // A buffer access moves at most 128 bits; a wider vector cannot be selected
+  // (as in ConvertToBufferOps, which takes min(128 / bits, contiguity)).
+  for (mlir::Value arg : args)
+    if (auto ptrTy = mlir::dyn_cast<mlir::triton::PointerType>(arg.getType())) {
+      mlir::Type elementTy = ptrTy.getPointeeType();
+      if (elementTy.isIntOrFloat() && elementTy.getIntOrFloatBitWidth() > 0)
+        contiguity = std::min<int64_t>(
+            *contiguity,
+            std::max(128u / elementTy.getIntOrFloatBitWidth(), 1u));
+      break;
+    }
   auto &builder = self.getBuilder();
   llvm::SmallVector<mlir::NamedAttribute> attrs = {
       builder.getNamedAttr("operandSegmentSizes",
@@ -960,9 +971,10 @@ void utlx::createMakeDummyRegisterLayout(TritonOpBuilder &self,
   operands[0] = self.create<tlx::RequireLayoutOp>(tensorType, nullVal);
 }
 
-/// utlx_require_with_layout_carrier(result_slot, src, layout_carrier)
+/// utlx_require_with_layout_carrier(result_slot, src, layout_carrier, [pin])
 /// Applies the layout encoding from layout_carrier's type to src via
-/// RequireLayoutOp.
+/// RequireLayoutOp. A nonzero `pin` marks a register layout `utlx.pinned`
+/// (see utlx-record-pinned-layouts).
 void utlx::createRequireWithLayoutCarrier(TritonOpBuilder &self,
                                           std::vector<mlir::Value> &operands) {
   if (operands.size() < 3)
@@ -989,7 +1001,11 @@ void utlx::createRequireWithLayoutCarrier(TritonOpBuilder &self,
   if (auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(src.getType())) {
     auto newType = mlir::RankedTensorType::get(
         tensorTy.getShape(), tensorTy.getElementType(), encoding);
-    operands[0] = self.create<tlx::RequireLayoutOp>(newType, src);
+    auto require = self.create<tlx::RequireLayoutOp>(newType, src);
+    if (operands.size() > 3)
+      if (auto pin = extractConstInt(operands[3]); pin && *pin)
+        require->setAttr("utlx.pinned", self.getBuilder().getUnitAttr());
+    operands[0] = require;
   } else if (auto memTy = mlir::dyn_cast<ttg::MemDescType>(src.getType())) {
     auto newType =
         ttg::MemDescType::get(memTy.getShape(), memTy.getElementType(),

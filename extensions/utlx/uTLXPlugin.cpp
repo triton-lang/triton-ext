@@ -1007,6 +1007,24 @@ static void registerWidenUnalignedBufferLoadsPassFn() {
   utlx::registerWidenUnalignedBufferLoadsPass();
 }
 
+static void addRecordPinnedLayoutsPass(mlir::PassManager *pm,
+                                       const std::vector<std::string> &) {
+  pm->addPass(utlx::createRecordPinnedLayoutsPass());
+}
+
+static void registerRecordPinnedLayoutsPassFn() {
+  utlx::registerRecordPinnedLayoutsPass();
+}
+
+static void addKeepPinnedLayoutsPass(mlir::PassManager *pm,
+                                     const std::vector<std::string> &) {
+  pm->addPass(utlx::createKeepPinnedLayoutsPass());
+}
+
+static void registerKeepPinnedLayoutsPassFn() {
+  utlx::registerKeepPinnedLayoutsPass();
+}
+
 static void addKeepBufferOpLayoutPass(mlir::PassManager *pm,
                                       const std::vector<std::string> &) {
   pm->addPass(utlx::createKeepBufferOpLayoutPass());
@@ -1126,6 +1144,10 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
        registerWidenUnalignedBufferLoadsPassFn},
       {"utlx_keep_buffer_op_layout", TRITON_EXT_VERSION,
        addKeepBufferOpLayoutPass, registerKeepBufferOpLayoutPassFn},
+      {"utlx_record_pinned_layouts", TRITON_EXT_VERSION,
+       addRecordPinnedLayoutsPass, registerRecordPinnedLayoutsPassFn},
+      {"utlx_keep_pinned_layouts", TRITON_EXT_VERSION, addKeepPinnedLayoutsPass,
+       registerKeepPinnedLayoutsPassFn},
       {"utlx_hide_volatile_loads", TRITON_EXT_VERSION, addHideVolatileLoadsPass,
        registerHideVolatileLoadsPassFn},
       {"utlx_restore_volatile_loads", TRITON_EXT_VERSION,

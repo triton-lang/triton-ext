@@ -48,8 +48,9 @@ def _carrier(handle, element_ty=None):
         return tl.tensor(handle, element_ty)
 
 
-def _require(semantic, src, layout):
-    """Apply a layout carrier's encoding to ``src`` (a tl.tensor).
+def _require(semantic, src, layout, pin=False):
+    """Apply a layout carrier's encoding to ``src`` (a tl.tensor); ``pin``
+    marks it as a hard anchor (see :func:`require_layout`).
 
     The result keeps a carrier type so the encoding survives a @triton.jit
     return as well as a jit argument -- Triton builds the function result type
@@ -57,8 +58,11 @@ def _require(semantic, src, layout):
     unencoded block_type.
     """
     layout = _uw(layout)
-    handle = semantic.builder.utlx_require_with_layout_carrier(
-        [src.handle, _layout_carrier(semantic, src, layout)])
+    b = semantic.builder
+    args = [src.handle, _layout_carrier(semantic, src, layout)]
+    if pin:
+        args.append(b.get_int32(1))
+    handle = b.utlx_require_with_layout_carrier(args)
     return _carrier(handle, src.type.scalar)
 
 
@@ -231,16 +235,21 @@ class slice_layout(_register_layout):
 @tl.builtin
 def require_layout(src,
                    layout,
-                   pin=False,
+                   pin=True,
                    late_address_compute=False,
                    _semantic=None):
     """Require that ``src`` be materialised in ``layout``.
 
-    ``pin`` and ``late_address_compute`` are accepted for source compatibility
-    and currently ignored: tlx.require_layout has no attributes to forward
-    them to. Neither changes the values produced.
+    With ``pin`` (the default, as in fork TLX) the layout is a hard anchor:
+    a reduction or scan of the value, or of values computed from it in the
+    same layout, runs in this layout, so its order (and its bits) is the one
+    the kernel chose. With ``pin=False`` layout passes may move it.
+    ``late_address_compute`` is accepted for source compatibility and ignored.
     """
-    return _require(_semantic, src, layout)
+    pin = _uw(pin)
+    assert isinstance(
+        pin, bool), (f"pin must be a constexpr bool, got {type(pin).__name__}")
+    return _require(_semantic, src, layout, pin=pin)
 
 
 @tl.builtin

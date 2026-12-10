@@ -184,3 +184,33 @@ def test_buffer_load_to_local(layout):
                                      num_warps=4)
     torch.testing.assert_close(y, x[_shuffled_offsets().flatten()])
     assert _buffer_ops(compiled, "buffer_load_to_local")
+
+
+# fp32 [16, 128] over 4 waves of 64: each thread owns 8 consecutive values
+# (32 bytes) of a row.
+RUNS_OF_8: tl.constexpr = tlx.layout(
+    shape=((2, ) * 8, (2, ) * 3),
+    stride=((8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 4)),
+)
+
+
+@triton.jit
+def _wide_runs(x_ptr, y_ptr, LAYOUT: tl.constexpr):
+    offs = tl.arange(0, 16)[:, None] * 128 + tl.arange(0, 128)[None, :]
+    offs = tlx.require_layout(offs, LAYOUT)
+    x = tlx.buffer_load(x_ptr, offs, contiguity=8)
+    tlx.buffer_store(x, y_ptr, offs, contiguity=8)
+
+
+def test_contiguity_wider_than_16_bytes():
+    """A buffer access moves at most 16 bytes, so 8 trusted fp32 values become
+    two of them instead of one 256-bit access that LLVM cannot select."""
+    x = torch.randn(16 * 128, device=DEVICE)
+    y = torch.empty_like(x)
+    compiled = _wide_runs[(1, )](x, y, RUNS_OF_8, num_warps=4)
+    torch.testing.assert_close(y, x, rtol=0, atol=0)
+    for name in ("buffer_load", "buffer_store"):
+        ops = _buffer_ops(compiled, name)
+        assert ops and all("contiguity = 4" in line for line in ops), ops
+    assert "buffer_load_dwordx4" in compiled.asm["amdgcn"]
+    assert "buffer_store_dwordx4" in compiled.asm["amdgcn"]
