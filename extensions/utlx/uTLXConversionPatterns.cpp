@@ -1088,6 +1088,11 @@ public:
           return !isa<RankedTensorType>(op.getType());
         });
     convTarget.addIllegalOp<mlir::triton::tlx::ReleaseLayoutOp>();
+    // tlx.wave_vote takes a tensor predicate: give it the encoded operand.
+    convTarget.addDynamicallyLegalOp<mlir::triton::tlx::WaveVoteOp>(
+        allTensorsEncoded);
+    patterns.insert<GenericOpPattern<mlir::triton::tlx::WaveVoteOp>>(
+        typeConverter, context);
 
     // Set module attributes (same as upstream ConvertTritonToTritonGPU).
     Builder b(&getContext());

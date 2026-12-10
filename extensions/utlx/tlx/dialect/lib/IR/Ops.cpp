@@ -207,6 +207,23 @@ LogicalResult WarpBarrierArriveOp::verify() {
   return success();
 }
 
+LogicalResult WaveVoteOp::canonicalize(WaveVoteOp op,
+                                       PatternRewriter &rewriter) {
+  auto cvt = op.getPred().getDefiningOp<gpu::ConvertLayoutOp>();
+  if (!cvt)
+    return failure();
+  rewriter.modifyOpInPlace(op,
+                           [&] { op.getPredMutable().assign(cvt.getSrc()); });
+  return success();
+}
+
+LogicalResult WaveVoteOp::verify() {
+  if (getKind() != "any" && getKind() != "all")
+    return emitOpError("kind must be \"any\" or \"all\", got \"")
+           << getKind() << "\"";
+  return success();
+}
+
 } // namespace tlx
 } // namespace triton
 } // namespace mlir

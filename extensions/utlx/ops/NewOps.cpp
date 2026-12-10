@@ -1683,3 +1683,126 @@ void utlx::createReconcileRegionTypes(TritonOpBuilder &self,
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// AMD wave-level control and scheduling hints
+// ---------------------------------------------------------------------------
+
+/// utlx_wave_vote(pred, kind) -> i1: tlx.wave_vote; kind 0 = any, 1 = all.
+/// Lowered after TritonGPU-to-LLVM conversion by utlx_lower_wave_vote.
+void utlx::createWaveVote(TritonOpBuilder &self,
+                          std::vector<mlir::Value> &operands) {
+  if (operands.size() < 3)
+    return;
+  auto kind = extractConstInt(operands[2]);
+  if (!kind || (*kind != 0 && *kind != 1))
+    return;
+  auto &builder = self.getBuilder();
+  operands[0] = self.create<tlx::WaveVoteOp>(
+      builder.getI1Type(), operands[1],
+      builder.getStringAttr(*kind == 0 ? "any" : "all"));
+}
+
+/// The rocdl SchedGroupMask attribute for an integer mask (LLVM AMDGPU
+/// scheduling-class bits 0..11).
+static mlir::Attribute schedGroupMask(mlir::MLIRContext *ctx, int64_t mask) {
+  static const char *names[] = {"non_mem_non_sideeffect",
+                                "valu",
+                                "salu",
+                                "mfma_wmma",
+                                "all_vmem",
+                                "vmem_read",
+                                "vmem_write",
+                                "all_ds",
+                                "ds_read",
+                                "ds_write",
+                                "transcendental",
+                                "ldsdma"};
+  std::string text = "#rocdl<sched_group_mask ";
+  if (mask == 0) {
+    text += "none";
+  } else {
+    bool first = true;
+    for (int bit = 0; bit < 12; ++bit) {
+      if (!(mask & (int64_t{1} << bit)))
+        continue;
+      if (!first)
+        text += "|";
+      text += names[bit];
+      first = false;
+    }
+  }
+  text += ">";
+  return mlir::parseAttribute(text, ctx);
+}
+
+/// utlx_amd_sched_barrier(mask): rocdl.sched.barrier, fbtriton's
+/// tlx.amd_sched_barrier. No instruction of a class outside `mask` is
+/// scheduled across it (mask 0: none at all).
+void utlx::createAMDSchedBarrier(TritonOpBuilder &self,
+                                 std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto mask = extractConstInt(operands[1]);
+  if (!mask)
+    return;
+  auto &builder = self.getBuilder();
+  auto attr = schedGroupMask(builder.getContext(), *mask);
+  if (!attr)
+    return;
+  createRuntimeOp(builder, self.getLastLoc(), "rocdl.sched.barrier", {}, {},
+                  {builder.getNamedAttr("mask", attr)});
+}
+
+/// utlx_amd_sched_group_barrier(mask, size, sync_id):
+/// rocdl.sched.group.barrier.
+void utlx::createAMDSchedGroupBarrier(TritonOpBuilder &self,
+                                      std::vector<mlir::Value> &operands) {
+  if (operands.size() < 4)
+    return;
+  auto mask = extractConstInt(operands[1]);
+  auto size = extractConstInt(operands[2]);
+  auto syncId = extractConstInt(operands[3]);
+  if (!mask || !size || !syncId)
+    return;
+  auto &builder = self.getBuilder();
+  auto attr = schedGroupMask(builder.getContext(), *mask);
+  if (!attr)
+    return;
+  createRuntimeOp(
+      builder, self.getLastLoc(), "rocdl.sched.group.barrier", {}, {},
+      {builder.getNamedAttr("mask", attr),
+       builder.getNamedAttr("size", builder.getI32IntegerAttr(*size)),
+       builder.getNamedAttr("groupId", builder.getI32IntegerAttr(*syncId))});
+}
+
+/// utlx_amd_iglp_opt(variant): rocdl.iglp.opt.
+void utlx::createAMDIglpOpt(TritonOpBuilder &self,
+                            std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto variant = extractConstInt(operands[1]);
+  if (!variant)
+    return;
+  auto &builder = self.getBuilder();
+  createRuntimeOp(
+      builder, self.getLastLoc(), "rocdl.iglp.opt", {}, {},
+      {builder.getNamedAttr("variant", builder.getI32IntegerAttr(*variant))});
+}
+
+/// utlx_amd_readfirstlane(value) -> value: rocdl.readfirstlane on a scalar
+/// i32 / i64 / f32, fbtriton's amdg.assume_uniform. Makes a value the kernel
+/// knows is wave-uniform (a page id loaded per lane, say) an SGPR value.
+void utlx::createAMDReadFirstLane(TritonOpBuilder &self,
+                                  std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  mlir::Value value = operands[1];
+  mlir::Type ty = value.getType();
+  if (!ty.isInteger(32) && !ty.isInteger(64) && !ty.isF32())
+    return;
+  auto *op = createRuntimeOp(self.getBuilder(), self.getLastLoc(),
+                             "rocdl.readfirstlane", {ty}, {value});
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
