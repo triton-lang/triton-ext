@@ -62,6 +62,9 @@ void registerMarkBufferAccessesPass();
 std::unique_ptr<mlir::Pass> createLowerBufferAccessesPass();
 void registerLowerBufferAccessesPass();
 
+std::unique_ptr<mlir::Pass> createLowerWaveVotePass();
+void registerLowerWaveVotePass();
+
 std::unique_ptr<mlir::Pass> createAMDLowerBarrierOpsPass();
 void registerAMDLowerBarrierOpsPass();
 

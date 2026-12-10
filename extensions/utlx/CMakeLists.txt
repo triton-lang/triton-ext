@@ -99,7 +99,8 @@ add_library(${TRITON_EXT_NAME} SHARED
     # Ported passes - AMD
     passes/amd/FallbackAsyncCopy.cpp
     passes/amd/UnalignedVectorLoad.cpp
-    passes/amd/BufferOps.cpp)
+    passes/amd/BufferOps.cpp
+    passes/amd/LowerWaveVote.cpp)
 add_dependencies(${TRITON_EXT_NAME} uTLXTableGen)
 
 target_compile_definitions(${TRITON_EXT_NAME} PRIVATE

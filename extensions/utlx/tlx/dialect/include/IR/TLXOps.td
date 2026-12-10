@@ -379,4 +379,50 @@ def TLX_NamedBarrierWaitOp : TLX_Op<"named_barrier_wait",
   let assemblyFormat = "$bar `,` $numThreads attr-dict";
 }
 
+//===----------------------------------------------------------------------===//
+// Wave-level control
+//===----------------------------------------------------------------------===//
+
+def TLX_WaveVoteOp : TLX_Op<"wave_vote", [Pure]> {
+  let summary = "Vote across the lanes of the executing wavefront";
+
+  let description = [{
+    Folds the elements of `$pred` that the executing lane holds (OR for
+    `kind = "any"`, AND for `kind = "all"`), then votes across the active lanes
+    of the lane's own wavefront. The i1 result is uniform within a wavefront
+    but may differ between the wavefronts of a program, so a branch on it
+    must not contain cross-wave synchronization (barriers, or layout
+    conversions through shared memory). This is uTLX's lowering of fbtriton's
+    `ttg.warp_vote`, which upstream Triton does not have; `tlx.warp_any` /
+    `tlx.warp_all` and `tlx.warp_predicate` build it on AMD.
+
+    Which lanes (and so which wavefront) hold an element is the predicate's
+    layout. The op accepts any layout, so a layout conversion feeding it is
+    folded away: the vote reads the predicate where it was computed, and no
+    conversion through shared memory is spent on it.
+
+    The op survives TritonGPU-to-LLVM conversion untouched (its tensor
+    operand becomes an unrealized_conversion_cast of the lowered register
+    struct) and is lowered by utlx_lower_wave_vote, which runs right after
+    that conversion and emits `llvm.amdgcn.ballot` over the folded lane value.
+
+    Example:
+    ```mlir
+    %any = tlx.wave_vote "any", %pred : tensor<128x128xi1, #mma>
+    ```
+  }];
+
+  let arguments = (ins AnyTypeOf<[I1, RankedTensorOf<[I1]>]>:$pred,
+                       StrAttr:$kind);
+
+  let results = (outs I1:$result);
+
+  let assemblyFormat = "$kind `,` $pred attr-dict `:` type($pred)";
+
+  let hasVerifier = 1;
+  // A ttg.convert_layout feeding the vote is dropped: the vote reads its
+  // predicate in whatever layout produced it.
+  let hasCanonicalizeMethod = 1;
+}
+
 #endif

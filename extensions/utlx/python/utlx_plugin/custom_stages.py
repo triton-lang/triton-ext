@@ -64,9 +64,20 @@ _cached_hash = None
 
 
 def get_key():
+    """The backend cache key: these stages plus the native plugin.
+
+    libutlx.so lowers ops (tlx.wave_vote, buffer ops, ...) after TTIR, so a
+    rebuilt plugin can change a kernel's binary without changing its TTIR or
+    these stages. Hash it in, so Triton's cache never serves a kernel built by
+    another plugin build.
+    """
     global _cached_key
     if _cached_key is None:
-        _cached_key = pathlib.Path(__file__).read_text()
+        here = pathlib.Path(__file__)
+        plugin = here.parent / "libutlx.so"
+        digest = hashlib.sha256(
+            plugin.read_bytes()).hexdigest() if plugin.exists() else ""
+        _cached_key = here.read_text() + "\nlibutlx.so sha256 " + digest
     return _cached_key
 
 
@@ -101,6 +112,30 @@ def lower_warp_barrier_arrives_after_to_llvmir():
 
     add_to_llvmir_then_lower_warp_barrier_arrives._utlx = True
     ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_warp_barrier_arrives
+
+
+def lower_wave_votes_after_amd_to_llvmir():
+    """Run utlx_lower_wave_vote right after AMD's add_to_llvmir.
+
+    tlx.wave_vote (tlx.warp_any / warp_all / warp_predicate on AMD) folds the
+    register values its predicate lowers to, so it can only be lowered once
+    the TritonGPU-to-LLVM conversion has run, and make_llir runs that
+    conversion and everything after it in one pass manager. Wrap the pass
+    adder so the lowering lands directly behind the conversion, as for
+    NVIDIA's warp barrier arrives. The pass does nothing in modules without
+    wave votes.
+    """
+    ttgpuir = amd.passes.ttgpuir
+    add_to_llvmir = ttgpuir.add_to_llvmir
+    if getattr(add_to_llvmir, "_utlx", False):
+        return
+
+    def add_to_llvmir_then_lower_wave_votes(pm, *args, **kwargs):
+        add_to_llvmir(pm, *args, **kwargs)
+        passes.plugin.utlx_lower_wave_vote(pm, [])
+
+    add_to_llvmir_then_lower_wave_votes._utlx = True
+    ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_wave_votes
 
 
 def optimize_descriptor_encoding_for_tma_copies():
@@ -285,6 +320,8 @@ def inspect_stages_hook(self=None,
 
         stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(
             src, metadata)
+
+        lower_wave_votes_after_amd_to_llvmir()
 
         # As on NVIDIA: make_llir's shared-memory alias analysis (via
         # ConvertWarpPipeline and AllocateAMDGPUSharedMemory) rejects
