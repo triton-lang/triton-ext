@@ -200,6 +200,20 @@ if(EXISTS "${_utlx_tt_ops_td}")
     endif()
 endif()
 
+# ttg.local_gather / ttg.local_scatter back tlx.local_gather / local_scatter;
+# without them those two ops are not registered and decline at runtime.
+set(_utlx_ttg_ops_td
+    "${TRITON_WHEEL_INCLUDE_DIR}/triton/Dialect/TritonGPU/IR/TritonGPUOps.td")
+if(EXISTS "${_utlx_ttg_ops_td}")
+    file(READ "${_utlx_ttg_ops_td}" _utlx_ttg_ops_td_content)
+    string(FIND "${_utlx_ttg_ops_td_content}" "def TTG_LocalScatterOp"
+           _utlx_local_scatter_op_pos)
+    if(NOT _utlx_local_scatter_op_pos EQUAL -1)
+        message(STATUS "uTLX: TTG_LocalScatterOp found — enabling UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER")
+        target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER)
+    endif()
+endif()
+
 # Triton 3.9 replaced the cache/evict enums of LoadOp and
 # AsyncCopyGlobalToLocalOp with one cachePolicy attr. Triton main reports 3.9
 # too, so unlike the changes above this one can be gated on TRITON_VERSION.

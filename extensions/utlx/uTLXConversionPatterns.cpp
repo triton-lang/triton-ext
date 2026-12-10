@@ -742,6 +742,11 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::gpu::LocalLoadOp>
       // clang-format on
       >(typeConverter, context);
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+  patterns.insert<GenericOpPattern<triton::gpu::LocalGatherOp>,
+                  GenericOpPattern<triton::gpu::LocalScatterOp>>(typeConverter,
+                                                                 context);
+#endif
 #ifdef UTLX_TRITON_HAS_CAT_OP
   patterns.insert<TritonCatPattern>(typeConverter, context);
 #endif
@@ -1005,6 +1010,11 @@ public:
                                      triton::gpu::LocalLoadOp,
                                      triton::gpu::LocalStoreOp>(
         allTensorsEncoded);
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+    convTarget.addDynamicallyLegalOp<triton::gpu::LocalGatherOp,
+                                     triton::gpu::LocalScatterOp>(
+        allTensorsEncoded);
+#endif
 
     // TLX addition, NVIDIA only: tlx.async_dot_wait (ttng.warp_group_dot_wait,
     // Hopper wgmma) can wait on a value with no encoding, e.g. an accumulator
