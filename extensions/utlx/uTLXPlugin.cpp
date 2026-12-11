@@ -1025,6 +1025,15 @@ static void registerKeepPinnedLayoutsPassFn() {
   utlx::registerKeepPinnedLayoutsPass();
 }
 
+static void addLinearReductionsPass(mlir::PassManager *pm,
+                                    const std::vector<std::string> &) {
+  pm->addPass(utlx::createLinearReductionsPass());
+}
+
+static void registerLinearReductionsPassFn() {
+  utlx::registerLinearReductionsPass();
+}
+
 static void addKeepBufferOpLayoutPass(mlir::PassManager *pm,
                                       const std::vector<std::string> &) {
   pm->addPass(utlx::createKeepBufferOpLayoutPass());
@@ -1148,6 +1157,8 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
        addRecordPinnedLayoutsPass, registerRecordPinnedLayoutsPassFn},
       {"utlx_keep_pinned_layouts", TRITON_EXT_VERSION, addKeepPinnedLayoutsPass,
        registerKeepPinnedLayoutsPassFn},
+      {"utlx_linear_reductions", TRITON_EXT_VERSION, addLinearReductionsPass,
+       registerLinearReductionsPassFn},
       {"utlx_hide_volatile_loads", TRITON_EXT_VERSION, addHideVolatileLoadsPass,
        registerHideVolatileLoadsPassFn},
       {"utlx_restore_volatile_loads", TRITON_EXT_VERSION,

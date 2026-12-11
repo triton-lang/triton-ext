@@ -44,6 +44,8 @@ std::unique_ptr<mlir::Pass> createRecordPinnedLayoutsPass();
 void registerRecordPinnedLayoutsPass();
 std::unique_ptr<mlir::Pass> createKeepPinnedLayoutsPass();
 void registerKeepPinnedLayoutsPass();
+std::unique_ptr<mlir::Pass> createLinearReductionsPass();
+void registerLinearReductionsPass();
 
 // AMD passes
 std::unique_ptr<mlir::Pass> createFallbackAsyncCopyPass();

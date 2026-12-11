@@ -318,6 +318,11 @@ def inspect_stages_hook(self=None,
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
+            # uTLX: fold each thread's elements of a float sum in order, as
+            # the fork does on AMD (stock reduces them as a tree of packed
+            # adds: other bits). Last, so no pass above folds the renaming
+            # reshapes it adds.
+            passes.plugin.utlx_linear_reductions(pm, [])
             # Consume tlx.warp_pipeline_stage border markers. Gluon runs this in
             # gluon_to_ttgir; make_llir already runs the conversion. Last, so
             # the cleanup passes above cannot strip the markers first.
