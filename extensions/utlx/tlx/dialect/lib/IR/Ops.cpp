@@ -22,10 +22,10 @@ namespace tlx {
 //-- RequireLayoutOp --
 
 OpFoldResult RequireLayoutOp::fold(FoldAdaptor adaptor) {
-  if (getType() == getSrc().getType()) {
-    // no-op
+  // A pinned require marks the value for uTLX's reduction-order passes even
+  // when its source already has the layout.
+  if (getType() == getSrc().getType() && !(*this)->hasAttr("utlx.pinned"))
     return getSrc();
-  }
   return {};
 }
 

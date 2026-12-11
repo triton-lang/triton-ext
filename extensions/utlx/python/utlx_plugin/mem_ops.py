@@ -742,7 +742,7 @@ def local_load(
         result = tl.tensor(output, block_type)
         if layout is not None:
             from .layout_ops import _require
-            result = _require(_semantic, result, layout)
+            result = _require(_semantic, result, layout, pin=True)
         return result
 
 
