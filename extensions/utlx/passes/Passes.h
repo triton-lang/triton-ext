@@ -40,6 +40,14 @@ std::unique_ptr<mlir::Pass> createKeepLoadLayoutPass();
 void registerKeepLoadLayoutPass();
 std::unique_ptr<mlir::Pass> createRematDotOperandSlicesPass();
 void registerRematDotOperandSlicesPass();
+std::unique_ptr<mlir::Pass> createRecordPinnedLayoutsPass();
+void registerRecordPinnedLayoutsPass();
+std::unique_ptr<mlir::Pass> createKeepPinnedLayoutsPass();
+void registerKeepPinnedLayoutsPass();
+std::unique_ptr<mlir::Pass> createLinearReductionsPass();
+void registerLinearReductionsPass();
+std::unique_ptr<mlir::Pass> createContractToFmaPass();
+void registerContractToFmaPass();
 
 // AMD passes
 std::unique_ptr<mlir::Pass> createFallbackAsyncCopyPass();
@@ -68,6 +76,8 @@ void registerLowerBufferAccessesPass();
 
 std::unique_ptr<mlir::Pass> createLowerWaveVotePass();
 void registerLowerWaveVotePass();
+std::unique_ptr<mlir::Pass> createContractFloatOpsPass();
+void registerContractFloatOpsPass();
 
 std::unique_ptr<mlir::Pass> createAMDLowerBarrierOpsPass();
 void registerAMDLowerBarrierOpsPass();

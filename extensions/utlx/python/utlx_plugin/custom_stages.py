@@ -133,6 +133,10 @@ def lower_wave_votes_after_amd_to_llvmir():
     def add_to_llvmir_then_lower_wave_votes(pm, *args, **kwargs):
         add_to_llvmir(pm, *args, **kwargs)
         passes.plugin.utlx_lower_wave_vote(pm, [])
+        # uTLX: the fork marks float ops contractable before the LLVM
+        # optimizer when FP fusion is on (make_amd_llir_wrapper tags those
+        # modules).
+        passes.plugin.utlx_contract_float_ops(pm, [])
 
     add_to_llvmir_then_lower_wave_votes._utlx = True
     ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_wave_votes
@@ -192,6 +196,10 @@ def inspect_stages_hook(self=None,
             # Phase 1: Plugin ConvertTritonToTritonGPU
             pm = ir.pass_manager(mod.context)
             pm.enable_debug()
+            # uTLX: while tlx.require_layout still marks the pinned values,
+            # record the layout each reduction or scan of one was written in
+            # (utlx_keep_pinned_layouts puts it back after the layout passes).
+            passes.plugin.utlx_record_pinned_layouts(pm, [])
             passes.plugin.utlx_convert_triton_to_tritongpu(
                 pm, [
                     f"hip:{target}",
@@ -272,8 +280,10 @@ def inspect_stages_hook(self=None,
                 amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
             # uTLX: the layout passes are done; put tlx.buffer_* ops back in
-            # the layout their contiguity was promised for.
+            # the layout their contiguity was promised for, and reductions of
+            # pinned values in the layout that fixes their order.
             passes.plugin.utlx_keep_buffer_op_layout(pm, [])
+            passes.plugin.utlx_keep_pinned_layouts(pm, [])
             # uTLX: again, for the accesses a pass above rebuilt (e.g.
             # OptimizeEpilogue's stores).
             passes.plugin.utlx_mark_buffer_accesses(pm, [])
@@ -312,6 +322,16 @@ def inspect_stages_hook(self=None,
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
+            # uTLX: fold each thread's elements of a float sum in order, as
+            # the fork does on AMD (stock reduces them as a tree of packed
+            # adds: other bits). Last, so no pass above folds the renaming
+            # reshapes it adds.
+            passes.plugin.utlx_linear_reductions(pm, [])
+            # uTLX: fuse multiply-adds as the fork's LLVM does (first product
+            # of a sum of two), before the SLP vectorizer can pack both
+            # products into one vector multiply and fuse neither.
+            if options.enable_fp_fusion:
+                passes.plugin.utlx_contract_to_fma(pm, [])
             # Consume tlx.warp_pipeline_stage border markers. Gluon runs this in
             # gluon_to_ttgir; make_llir already runs the conversion. Last, so
             # the cleanup passes above cannot strip the markers first.
@@ -339,6 +359,9 @@ def inspect_stages_hook(self=None,
             passes.plugin.utlx_storage_alias_lowering(pm, [])
             passes.plugin.utlx_rewrite_local_alias(pm, [])
             pm.run(mod, 'utlx_storage_alias')
+            if options.enable_fp_fusion:
+                mod.set_attr("utlx.contract_fp",
+                             ir.builder(mod.context).get_unit_attr())
             return original_amd_llir(mod, metadata)
 
         stages["llir"] = make_amd_llir_wrapper
