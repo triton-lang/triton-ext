@@ -20,6 +20,11 @@ name: Publish triton-utlx
 # `pypi` (and the same on test.pypi.org with environment `testpypi`).
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'extensions/utlx/**'
+      - '.github/workflows/**'
   workflow_dispatch:
     inputs:
       version:
@@ -34,18 +39,27 @@ on:
         options: [none, testpypi, pypi]
         default: none
 
+# Hold the lock from version selection through upload, including manual PyPI runs.
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.publish_to == 'pypi') && 'publish-triton-utlx-pypi' || format('publish-triton-utlx-{0}', github.run_id) }}
+  queue: max
+
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build triton-utlx ${{ inputs.version }}
+    name: Build triton-utlx ${{ inputs.version || '(automatic version)' }}
+    if: github.event_name == 'workflow_dispatch' || vars.UTLX_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-22.04
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 300
     defaults: {run: {shell: bash}}
     env:
       VERSION: ${{ inputs.version }}
+      PUBLISH_TO: ${{ github.event_name == 'push' && 'pypi' || inputs.publish_to }}
+    outputs:
+      publish_to: ${{ steps.versions.outputs.publish_to }}
 
     steps:
       - name: Checkout triton-ext
@@ -56,19 +70,19 @@ jobs:
         run: |
           PYPROJECT=extensions/utlx/pyproject.toml
           TRITON_VERSION=$(sed -nE 's/.*"triton~=([0-9.]+)".*/\1/p' "$PYPROJECT")
-          if [ -z "$TRITON_VERSION" ]; then
-            echo "::error::no \"triton~=X.Y.Z\" dependency in $PYPROJECT"
+          if [[ ! "$TRITON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected one \"triton~=X.Y.Z\" dependency in $PYPROJECT"
             exit 1
           fi
-          # The wheel's triton~= pin only stays truthful if the version tracks
-          # the Triton release it was built against.
-          case "$VERSION" in
-            "$TRITON_VERSION" | "$TRITON_VERSION".post[0-9]*) ;;
-            *)
-              echo "::error::version $VERSION must be $TRITON_VERSION or $TRITON_VERSION.postN"
-              exit 1
-              ;;
-          esac
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION=$(/opt/python/cp311-cp311/bin/python extensions/utlx/scripts/next_pypi_version.py triton-utlx "$TRITON_VERSION")
+          fi
+          # Validate before writing VERSION to GITHUB_ENV and using it in sed.
+          if [[ "$VERSION" != "$TRITON_VERSION" &&
+                ( "$VERSION" != "$TRITON_VERSION".post* || ! ${VERSION#"$TRITON_VERSION".post} =~ ^[0-9]+$ ) ]]; then
+            echo "::error::version must be $TRITON_VERSION or $TRITON_VERSION.postN"
+            exit 1
+          fi
           # PYPI_README.md becomes the PyPI project description; keep its
           # heading from advertising a Triton line the wheel was not built for.
           README=extensions/utlx/PYPI_README.md
@@ -78,6 +92,8 @@ jobs:
             exit 1
           fi
           echo "triton_version=$TRITON_VERSION" >> "$GITHUB_OUTPUT"
+          echo "publish_to=$PUBLISH_TO" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Building triton-utlx $VERSION against Triton v$TRITON_VERSION"
           # Pin Triton's download cache (LLVM lives under it) to a known path.
           echo "TRITON_HOME=$GITHUB_WORKSPACE/.triton-home" >> "$GITHUB_ENV"
@@ -191,13 +207,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish to ${{ inputs.publish_to }}
+    name: Publish to ${{ needs.build.outputs.publish_to }}
     needs: build
-    if: inputs.publish_to != 'none'
+    if: needs.build.outputs.publish_to == 'pypi' || needs.build.outputs.publish_to == 'testpypi'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.publish_to }}
-      url: ${{ inputs.publish_to == 'pypi' && 'https://pypi.org/p/triton-utlx' || 'https://test.pypi.org/p/triton-utlx' }}
+      name: ${{ needs.build.outputs.publish_to }}
+      url: ${{ needs.build.outputs.publish_to == 'pypi' && 'https://pypi.org/p/triton-utlx' || 'https://test.pypi.org/p/triton-utlx' }}
     permissions:
       id-token: write  # PyPI Trusted Publishing (OIDC)
     steps:
@@ -211,4 +227,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
-          repository-url: ${{ inputs.publish_to == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          repository-url: ${{ needs.build.outputs.publish_to == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
