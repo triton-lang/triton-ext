@@ -29,9 +29,12 @@ def next_version(pin: str, latest: str, releases: Iterable[str]) -> str:
     pinned = _RELEASE.fullmatch(pin)
     published = _RELEASE.fullmatch(latest)
     if not pinned or pinned[2] or not published:
-        raise ValueError(f"Unexpected Triton or PyPI version: {pin!r}, {latest!r}")
-    if tuple(map(int, published[1].split("."))) > tuple(map(int, pin.split("."))):
-        raise ValueError(f"PyPI version {latest} is newer than pinned Triton {pin}")
+        raise ValueError(
+            f"Unexpected Triton or PyPI version: {pin!r}, {latest!r}")
+    if tuple(map(int,
+                 published[1].split("."))) > tuple(map(int, pin.split("."))):
+        raise ValueError(
+            f"PyPI version {latest} is newer than pinned Triton {pin}")
 
     # Consider all recorded releases, not just the latest one: a yanked
     # version may not be shown as latest, but PyPI won't let us reuse it.
@@ -49,11 +52,14 @@ def main() -> None:
     parser.add_argument("pin")
     args = parser.parse_args()
     # Another queued workflow may have published just before this run started.
-    request = Request(f"https://pypi.org/pypi/{args.project}/json?run={uuid4().hex}",
-                      headers={"Cache-Control": "no-cache"})
+    request = Request(
+        f"https://pypi.org/pypi/{args.project}/json?run={uuid4().hex}",
+        headers={"Cache-Control": "no-cache"})
     with urlopen(request, timeout=30) as response:
         metadata = json.load(response)
-    print(next_version(args.pin, metadata["info"]["version"], metadata["releases"]))
+    print(
+        next_version(args.pin, metadata["info"]["version"],
+                     metadata["releases"]))
 
 
 if __name__ == "__main__":

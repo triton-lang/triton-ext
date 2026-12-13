@@ -34,11 +34,12 @@ variables → Actions → Variables**. Remove the variable to stop new automatic
 builds; cancel any already-running release separately if needed.
 
 When enabled, pushes to `main` that change `extensions/utlx/**` or
-`.github/workflows/**` start both wheel workflows. Each builds the pushed commit,
-reads its own package's PyPI release history, and chooses the next version for its
-Triton pin. For example, `3.9.0.post8` becomes `3.9.0.post9`. The first publish for
-a new Triton pin uses the bare version. Runs queue per package so a second
-automatic run does not choose its version while the first is still publishing.
+`.github/workflows/**` start both wheel workflows. Each builds the pushed
+commit, reads its own package's PyPI release history, and chooses the next
+version for its Triton pin. For example, `3.9.0.post8` becomes `3.9.0.post9`.
+The first publish for a new Triton pin uses the bare version. Runs queue per
+package so a second automatic run does not choose its version while the first is
+still publishing.
 
 Existing manual dispatches still work, including `publish_to=none` for a
 build-only test. Automatic uploads use the same `pypi` environment and Trusted
