@@ -5,6 +5,8 @@ any changes to a fork of Triton.
 
 ## Install against the Triton that ships with PyTorch
 
+* This is a test of auto-publish
+
 µTLX runs on the stock `triton` wheel PyTorch depends on, with no Triton build
 of your own:
 
