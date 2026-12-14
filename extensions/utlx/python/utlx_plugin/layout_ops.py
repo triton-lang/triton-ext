@@ -476,8 +476,10 @@ def buffer_load(base,
 
     The result has the layout of ``offsets``, if they carry one. On AMD, for
     laid-out offsets, this is the fork's amdg.buffer_load, with
-    ``contiguity`` as its trusted vector width. Otherwise it is a load of
-    ``base + offsets``, with ``contiguity`` as axis-analysis hints.
+    ``contiguity`` as its trusted vector width. For offsets without an
+    explicit layout on AMD, the compiler must establish the full group along
+    the last dimension; it cannot silently use a narrower register group.
+    Other backends use ``base + offsets`` with axis-analysis hints.
     """
     from ._compat import checked_handle
     from .amd_ops import (_buffer_access_ptrs, _buffer_operands,
@@ -485,14 +487,27 @@ def buffer_load(base,
                           _set_cache_policy, _verify_buffer_ops)
     _verify_buffer_ops(base, offsets, _uw(mask), _uw(other))
     _check_contiguity(contiguity)
-    if not _native_buffer_ops(_semantic, offsets, cache):
-        return _load_keeping_layout(_buffer_access_ptrs(
-            _semantic, base, offsets, contiguity),
-                                    mask,
-                                    other,
-                                    cache,
-                                    _semantic=_semantic)
     b = _semantic.builder
+    if not _native_buffer_ops(_semantic, offsets, cache):
+        width = _uw(contiguity)
+        required = (getattr(b.options, "backend_name", None) == "hip"
+                    and width > 1
+                    and not isinstance(offsets.type, _carrier_type))
+        # The group promises adjacent addresses, not base-pointer alignment.
+        if required:
+            assert width <= _uw(offsets.type.shape[-1]), (
+                f"buffer_load contiguity {width} exceeds the last dimension")
+        ptrs = _buffer_access_ptrs(_semantic, base, offsets,
+                                   1 if required else contiguity)
+        out = _load_keeping_layout(ptrs,
+                                   mask,
+                                   other,
+                                   cache,
+                                   _semantic=_semantic)
+        if required:
+            out.handle.set_attr("utlx.buffer_load_contiguity",
+                                b.get_int32_attr(width))
+        return out
     handle = checked_handle(
         b.utlx_buffer_load(
             _buffer_operands(_semantic, base, offsets, mask, other) +

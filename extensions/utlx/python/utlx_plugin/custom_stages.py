@@ -285,9 +285,9 @@ def inspect_stages_hook(self=None,
                 amd.passes.ttgpuir.add_canonicalize_pointers(pm)
                 passes.plugin.utlx_restore_buffer_op_bases(pm, [])
                 passes.common.add_canonicalizer(pm)
-                # uTLX: stock ConvertToBufferOps would turn a volatile load into a
-                # side-effect-free buffer load, erasing spin-wait loops (cross-rank
-                # barriers). fbtriton's pass skips volatile loads; hide them here.
+                # uTLX: hide volatile loads (the stock pass would erase their
+                # volatile semantics) and loads whose user-supplied width must
+                # survive for the plugin to establish the full register group.
                 passes.plugin.utlx_hide_volatile_loads(pm, [])
                 amd.passes.ttgpuir.add_convert_to_buffer_ops(
                     pm,
