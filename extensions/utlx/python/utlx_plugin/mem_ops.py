@@ -585,6 +585,81 @@ def local_reinterpret(
 
 
 @tl.builtin
+def local_reshape(
+    src: tlx.buffered_tensor,
+    shape: list[tl.constexpr],
+    _semantic=None,
+) -> tlx.buffered_tensor:
+    """Reshape a shared-memory descriptor without moving data."""
+    assert isinstance(
+        src,
+        tlx.buffered_tensor) and src.type.storage == tlx.storage_kind.smem, (
+            "TLX local_reshape only supports SMEM")
+    shape = [int(tl._unwrap_if_constexpr(d)) for d in shape]
+    b = _semantic.builder
+    handle = checked_handle(
+        b.utlx_memdesc_reshape([src.handle] + [b.get_int64(d) for d in shape]),
+        "local_reshape")
+    layout = tlx.swizzled_shared_layout_encoding.make_default(rank=len(shape))
+    return tlx.buffered_tensor(handle, src.type.scalar, shape, src.type.num,
+                               src.type.storage, layout)
+
+
+@tl.builtin
+def local_gather(
+    src: tlx.buffered_tensor,
+    indices: tl.tensor,
+    axis: int,
+    token: Optional[tlx.async_token] = None,
+    _semantic=None,
+) -> tl.tensor:
+    """Gather elements from shared memory along ``axis`` at ``indices``.
+
+    ``result[i...] = src[i... with i[axis] replaced by indices[i...]]``; the
+    result has the shape of ``indices``. ``token`` is accepted for
+    compatibility with fork TLX and not used.
+    """
+    assert src.type.storage == tlx.storage_kind.smem, "local_gather only supports shared memory!"
+    axis = int(tl._unwrap_if_constexpr(axis))
+    indices = _semantic._drop_layout(indices) if hasattr(
+        _semantic, "_drop_layout") else indices
+    b = _semantic.builder
+    handle = checked_handle(
+        b.utlx_local_gather([src.handle, indices.handle,
+                             b.get_int32(axis)]), "local_gather")
+    return tl.tensor(handle,
+                     tl.block_type(src.type.element_ty, indices.type.shape))
+
+
+@tl.builtin
+def local_scatter(
+    dst: tlx.buffered_tensor,
+    src: tl.tensor,
+    indices: tl.tensor,
+    axis: int,
+    token: Optional[tlx.async_token] = None,
+    _semantic=None,
+) -> tl.tensor:
+    """Scatter ``src`` into shared memory along ``axis`` at ``indices``.
+
+    ``dst[i... with i[axis] replaced by indices[i...]] = src[i...]``; ``src``
+    and ``indices`` have the same shape. Where two elements hit the same
+    location, which one lands is unspecified. ``token`` is accepted for
+    compatibility with fork TLX and not used.
+    """
+    assert dst.type.storage == tlx.storage_kind.smem, "local_scatter only supports shared memory!"
+    axis = int(tl._unwrap_if_constexpr(axis))
+    if hasattr(_semantic, "_drop_layout"):
+        src, indices = _semantic._drop_layout(src), _semantic._drop_layout(
+            indices)
+    b = _semantic.builder
+    b.utlx_local_scatter(
+        [dst.handle, src.handle, indices.handle,
+         b.get_int32(axis)])
+    return tl.tensor(src.handle, tl.void)
+
+
+@tl.builtin
 def async_load(
     src: tl.tensor,
     result: tlx.buffered_tensor,

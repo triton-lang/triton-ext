@@ -9,6 +9,9 @@ require_layout/release_layout lower to tlx.require_layout / tlx.release_layout,
 which the plugin's ConvertTritonToTritonGPU turns into ttg.convert_layout.
 """
 
+import functools
+import inspect
+
 import triton.language as tlang
 import triton.language.core as tl
 
@@ -126,7 +129,25 @@ class dot_operand_layout_encoding(_register_layout):
                                               self.k_width)
 
 
-@tl.builtin
+def _layout_builtin(fn):
+    """A builtin that also runs outside a jit body, as the fork's layouts do.
+
+    Called from a jit function it gets ``_semantic`` like any builtin. Called
+    without one -- from a ``@triton.constexpr_function`` or Python code that
+    builds layouts ahead of the kernel -- it returns the layout object itself;
+    the forms that need the kernel (e.g. the default warp grid) raise.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    setattr(wrapper, tl.TRITON_BUILTIN, True)
+    wrapper.signature = inspect.signature(fn)
+    return wrapper
+
+
+@_layout_builtin
 def amd_mfma_layout(version,
                     instr_shape,
                     transposed=False,
@@ -139,7 +160,8 @@ def amd_mfma_layout(version,
         instr_shape: [M, N, K] of the MFMA instruction, e.g. [16, 16, 32].
         transposed: whether the MFMA result is stored transposed.
         warps_per_cta: warp grid, e.g. [4, 1], or [B, M, N] for a batched
-            (rank-3) layout. Defaults to [num_warps, 1].
+            (rank-3) layout. Defaults to [num_warps, 1] inside a jit
+            function; required outside one.
     """
     version = _uw(version)
     transposed = _uw(transposed)
@@ -149,6 +171,9 @@ def amd_mfma_layout(version,
             f"instr_shape must be [M, N, K]; got {len(instr_shape)} entries")
 
     if warps_per_cta is None:
+        if _semantic is None:
+            raise ValueError("amd_mfma_layout outside a jit function needs "
+                             "warps_per_cta")
         warps_per_cta = [_semantic.builder.options.num_warps, 1]
     else:
         warps_per_cta = [_uw(v) for v in _uw(warps_per_cta)]
@@ -156,12 +181,12 @@ def amd_mfma_layout(version,
         raise ValueError("warps_per_cta must have 2 entries (or 3 with a "
                          f"leading batch dim); got {len(warps_per_cta)}")
 
-    return tl.constexpr(
-        amd_mfma_layout_encoding(int(version), instr_shape, bool(transposed),
-                                 warps_per_cta))
+    layout = amd_mfma_layout_encoding(int(version), instr_shape,
+                                      bool(transposed), warps_per_cta)
+    return layout if _semantic is None else tl.constexpr(layout)
 
 
-@tl.builtin
+@_layout_builtin
 def dot_operand_layout(op_idx, parent, k_width=None, _semantic=None):
     """Layout for dot operand ``op_idx`` (0=lhs, 1=rhs) of an mma ``parent``.
 
@@ -175,8 +200,11 @@ def dot_operand_layout(op_idx, parent, k_width=None, _semantic=None):
         if not k_width:
             raise ValueError("dot_operand_layout of an AMD MFMA layout needs "
                              "k_width")
-        return tl.constexpr(
-            dot_operand_layout_encoding(int(op_idx), parent, int(k_width)))
+        layout = dot_operand_layout_encoding(int(op_idx), parent, int(k_width))
+        return layout if _semantic is None else tl.constexpr(layout)
+    if _semantic is None:
+        raise ValueError("dot_operand_layout of a layout value (not a layout "
+                         "encoding) needs a jit function")
     b = _semantic.builder
     args = [
         parent.handle,

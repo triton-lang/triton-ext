@@ -26,6 +26,27 @@ Pick the next unused version first (see
 [Choosing a version](#choosing-a-version)). PyPI never accepts the same version
 twice.
 
+## Automatic releases on `main`
+
+Automatic publishing is off until a repository maintainer sets the Actions
+repository variable `UTLX_AUTO_PUBLISH` to `true` under **Settings → Secrets and
+variables → Actions → Variables**. Remove the variable to stop new automatic
+builds; cancel any already-running release separately if needed.
+
+When enabled, pushes to `main` that change `extensions/utlx/**` or
+`.github/workflows/**` start both wheel workflows. Each builds the pushed
+commit, reads its own package's PyPI release history, and chooses the next
+version for its Triton pin. For example, `3.9.0.post8` becomes `3.9.0.post9`.
+The first publish for a new Triton pin uses the bare version. Runs queue per
+package so a second automatic run does not choose its version while the first is
+still publishing.
+
+Existing manual dispatches still work, including `publish_to=none` for a
+build-only test. Automatic uploads use the same `pypi` environment and Trusted
+Publisher settings as manual uploads. Check that both packages have a Trusted
+Publisher and that any required environment reviewers are available before
+enabling.
+
 ## Prerequisites
 
 - The [`gh` CLI](https://cli.github.com/), logged in (`gh auth login`) as an
@@ -168,4 +189,5 @@ When the plugin moves to a new Triton (say 3.10.0):
 1. Update `version = "3.10.0"` in `pyproject.toml` too. The workflow overwrites
    it, but [`build-wheel-local.sh`](BUILDING.md) requires it to match the pin.
 1. Update the first line of `PYPI_README.md` to say `Triton 3.10 build`.
-1. Merge, then publish `3.10.0` (or `3.10.0.post1`) with the commands above.
+1. Merge. If automatic publishing is off, publish `3.10.0` (or `3.10.0.post1`)
+   with the commands above.
