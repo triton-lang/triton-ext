@@ -192,11 +192,15 @@ def test_pinned_reductions_keep_their_layout():
                                        num_warps=4)
         bad += int((o1.view(torch.int32) != o2.view(torch.int32)).sum())
     assert bad == 0
-    reduced = re.findall(
-        r"\}\) \{utlx.pinned_layout = (#\w+)\} : "
-        r"\(tensor<512xf32, (#\w+)>\)", compiled.asm["ttgir"])
-    assert len(reduced) == 16 and all(pin == enc for pin, enc in reduced), \
-        reduced
+    # Each reduction first folds its thread's values in order (see
+    # test_amd_linear_reductions.py), starting from the pinned layout.
+    ttgir = compiled.asm["ttgir"]
+    pinned = re.findall(r"\}\) \{utlx.pinned_layout = (#\w+)\} : ", ttgir)
+    folded = re.findall(
+        r"tt.reshape %\S+ efficient_layout : tensor<512xf32, (#\w+)>", ttgir)
+    assert len(pinned) == 16 and len(folded) == 16, (pinned, folded)
+    assert len(set(pinned)) == 1 and set(folded) == set(pinned), (pinned,
+                                                                  folded)
 
 
 def _row_layout(h, nw):

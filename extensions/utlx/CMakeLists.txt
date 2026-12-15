@@ -90,6 +90,8 @@ add_library(${TRITON_EXT_NAME} SHARED
     # Layout passes
     passes/DotOperandLocalLoad.cpp
     passes/KeepLoadLayout.cpp
+    passes/LinearReductions.cpp
+    passes/ContractToFma.cpp
     passes/PinnedLayouts.cpp
     passes/RematDotOperandSlices.cpp
     # Ported passes - NVIDIA
@@ -103,7 +105,8 @@ add_library(${TRITON_EXT_NAME} SHARED
     passes/amd/BufferOps.cpp
     passes/amd/LowerRematerializedRange.cpp
     passes/amd/ScaledDotRegisterClass.cpp
-    passes/amd/LowerWaveVote.cpp)
+    passes/amd/LowerWaveVote.cpp
+    passes/amd/ContractFloatOps.cpp)
 add_dependencies(${TRITON_EXT_NAME} uTLXTableGen)
 
 target_compile_definitions(${TRITON_EXT_NAME} PRIVATE

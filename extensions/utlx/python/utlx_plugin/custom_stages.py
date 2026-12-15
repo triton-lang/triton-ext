@@ -133,6 +133,10 @@ def wrap_amd_to_llvmir():
         passes.plugin.utlx_lower_rematerialized_range(pm, [])
         add_to_llvmir(pm, *args, **kwargs)
         passes.plugin.utlx_lower_wave_vote(pm, [])
+        # uTLX: the fork marks float ops contractable before the LLVM
+        # optimizer when FP fusion is on (make_amd_llir_wrapper tags those
+        # modules).
+        passes.plugin.utlx_contract_float_ops(pm, [])
 
     add_to_llvmir_with_utlx._utlx = True
     ttgpuir.add_to_llvmir = add_to_llvmir_with_utlx
@@ -320,6 +324,16 @@ def inspect_stages_hook(self=None,
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
+            # uTLX: fold each thread's elements of a float sum in order, as
+            # the fork does on AMD (stock reduces them as a tree of packed
+            # adds: other bits). Last, so no pass above folds the renaming
+            # reshapes it adds.
+            passes.plugin.utlx_linear_reductions(pm, [])
+            # uTLX: fuse multiply-adds as the fork's LLVM does (first product
+            # of a sum of two), before the SLP vectorizer can pack both
+            # products into one vector multiply and fuse neither.
+            if options.enable_fp_fusion:
+                passes.plugin.utlx_contract_to_fma(pm, [])
             # Consume tlx.warp_pipeline_stage border markers. Gluon runs this in
             # gluon_to_ttgir; make_llir already runs the conversion. Last, so
             # the cleanup passes above cannot strip the markers first.
@@ -347,6 +361,9 @@ def inspect_stages_hook(self=None,
             passes.plugin.utlx_storage_alias_lowering(pm, [])
             passes.plugin.utlx_rewrite_local_alias(pm, [])
             pm.run(mod, 'utlx_storage_alias')
+            if options.enable_fp_fusion:
+                mod.set_attr("utlx.contract_fp",
+                             ir.builder(mod.context).get_unit_attr())
             return original_amd_llir(mod, metadata)
 
         stages["llir"] = make_amd_llir_wrapper
