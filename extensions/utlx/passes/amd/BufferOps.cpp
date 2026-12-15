@@ -63,6 +63,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
@@ -234,6 +235,10 @@ public:
 // spin-wait loop around it (a cross-rank barrier) is erased as dead code.
 // fbtriton's pass refuses volatile loads ("volatile access cannot use buffer
 // ops"); routing the pointer through an integer gives the same result here.
+// A fallback load's full frontend requirement; do not let the stock
+// ConvertToBufferOps replace the load and discard this attribute.
+constexpr llvm::StringLiteral kBufferLoadContiguityAttr =
+    "utlx.buffer_load_contiguity";
 constexpr llvm::StringLiteral kHiddenVolatileAttr = "utlx.hidden_volatile_ptr";
 
 class UTLXHideVolatileLoadsPass
@@ -246,14 +251,14 @@ public:
     return "utlx-hide-volatile-loads";
   }
   llvm::StringRef getDescription() const override {
-    return "Route volatile tt.load pointers through an integer so "
-           "ConvertToBufferOps keeps them as global loads";
+    return "Hide volatile and explicitly sized tt.load pointers from "
+           "ConvertToBufferOps";
   }
 
   void runOnOperation() override {
     mlir::OpBuilder builder(&getContext());
     getOperation().walk([&](tt::LoadOp op) {
-      if (!op.getIsVolatile())
+      if (!op.getIsVolatile() && !op->hasAttr(kBufferLoadContiguityAttr))
         return;
       mlir::Value ptr = op.getPtr();
       mlir::Type intType = builder.getI64Type();
@@ -384,6 +389,46 @@ public:
   }
 };
 
+// The frontend promises adjacency along the last dimension for offsets
+// without an explicit layout. Layout selection happens here, once the normal
+// layout passes are done, so they cannot move the buffer access afterward.
+mlir::FailureOr<mlir::Attribute>
+getRequiredLoadLayout(mlir::Operation *op, mlir::RankedTensorType type,
+                      unsigned width) {
+  unsigned dim = type.getRank() - 1;
+  auto encoding = type.getEncoding();
+  auto blocked = mlir::dyn_cast<ttg::BlockedEncodingAttr>(encoding);
+  auto shapePerCTA = ttg::getShapePerCTA(type);
+  unsigned warps = ttg::lookupNumWarps(op);
+  unsigned warpSize = ttg::TritonGPUDialect::getThreadsPerWarp(
+      op->getParentOfType<mlir::ModuleOp>());
+  auto fitsLayout = [&](mlir::RankedTensorType tensor) {
+    return ttg::getOrder(tensor).front() == dim &&
+           ttg::getContigPerThread(tensor)[dim] >= width;
+  };
+  if (fitsLayout(type))
+    return encoding;
+  if (blocked && shapePerCTA[dim] >= width &&
+      mlir::product<int64_t>(shapePerCTA) / (warps * warpSize) >= width) {
+    llvm::SmallVector<unsigned> order{dim};
+    for (unsigned axis : blocked.getOrder())
+      if (axis != dim)
+        order.push_back(axis);
+    llvm::SmallVector<unsigned> sizePerThread(type.getRank(), 1);
+    sizePerThread[dim] = width;
+    auto layout = ttg::BlockedEncodingAttr::get(
+        op->getContext(), type.getShape(), sizePerThread, order, warps,
+        warpSize, blocked.getCGALayout());
+    if (fitsLayout(type.cloneWithEncoding(layout)))
+      return mlir::Attribute(layout);
+  }
+  op->emitOpError() << "buffer_load contiguity " << width
+                    << " cannot be established along the last dimension of "
+                    << type << "; reduce contiguity or choose a layout with "
+                    << "tlx.require_layout";
+  return mlir::failure();
+}
+
 class UTLXLowerBufferAccessesPass
     : public mlir::PassWrapper<UTLXLowerBufferAccessesPass,
                                mlir::OperationPass<mlir::ModuleOp>> {
@@ -403,13 +448,21 @@ public:
     // before any rewrite.
     tt::ModuleAxisInfoAnalysis axisInfo(mod);
     llvm::SmallVector<std::pair<mlir::Operation *, unsigned>> accesses;
-    mod.walk([&](mlir::Operation *op) {
-      if (!op->hasAttr(kBufferAccessAttr))
-        return;
+    auto result = mod.walk([&](mlir::Operation *op) {
+      auto required =
+          op->getAttrOfType<mlir::IntegerAttr>(kBufferLoadContiguityAttr);
+      if (!op->hasAttr(kBufferAccessAttr) && !required)
+        return mlir::WalkResult::advance();
       op->removeAttr(kBufferAccessAttr);
       mlir::Value ptr = getAccessPtr(op);
-      if (!ptr || !getBufferPtr(ptr))
-        return;
+      if (!ptr || !getBufferPtr(ptr)) {
+        if (required) {
+          op->emitOpError("cannot preserve buffer_load contiguity: expected "
+                          "a scalar base with i32 tensor offsets");
+          return mlir::WalkResult::interrupt();
+        }
+        return mlir::WalkResult::advance();
+      }
       auto ptrTy = mlir::cast<mlir::RankedTensorType>(ptr.getType());
       unsigned contiguity = std::min<unsigned>(
           128 / tt::getPointeeBitWidth(ptrTy), axisInfo.getContiguity(ptr));
@@ -419,7 +472,10 @@ public:
       if (mask && !isSplatTrue(mask))
         contiguity = std::min(contiguity, axisInfo.getMaskAlignment(mask));
       accesses.emplace_back(op, contiguity);
+      return mlir::WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return signalPassFailure();
     // The marks are spent; keep them out of the IR that follows.
     mod.walk([](tt::AddPtrOp addPtr) { addPtr->removeAttr(kBufferPtrAttr); });
 
@@ -440,6 +496,20 @@ private:
     auto store = mlir::dyn_cast<tt::StoreOp>(op);
     auto accessTy = mlir::cast<mlir::RankedTensorType>(
         load ? load.getType() : store.getValue().getType());
+
+    mlir::Attribute requiredLayout = accessTy.getEncoding();
+    if (auto required =
+            op->getAttrOfType<mlir::IntegerAttr>(kBufferLoadContiguityAttr)) {
+      unsigned width = required.getInt();
+      auto layout = getRequiredLoadLayout(op, accessTy, width);
+      if (mlir::failed(layout))
+        return mlir::failure();
+      requiredLayout = *layout;
+      // The layout must establish the whole group even if stock LLVM lowering
+      // needs several 128-bit transactions to load it.
+      unsigned elemBits = tt::getPointeeBitWidth(getAccessPtr(op).getType());
+      contiguity = std::min(width, 128 / elemBits);
+    }
 
     // The offsets in the access's layout: the pointer may have been laid out
     // anew after the addptr.
@@ -491,6 +561,8 @@ private:
     if (load)
       load.getResult().replaceAllUsesWith(bufferOp->getResult(0));
     op->erase();
+    if (requiredLayout != accessTy.getEncoding())
+      rebuildInLayout(bufferOp, requiredLayout);
     return mlir::success();
   }
 };
