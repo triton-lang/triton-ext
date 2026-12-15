@@ -1325,6 +1325,8 @@ def tdm_async_load(
     cache_modifier: str = "",
     scope=None,
     cache_policy=None,
+    *,
+    clamp_bounds: tl.constexpr = True,
     _semantic=None,
 ) -> tlx.async_token:
     """Asynchronously copy a descriptor tile from global to shared memory.
@@ -1332,14 +1334,15 @@ def tdm_async_load(
     TLX spelling of upstream ``tdm.async_load``. As upstream, the descriptor
     is expected to be positioned already (see tdm_update_tensor_descriptor);
     passing ``offsets`` (and optionally ``pred``) positions it immediately
-    before the copy as a convenience.
+    before the copy as a convenience. By default, this also shrinks the bounds
+    by ``offsets``; set ``clamp_bounds=False`` to preserve the original bounds.
     """
     if offsets:
         eff_pred = True if pred is None else pred
         desc = tdm_update_tensor_descriptor(desc,
                                             add_offsets=offsets,
                                             pred=eff_pred,
-                                            clamp_bounds=True,
+                                            clamp_bounds=clamp_bounds,
                                             _semantic=_semantic)
     elif pred is not None:
         desc = tdm_update_tensor_descriptor(desc,
@@ -1411,17 +1414,20 @@ def tdm_async_store(
     cache_modifier: str = "",
     scope=None,
     cache_policy=None,
+    *,
+    clamp_bounds: tl.constexpr = True,
     _semantic=None,
 ) -> tlx.async_token:
     """Asynchronously copy a shared-memory buffer to a descriptor tile.
 
     TLX spelling of upstream ``tdm.async_store``; see tdm_async_load for how
-    ``offsets`` positions the descriptor first. Stores take no ``pred``.
+    ``offsets`` and ``clamp_bounds`` position the descriptor. Stores take no
+    ``pred``.
     """
     if offsets:
         desc = tdm_update_tensor_descriptor(desc,
                                             add_offsets=offsets,
-                                            clamp_bounds=True,
+                                            clamp_bounds=clamp_bounds,
                                             _semantic=_semantic)
     builder = _semantic.builder
     args = [desc.handle, src.handle]
