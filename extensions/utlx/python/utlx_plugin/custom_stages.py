@@ -192,6 +192,10 @@ def inspect_stages_hook(self=None,
             # Phase 1: Plugin ConvertTritonToTritonGPU
             pm = ir.pass_manager(mod.context)
             pm.enable_debug()
+            # uTLX: while tlx.require_layout still marks the pinned values,
+            # record the layout each reduction or scan of one was written in
+            # (utlx_keep_pinned_layouts puts it back after the layout passes).
+            passes.plugin.utlx_record_pinned_layouts(pm, [])
             passes.plugin.utlx_convert_triton_to_tritongpu(
                 pm, [
                     f"hip:{target}",
@@ -272,8 +276,10 @@ def inspect_stages_hook(self=None,
                 amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
             # uTLX: the layout passes are done; put tlx.buffer_* ops back in
-            # the layout their contiguity was promised for.
+            # the layout their contiguity was promised for, and reductions of
+            # pinned values in the layout that fixes their order.
             passes.plugin.utlx_keep_buffer_op_layout(pm, [])
+            passes.plugin.utlx_keep_pinned_layouts(pm, [])
             # uTLX: again, for the accesses a pass above rebuilt (e.g.
             # OptimizeEpilogue's stores).
             passes.plugin.utlx_mark_buffer_accesses(pm, [])
