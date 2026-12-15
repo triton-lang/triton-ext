@@ -988,6 +988,15 @@ static void addLowerWaveVotePass(mlir::PassManager *pm,
 
 static void registerLowerWaveVotePassFn() { utlx::registerLowerWaveVotePass(); }
 
+static void addValidateAMDContiguityPass(mlir::PassManager *pm,
+                                         const std::vector<std::string> &) {
+  pm->addPass(utlx::createValidateAMDContiguityPass());
+}
+
+static void registerValidateAMDContiguityPassFn() {
+  utlx::registerValidateAMDContiguityPass();
+}
+
 static void addHideVolatileLoadsPass(mlir::PassManager *pm,
                                      const std::vector<std::string> &) {
   pm->addPass(utlx::createHideVolatileLoadsPass());
@@ -1187,6 +1196,8 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_ping_pong_sync", TRITON_EXT_VERSION, addPingPongSyncPass,
        registerPingPongSyncPassFn},
       // AMD passes
+      {"utlx_validate_amd_contiguity", TRITON_EXT_VERSION,
+       addValidateAMDContiguityPass, registerValidateAMDContiguityPassFn},
       {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,
        registerLowerWaveVotePassFn},
       {"utlx_dot_operand_local_load", TRITON_EXT_VERSION,

@@ -162,6 +162,73 @@ public:
   }
 };
 
+// Validate the full register group, not the eventual hardware transaction
+// width. Lowering takes the maximum of the stated width and its own analysis;
+// once a layout has split the promised group, narrowing it is not a fix.
+class UTLXValidateAMDContiguityPass
+    : public mlir::PassWrapper<UTLXValidateAMDContiguityPass,
+                               mlir::OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UTLXValidateAMDContiguityPass)
+
+  llvm::StringRef getArgument() const override {
+    return "utlx-validate-amd-contiguity";
+  }
+  llvm::StringRef getDescription() const override {
+    return "Validate contiguity against final AMD memory layouts";
+  }
+
+  void runOnOperation() override {
+    auto result = getOperation().walk([](mlir::Operation *op) {
+      // Only the distributed side determines the grouping. Look up AMD ops
+      // by name as elsewhere in this file: not every supported Triton wheel
+      // exposes the same AMD dialect headers.
+      auto name = op->getName().getStringRef();
+      unsigned index;
+      if (name == "amdg.buffer_load" ||
+          name == "amdg.async_copy_local_to_global")
+        index = 1;
+      else if (name == "amdg.buffer_load_to_local")
+        index = 2;
+      else if (name == "ttg.async_copy_global_to_local")
+        index = 0;
+      else
+        return mlir::WalkResult::advance();
+
+      auto width = op->getAttrOfType<mlir::IntegerAttr>("contiguity");
+      if (!width || width.getInt() <= 1 || index >= op->getNumOperands())
+        return mlir::WalkResult::advance();
+      auto type = mlir::dyn_cast<mlir::RankedTensorType>(
+          op->getOperand(index).getType());
+      if (!type || !mlir::isa_and_nonnull<ttg::DistributedEncodingTrait>(
+                       type.getEncoding()))
+        return mlir::WalkResult::advance();
+
+      // Builder-created buffer ops can promise physical contiguity in a
+      // user-chosen register layout, even across logical tensor gaps. Only
+      // trust the promise if the recorded encoding still matches.
+      if (isUTLXBufferOp(op) &&
+          op->getAttr(kBufferLayoutAttr) == type.getEncoding())
+        return mlir::WalkResult::advance();
+
+      auto order = ttg::getOrder(type);
+      if (order.empty())
+        return mlir::WalkResult::advance();
+      unsigned actual = ttg::getContigPerThread(type)[order.front()];
+      if (width.getInt() <= actual)
+        return mlir::WalkResult::advance();
+      op->emitOpError() << "contiguity " << width.getInt()
+                        << " exceeds final layout contiguity " << actual
+                        << " along the fastest dimension ("
+                        << type.getEncoding()
+                        << "); use a compatible layout or reduce contiguity";
+      return mlir::WalkResult::interrupt();
+    });
+    if (result.wasInterrupted())
+      signalPassFailure();
+  }
+};
+
 class UTLXHideBufferOpBasesPass
     : public mlir::PassWrapper<UTLXHideBufferOpBasesPass,
                                mlir::OperationPass<mlir::ModuleOp>> {
@@ -498,6 +565,14 @@ private:
 } // namespace
 
 namespace utlx {
+
+std::unique_ptr<mlir::Pass> createValidateAMDContiguityPass() {
+  return std::make_unique<UTLXValidateAMDContiguityPass>();
+}
+
+void registerValidateAMDContiguityPass() {
+  mlir::PassRegistration<UTLXValidateAMDContiguityPass>();
+}
 
 std::unique_ptr<mlir::Pass> createKeepBufferOpLayoutPass() {
   return std::make_unique<UTLXKeepBufferOpLayoutPass>();
