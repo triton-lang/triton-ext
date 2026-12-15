@@ -80,9 +80,13 @@ def test_checks_before_amd_llvm_conversion(monkeypatch):
                         lambda *_: calls.append("convert"))
     monkeypatch.setattr(passes.plugin, "utlx_validate_amd_contiguity",
                         lambda *_: calls.append("validate"))
+    monkeypatch.setattr(passes.plugin, "utlx_lower_rematerialized_range",
+                        lambda *_: calls.append("ranges"))
     monkeypatch.setattr(passes.plugin, "utlx_lower_wave_vote",
                         lambda *_: calls.append("votes"))
+    monkeypatch.setattr(passes.plugin, "utlx_contract_float_ops",
+                        lambda *_: calls.append("contract"))
     custom_stages.wrap_amd_to_llvmir()
     custom_stages.wrap_amd_to_llvmir()
     amd.passes.ttgpuir.add_to_llvmir(object())
-    assert calls == ["validate", "convert", "votes"]
+    assert calls == ["validate", "ranges", "convert", "votes", "contract"]
