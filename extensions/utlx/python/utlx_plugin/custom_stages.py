@@ -52,7 +52,9 @@ def is_tlx_module(mod):
     def visit(op):
         nonlocal found
         name = op.get_name()
-        if name.startswith("tlx.") or name in _TLX_TTIR_OPS:
+        is_hand_pipelined_tlx = (name.startswith("tlx.")
+                                 and name != "tlx.rematerialized_range")
+        if is_hand_pipelined_tlx or name in _TLX_TTIR_OPS:
             found = True
 
     mod.walk(visit)
@@ -115,26 +117,25 @@ def lower_warp_barrier_arrives_after_to_llvmir():
 
 
 def wrap_amd_to_llvmir():
-    """Validate final memory layouts before AMD conversion and lower votes after.
+    """Validate layouts and lower ranges before conversion; lower votes after.
 
-    A failed stock rewrite does not necessarily fail partial conversion. Check
-    contiguity while the final distributed encodings are still present, before
-    the lowering consumes it. In contrast, tlx.wave_vote needs the register
-    values produced by the conversion. The wrapper stays installed, so
-    concurrent compiles never miss either pass.
+    Contiguity needs the final distributed encodings. Ranges lower to the
+    stock lane/warp ID operations, which the conversion can then consume.
+    Wave votes need the register values produced by the conversion.
     """
     ttgpuir = amd.passes.ttgpuir
     add_to_llvmir = ttgpuir.add_to_llvmir
     if getattr(add_to_llvmir, "_utlx", False):
         return
 
-    def validate_then_convert_and_lower_votes(pm, *args, **kwargs):
+    def add_to_llvmir_with_utlx(pm, *args, **kwargs):
         passes.plugin.utlx_validate_amd_contiguity(pm, [])
+        passes.plugin.utlx_lower_rematerialized_range(pm, [])
         add_to_llvmir(pm, *args, **kwargs)
         passes.plugin.utlx_lower_wave_vote(pm, [])
 
-    validate_then_convert_and_lower_votes._utlx = True
-    ttgpuir.add_to_llvmir = validate_then_convert_and_lower_votes
+    add_to_llvmir_with_utlx._utlx = True
+    ttgpuir.add_to_llvmir = add_to_llvmir_with_utlx
 
 
 def optimize_descriptor_encoding_for_tma_copies():

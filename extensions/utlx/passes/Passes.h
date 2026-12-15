@@ -79,6 +79,8 @@ void registerLowerBufferAccessesPass();
 
 std::unique_ptr<mlir::Pass> createLowerWaveVotePass();
 void registerLowerWaveVotePass();
+std::unique_ptr<mlir::Pass> createLowerRematerializedRangePass();
+void registerLowerRematerializedRangePass();
 
 std::unique_ptr<mlir::Pass> createAMDLowerBarrierOpsPass();
 void registerAMDLowerBarrierOpsPass();

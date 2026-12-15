@@ -16,10 +16,10 @@ module provides each one on upstream Triton with the same results:
   trusted ``contiguity``, as are ``tlx.buffer_load`` and ``buffer_store``
   (layout_ops); passes/amd/BufferOps.cpp carries them through the stock
   pipeline.
-* Ops with an upstream equivalent are rewritten onto it:
-  ``amd_scheduled_mfma`` is ``tl.dot``, ``rematerialized_range`` is
-  ``tl.arange``, and ``buffer_atomic_add`` is ``tl.atomic_add`` on
-  ``ptr + offsets``.
+* ``rematerialized_range`` keeps its loop placement and distinct identities
+  on AMD, and falls back to ``tl.arange`` elsewhere.
+* ``amd_scheduled_mfma`` is ``tl.dot``, and ``buffer_atomic_add`` is
+  ``tl.atomic_add`` on ``ptr + offsets``.
 * ``extract_slice`` selects the slice with reshape/permute/split rather than
   ``amdg.extract_slice``, which needs encoded types TTIR does not have yet.
 * On AMD, ``warp_any`` / ``warp_all`` are wave-local votes (``tlx.wave_vote``,
@@ -329,10 +329,11 @@ def _select_piece(semantic, x, axis, extent, pieces, index):
 
 @tl.builtin
 def rematerialized_range(start, end, identity, placement=None, _semantic=None):
-    """``tl.arange(start, end)``.
+    """Compute the same values as ``tl.arange(start, end)``.
 
-    The fork keeps distinct-``identity`` copies apart under CSE so the range
-    is recomputed near each use; the values are the same.
+    On AMD, distinct identities prevent common-subexpression elimination.
+    A scalar placement (e.g. a loop induction variable) keeps the range
+    near its use instead of carrying computed coordinates across iterations.
     """
     start = _uw(start)
     end = _uw(end)
@@ -343,7 +344,23 @@ def rematerialized_range(start, end, identity, placement=None, _semantic=None):
         and end > start, "end must be a constexpr integer greater than start"
     assert isinstance(identity, int) and not isinstance(identity, bool), \
         "identity must be a constexpr integer"
-    return _semantic.arange(start, end)
+    if not _is_amd(_semantic):
+        return _semantic.arange(start, end)
+    assert all(-(1 << 31) <= v < (1 << 31) for v in (start, end, identity)), \
+        "start, end and identity must fit in int32"
+    placement = _uw(placement)
+    placement = _semantic.to_tensor(0 if placement is None else placement)
+    assert not placement.type.is_block(), "placement must be a scalar"
+    placement = _semantic.cast(placement, tl.int32)
+    b = _semantic.builder
+    result = b.utlx_rematerialized_range([
+        placement.handle,
+        b.get_int32(start),
+        b.get_int32(end),
+        b.get_int32(identity)
+    ])
+    _checked(result, "rematerialized_range")
+    return tl.tensor(result, tl.block_type(tl.int32, [end - start]))
 
 
 @tl.builtin

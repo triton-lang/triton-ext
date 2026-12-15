@@ -380,6 +380,21 @@ def TLX_NamedBarrierWaitOp : TLX_Op<"named_barrier_wait",
 }
 
 //===----------------------------------------------------------------------===//
+// AMD range placement
+//===----------------------------------------------------------------------===//
+
+def TLX_RematerializedRangeOp : TLX_Op<"rematerialized_range", [Pure]> {
+  let summary = "Recompute the lane and warp coordinates of a range";
+  let arguments = (ins I32:$placement, I32Attr:$start, I32Attr:$end,
+      I32Attr:$identity);
+  let results = (outs TT_Tensor:$result);
+  let assemblyFormat = [{
+    $start `to` $end `identity` $identity `at` $placement
+    attr-dict `:` type($result)
+  }];
+}
+
+//===----------------------------------------------------------------------===//
 // Wave-level control
 //===----------------------------------------------------------------------===//
 
