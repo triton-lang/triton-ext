@@ -56,6 +56,9 @@ void registerWidenUnalignedLoadsPass();
 std::unique_ptr<mlir::Pass> createWidenUnalignedBufferLoadsPass();
 void registerWidenUnalignedBufferLoadsPass();
 
+std::unique_ptr<mlir::Pass> createValidateAMDContiguityPass();
+void registerValidateAMDContiguityPass();
+
 std::unique_ptr<mlir::Pass> createKeepBufferOpLayoutPass();
 void registerKeepBufferOpLayoutPass();
 std::unique_ptr<mlir::Pass> createHideVolatileLoadsPass();

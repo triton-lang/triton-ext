@@ -114,28 +114,27 @@ def lower_warp_barrier_arrives_after_to_llvmir():
     ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_warp_barrier_arrives
 
 
-def lower_wave_votes_after_amd_to_llvmir():
-    """Run utlx_lower_wave_vote right after AMD's add_to_llvmir.
+def wrap_amd_to_llvmir():
+    """Validate final memory layouts before AMD conversion and lower votes after.
 
-    tlx.wave_vote (tlx.warp_any / warp_all / warp_predicate on AMD) folds the
-    register values its predicate lowers to, so it can only be lowered once
-    the TritonGPU-to-LLVM conversion has run, and make_llir runs that
-    conversion and everything after it in one pass manager. Wrap the pass
-    adder so the lowering lands directly behind the conversion, as for
-    NVIDIA's warp barrier arrives. The pass does nothing in modules without
-    wave votes.
+    A failed stock rewrite does not necessarily fail partial conversion. Check
+    contiguity while the final distributed encodings are still present, before
+    the lowering consumes it. In contrast, tlx.wave_vote needs the register
+    values produced by the conversion. The wrapper stays installed, so
+    concurrent compiles never miss either pass.
     """
     ttgpuir = amd.passes.ttgpuir
     add_to_llvmir = ttgpuir.add_to_llvmir
     if getattr(add_to_llvmir, "_utlx", False):
         return
 
-    def add_to_llvmir_then_lower_wave_votes(pm, *args, **kwargs):
+    def validate_then_convert_and_lower_votes(pm, *args, **kwargs):
+        passes.plugin.utlx_validate_amd_contiguity(pm, [])
         add_to_llvmir(pm, *args, **kwargs)
         passes.plugin.utlx_lower_wave_vote(pm, [])
 
-    add_to_llvmir_then_lower_wave_votes._utlx = True
-    ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_wave_votes
+    validate_then_convert_and_lower_votes._utlx = True
+    ttgpuir.add_to_llvmir = validate_then_convert_and_lower_votes
 
 
 def optimize_descriptor_encoding_for_tma_copies():
@@ -332,7 +331,7 @@ def inspect_stages_hook(self=None,
         stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(
             src, metadata)
 
-        lower_wave_votes_after_amd_to_llvmir()
+        wrap_amd_to_llvmir()
 
         # As on NVIDIA: make_llir's shared-memory alias analysis (via
         # ConvertWarpPipeline and AllocateAMDGPUSharedMemory) rejects
