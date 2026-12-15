@@ -6,6 +6,7 @@
 
 namespace mlir {
 class LLVMTypeConverter;
+class PatternBenefit;
 class RewritePatternSet;
 } // namespace mlir
 
@@ -31,7 +32,8 @@ void registerOptimizeDescriptorEncodingPass();
 // view a TMA op copies through, updating the function signature. Returns
 // whether the descriptor now matches.
 bool matchTensorDescToSharedLayout(mlir::Value desc,
-                                   mlir::Attribute sharedEncoding);
+                                   mlir::Attribute sharedEncoding,
+                                   bool allowDeviceRowDesc = false);
 
 // Layout passes
 std::unique_ptr<mlir::Pass> createDotOperandLocalLoadPass();
@@ -50,6 +52,8 @@ std::unique_ptr<mlir::Pass> createContractToFmaPass();
 void registerContractToFmaPass();
 
 // AMD passes
+std::unique_ptr<mlir::Pass> createScaledDotRegisterClassPass(bool record);
+
 std::unique_ptr<mlir::Pass> createFallbackAsyncCopyPass();
 void registerFallbackAsyncCopyPass();
 
@@ -58,6 +62,9 @@ void registerWidenUnalignedLoadsPass();
 
 std::unique_ptr<mlir::Pass> createWidenUnalignedBufferLoadsPass();
 void registerWidenUnalignedBufferLoadsPass();
+
+std::unique_ptr<mlir::Pass> createValidateAMDContiguityPass();
+void registerValidateAMDContiguityPass();
 
 std::unique_ptr<mlir::Pass> createKeepBufferOpLayoutPass();
 void registerKeepBufferOpLayoutPass();
@@ -78,6 +85,8 @@ std::unique_ptr<mlir::Pass> createLowerWaveVotePass();
 void registerLowerWaveVotePass();
 std::unique_ptr<mlir::Pass> createContractFloatOpsPass();
 void registerContractFloatOpsPass();
+std::unique_ptr<mlir::Pass> createLowerRematerializedRangePass();
+void registerLowerRematerializedRangePass();
 
 std::unique_ptr<mlir::Pass> createAMDLowerBarrierOpsPass();
 void registerAMDLowerBarrierOpsPass();

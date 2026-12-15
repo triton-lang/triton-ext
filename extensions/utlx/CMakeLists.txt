@@ -103,6 +103,8 @@ add_library(${TRITON_EXT_NAME} SHARED
     passes/amd/FallbackAsyncCopy.cpp
     passes/amd/UnalignedVectorLoad.cpp
     passes/amd/BufferOps.cpp
+    passes/amd/LowerRematerializedRange.cpp
+    passes/amd/ScaledDotRegisterClass.cpp
     passes/amd/LowerWaveVote.cpp
     passes/amd/ContractFloatOps.cpp)
 add_dependencies(${TRITON_EXT_NAME} uTLXTableGen)
@@ -201,6 +203,20 @@ if(EXISTS "${_utlx_tt_ops_td}")
     if(NOT _utlx_atomic_store_op_pos EQUAL -1)
         message(STATUS "uTLX: TT_AtomicStoreOp found — enabling UTLX_TRITON_HAS_ATOMIC_LOAD_STORE")
         target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_ATOMIC_LOAD_STORE)
+    endif()
+endif()
+
+# ttg.local_gather / ttg.local_scatter back tlx.local_gather / local_scatter;
+# without them those two ops are not registered and decline at runtime.
+set(_utlx_ttg_ops_td
+    "${TRITON_WHEEL_INCLUDE_DIR}/triton/Dialect/TritonGPU/IR/TritonGPUOps.td")
+if(EXISTS "${_utlx_ttg_ops_td}")
+    file(READ "${_utlx_ttg_ops_td}" _utlx_ttg_ops_td_content)
+    string(FIND "${_utlx_ttg_ops_td_content}" "def TTG_LocalScatterOp"
+           _utlx_local_scatter_op_pos)
+    if(NOT _utlx_local_scatter_op_pos EQUAL -1)
+        message(STATUS "uTLX: TTG_LocalScatterOp found — enabling UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER")
+        target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER)
     endif()
 endif()
 

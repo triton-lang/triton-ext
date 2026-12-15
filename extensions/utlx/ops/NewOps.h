@@ -28,6 +28,7 @@ void createNamedBarrierWait(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createReadBarrierPhase(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createWorkgroupBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createWaveVote(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createRematerializedRange(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createAMDSchedBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createAMDSchedGroupBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createAMDIglpOpt(TritonOpBuilder &, std::vector<mlir::Value> &);

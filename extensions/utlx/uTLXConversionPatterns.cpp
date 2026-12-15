@@ -742,6 +742,11 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::gpu::LocalLoadOp>
       // clang-format on
       >(typeConverter, context);
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+  patterns.insert<GenericOpPattern<triton::gpu::LocalGatherOp>,
+                  GenericOpPattern<triton::gpu::LocalScatterOp>>(typeConverter,
+                                                                 context);
+#endif
 #ifdef UTLX_TRITON_HAS_CAT_OP
   patterns.insert<TritonCatPattern>(typeConverter, context);
 #endif
@@ -1005,15 +1010,24 @@ public:
                                      triton::gpu::LocalLoadOp,
                                      triton::gpu::LocalStoreOp>(
         allTensorsEncoded);
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+    convTarget.addDynamicallyLegalOp<triton::gpu::LocalGatherOp,
+                                     triton::gpu::LocalScatterOp>(
+        allTensorsEncoded);
+#endif
 
     // TLX addition, NVIDIA only: tlx.async_dot_wait (ttng.warp_group_dot_wait,
     // Hopper wgmma) can wait on a value with no encoding, e.g. an accumulator
     // carried out of a loop through tlx.release_layout. AMD has no wgmma and
     // never emits the op.
     const bool isCuda = target.find("cuda:") == 0;
-    if (isCuda)
-      convTarget.addDynamicallyLegalOp<triton::nvidia_gpu::WarpGroupDotWaitOp>(
+    if (isCuda) {
+      namespace ttng = triton::nvidia_gpu;
+      convTarget.addDynamicallyLegalOp<ttng::WarpGroupDotWaitOp,
+                                       ttng::AsyncTMAGatherOp,
+                                       ttng::AsyncTMAScatterOp>(
           allTensorsEncoded);
+    }
 
     // TLX addition: on AMD targets, rewrite ttng.init_barrier →
     // amdg.init_barrier before the conversion, since the AMD backend
@@ -1076,9 +1090,13 @@ public:
     populateSCFPatterns(typeConverter, patterns);
     populateCFPatterns(typeConverter, patterns);
     patterns.insert<GenericOpPattern<ub::PoisonOp>>(typeConverter, context);
-    if (isCuda)
-      patterns.insert<GenericOpPattern<triton::nvidia_gpu::WarpGroupDotWaitOp>>(
+    if (isCuda) {
+      namespace ttng = triton::nvidia_gpu;
+      patterns.add<GenericOpPattern<ttng::WarpGroupDotWaitOp>,
+                   GatherScatterOpPattern<ttng::AsyncTMAGatherOp>,
+                   GatherScatterOpPattern<ttng::AsyncTMAScatterOp>>(
           typeConverter, context);
+    }
     patterns.insert<TlxRequireLayoutPattern, TlxReleaseLayoutPattern>(
         typeConverter, context);
     // Tensor-typed layout ops must be converted; MemDesc-typed require_layout
@@ -1089,9 +1107,11 @@ public:
         });
     convTarget.addIllegalOp<mlir::triton::tlx::ReleaseLayoutOp>();
     // tlx.wave_vote takes a tensor predicate: give it the encoded operand.
-    convTarget.addDynamicallyLegalOp<mlir::triton::tlx::WaveVoteOp>(
+    convTarget.addDynamicallyLegalOp<mlir::triton::tlx::WaveVoteOp,
+                                     mlir::triton::tlx::RematerializedRangeOp>(
         allTensorsEncoded);
-    patterns.insert<GenericOpPattern<mlir::triton::tlx::WaveVoteOp>>(
+    patterns.insert<GenericOpPattern<mlir::triton::tlx::WaveVoteOp>,
+                    GenericOpPattern<mlir::triton::tlx::RematerializedRangeOp>>(
         typeConverter, context);
 
     // Set module attributes (same as upstream ConvertTritonToTritonGPU).

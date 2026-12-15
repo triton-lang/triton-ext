@@ -30,6 +30,11 @@ name: Publish triton-utlx-rocm
 # `pypi` (and the same on test.pypi.org with environment `testpypi`).
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'extensions/utlx/**'
+      - '.github/workflows/**'
   workflow_dispatch:
     inputs:
       version:
@@ -48,6 +53,11 @@ on:
         options: [none, testpypi, pypi]
         default: none
 
+# Hold the lock from version selection through upload, including manual PyPI runs.
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.publish_to == 'pypi') && 'publish-triton-utlx-rocm-pypi' || format('publish-triton-utlx-rocm-{0}', github.run_id) }}
+  queue: max
+
 permissions:
   contents: read
 
@@ -57,14 +67,17 @@ env:
 
 jobs:
   build:
-    name: Build triton-utlx-rocm ${{ inputs.version }}
+    name: Build triton-utlx-rocm ${{ inputs.version || '(automatic version)' }}
+    if: github.event_name == 'workflow_dispatch' || vars.UTLX_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-22.04
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 300
     defaults: {run: {shell: bash}}
     env:
       VERSION: ${{ inputs.version }}
-      TRITON_REF: ${{ inputs.triton_ref }}
+      PUBLISH_TO: ${{ github.event_name == 'push' && 'pypi' || inputs.publish_to }}
+    outputs:
+      publish_to: ${{ steps.versions.outputs.publish_to }}
 
     steps:
       - name: Checkout triton-ext
@@ -75,22 +88,24 @@ jobs:
 
       - name: Resolve versions
         id: versions
+        env:
+          INPUT_TRITON_REF: ${{ inputs.triton_ref }}
         run: |
           PYPROJECT=extensions/utlx/pyproject.toml
           TRITON_VERSION=$(sed -nE 's/.*"triton-rocm~=([0-9.]+)".*/\1/p' "$PYPROJECT")
-          if [ -z "$TRITON_VERSION" ]; then
-            echo "::error::no \"triton-rocm~=X.Y.Z\" dependency in $PYPROJECT"
+          if [[ ! "$TRITON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected one \"triton-rocm~=X.Y.Z\" dependency in $PYPROJECT"
             exit 1
           fi
-          # The wheel's triton-rocm~= pin only stays truthful if the version
-          # tracks the Triton release it was built against.
-          case "$VERSION" in
-            "$TRITON_VERSION" | "$TRITON_VERSION".post[0-9]*) ;;
-            *)
-              echo "::error::version $VERSION must be $TRITON_VERSION or $TRITON_VERSION.postN"
-              exit 1
-              ;;
-          esac
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION=$(/opt/python/cp311-cp311/bin/python extensions/utlx/scripts/next_pypi_version.py triton-utlx-rocm "$TRITON_VERSION")
+          fi
+          # Validate before writing VERSION to GITHUB_ENV and using it in sed.
+          if [[ "$VERSION" != "$TRITON_VERSION" &&
+                ( "$VERSION" != "$TRITON_VERSION".post* || ! ${VERSION#"$TRITON_VERSION".post} =~ ^[0-9]+$ ) ]]; then
+            echo "::error::version must be $TRITON_VERSION or $TRITON_VERSION.postN"
+            exit 1
+          fi
           # PYPI_README.md becomes the PyPI project description; keep its
           # heading from advertising a Triton line the wheel was not built for.
           README=extensions/utlx/PYPI_README.md
@@ -99,20 +114,30 @@ jobs:
             echo "::error::$README heading must name \"Triton $TRITON_MINOR build\"; update it for the new pin"
             exit 1
           fi
+          TRITON_REF=${INPUT_TRITON_REF:-release/internal/$TRITON_MINOR.x}
+          if [[ "$TRITON_REF" == *$'\n'* || "$TRITON_REF" == *$'\r'* ]]; then
+            echo "::error::triton_ref must be a single line"
+            exit 1
+          fi
           echo "triton_version=$TRITON_VERSION" >> "$GITHUB_OUTPUT"
+          echo "triton_ref=$TRITON_REF" >> "$GITHUB_OUTPUT"
+          echo "publish_to=$PUBLISH_TO" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Building triton-utlx-rocm $VERSION against triton-rocm $TRITON_VERSION (ROCm/triton $TRITON_REF)"
           # Pin Triton's download cache (LLVM lives under it) to a known path.
           echo "TRITON_HOME=$GITHUB_WORKSPACE/.triton-home" >> "$GITHUB_ENV"
 
-      - name: Checkout ROCm/triton ${{ inputs.triton_ref }}
+      - name: Checkout ROCm/triton ${{ steps.versions.outputs.triton_ref }}
         uses: actions/checkout@v6.0.2
         with:
           repository: ROCm/triton
-          ref: ${{ inputs.triton_ref }}
+          ref: ${{ steps.versions.outputs.triton_ref }}
           path: triton
 
       - name: Check the triton-rocm version
         # The branch must build the release the pin names.
+        env:
+          TRITON_REF: ${{ steps.versions.outputs.triton_ref }}
         run: |
           PINNED=${{ steps.versions.outputs.triton_version }}
           BUILT=$(sed -nE 's/^TRITON_VERSION = "([0-9.]+)".*/\1/p' triton/setup.py)
@@ -246,13 +271,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish to ${{ inputs.publish_to }}
+    name: Publish to ${{ needs.build.outputs.publish_to }}
     needs: build
-    if: inputs.publish_to != 'none'
+    if: needs.build.outputs.publish_to == 'pypi' || needs.build.outputs.publish_to == 'testpypi'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.publish_to }}
-      url: ${{ inputs.publish_to == 'pypi' && 'https://pypi.org/p/triton-utlx-rocm' || 'https://test.pypi.org/p/triton-utlx-rocm' }}
+      name: ${{ needs.build.outputs.publish_to }}
+      url: ${{ needs.build.outputs.publish_to == 'pypi' && 'https://pypi.org/p/triton-utlx-rocm' || 'https://test.pypi.org/p/triton-utlx-rocm' }}
     permissions:
       id-token: write  # PyPI Trusted Publishing (OIDC)
     steps:
@@ -266,4 +291,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
-          repository-url: ${{ inputs.publish_to == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          repository-url: ${{ needs.build.outputs.publish_to == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}

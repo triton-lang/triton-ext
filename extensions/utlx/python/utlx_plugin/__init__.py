@@ -70,8 +70,13 @@ __all__ = [
     "local_store",
     "local_trans",
     "local_reinterpret",
+    "local_reshape",
+    "local_gather",
+    "local_scatter",
     "allocate_tensor_descriptor",
     "async_descriptor_load",
+    "async_descriptor_gather",
+    "async_descriptor_scatter",
     "async_descriptor_prefetch_tensor",
     "async_descriptor_store",
     "async_descriptor_store_wait",
@@ -106,6 +111,7 @@ __all__ = [
     "async_dot",
     "async_dot_scaled",
     "async_dot_wait",
+    "dot_scaled",
     "tcgen05_commit",
     # utility
     "cluster_cta_rank",
@@ -171,6 +177,8 @@ from .mem_ops import (
     prefetch,
     async_store,
     async_descriptor_load,
+    async_descriptor_gather,
+    async_descriptor_scatter,
     async_descriptor_prefetch_tensor,
     async_descriptor_store,
     async_descriptor_store_wait,
@@ -180,8 +188,11 @@ from .mem_ops import (
     fence,
     fence_async_shared,
     local_alloc,
+    local_gather,
     local_load,
     local_reinterpret,
+    local_reshape,
+    local_scatter,
     local_slice,
     local_store,
     local_trans,
@@ -206,7 +217,8 @@ from .mem_ops import (
 from .layout_ops import (amd_mfma_layout, buffer_load, buffer_store,
                          dot_operand_layout, release_layout, require_layout,
                          slice_layout, swizzled_layout, zeros)
-from .mma_ops import async_dot, async_dot_scaled, async_dot_wait, tcgen05_commit
+from .mma_ops import (async_dot, async_dot_scaled, async_dot_wait, dot_scaled,
+                      tcgen05_commit)
 from .types import (
     async_token,
     buffered_tensor,

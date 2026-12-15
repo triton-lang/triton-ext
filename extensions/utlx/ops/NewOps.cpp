@@ -221,6 +221,8 @@ void utlx::createAsyncTMAPrefetch(TritonOpBuilder &self,
 /// Give a kernel-argument descriptor the NVMMA layout of the shared view a
 /// TMA copy is about to go through, so the copy verifies against it; see
 /// utlx::matchTensorDescToSharedLayout.
+static std::optional<int64_t> extractConstInt(mlir::Value v);
+
 void utlx::createMatchTensorDescLayout(TritonOpBuilder &self,
                                        std::vector<mlir::Value> &operands) {
   if (operands.size() < 3)
@@ -228,7 +230,10 @@ void utlx::createMatchTensorDescLayout(TritonOpBuilder &self,
   auto viewType = mlir::dyn_cast<ttg::MemDescType>(operands[2].getType());
   if (!viewType)
     return;
-  utlx::matchTensorDescToSharedLayout(operands[1], viewType.getEncoding());
+  bool allowDeviceRowDesc =
+      operands.size() > 3 && extractConstInt(operands[3]).value_or(0);
+  utlx::matchTensorDescToSharedLayout(operands[1], viewType.getEncoding(),
+                                      allowDeviceRowDesc);
 }
 
 /// utlx_named_barrier_arrive(bar, numThreads)
@@ -284,8 +289,6 @@ void utlx::createWorkgroupBarrier(TritonOpBuilder &self,
   self.create<ttg::BarrierOp>(ttg::AddrSpace::Local);
   createSchedBarrierNone(builder, loc);
 }
-
-static std::optional<int64_t> extractConstInt(mlir::Value v);
 
 /// The amdg buffer ops take their optional operands as AttrSizedOperandSegments
 /// and a trusted `contiguity` vector-width attribute. `segments` gives each
@@ -1703,6 +1706,24 @@ void utlx::createReconcileRegionTypes(TritonOpBuilder &self,
 // ---------------------------------------------------------------------------
 // AMD wave-level control and scheduling hints
 // ---------------------------------------------------------------------------
+
+/// utlx_rematerialized_range(placement, start, end, identity) -> tensor<i32>.
+void utlx::createRematerializedRange(TritonOpBuilder &self,
+                                     std::vector<mlir::Value> &operands) {
+  if (operands.size() != 5)
+    return;
+  auto start = extractConstInt(operands[2]);
+  auto end = extractConstInt(operands[3]);
+  auto identity = extractConstInt(operands[4]);
+  if (!start || !end || !identity || *end <= *start)
+    return;
+  auto &builder = self.getBuilder();
+  auto type =
+      mlir::RankedTensorType::get({*end - *start}, builder.getI32Type());
+  operands[0] = self.create<tlx::RematerializedRangeOp>(
+      type, operands[1], builder.getI32IntegerAttr(*start),
+      builder.getI32IntegerAttr(*end), builder.getI32IntegerAttr(*identity));
+}
 
 /// utlx_wave_vote(pred, kind) -> i1: tlx.wave_vote; kind 0 = any, 1 = all.
 /// Lowered after TritonGPU-to-LLVM conversion by utlx_lower_wave_vote.

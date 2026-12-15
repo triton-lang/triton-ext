@@ -428,6 +428,84 @@ static void createLocalLoad(TritonOpBuilder &self,
   operands[0] = self.create<ttg::LocalLoadOp>(newType, subView, asyncToken);
 }
 
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+// --- utlx_local_gather: Gather from an SMEM buffer along an axis ---
+//
+// The result takes the shape of the indices and their (TTIR: absent)
+// encoding; TritonToTritonGPU gives both the same layout.
+static void createLocalGather(TritonOpBuilder &self,
+                              std::vector<mlir::Value> &operands) {
+  // operands[0] = result slot
+  // operands[1] = source memdesc
+  // operands[2] = indices tensor
+  // operands[3] = axis
+  if (operands.size() != 4)
+    return;
+  auto srcType = mlir::dyn_cast<ttg::MemDescType>(operands[1].getType());
+  auto indicesType =
+      mlir::dyn_cast<mlir::RankedTensorType>(operands[2].getType());
+  auto axis = extractConstantInt(operands[3]);
+  if (!srcType || !indicesType || !axis)
+    return;
+  auto resultType = mlir::RankedTensorType::get(indicesType.getShape(),
+                                                srcType.getElementType(),
+                                                indicesType.getEncoding());
+  auto axisAttr = self.getBuilder().getI32IntegerAttr(*axis);
+  operands[0] = self.create<ttg::LocalGatherOp>(resultType, operands[1],
+                                                operands[2], axisAttr);
+}
+
+// --- utlx_local_scatter: Scatter into an SMEM buffer along an axis ---
+static void createLocalScatter(TritonOpBuilder &self,
+                               std::vector<mlir::Value> &operands) {
+  // operands[0] = result slot (unused)
+  // operands[1] = destination memdesc
+  // operands[2] = values tensor
+  // operands[3] = indices tensor
+  // operands[4] = axis
+  if (operands.size() != 5)
+    return;
+  if (!mlir::isa<ttg::MemDescType>(operands[1].getType()))
+    return;
+  auto axis = extractConstantInt(operands[4]);
+  if (!axis)
+    return;
+  auto axisAttr = self.getBuilder().getI32IntegerAttr(*axis);
+  self.create<ttg::LocalScatterOp>(operands[1], operands[2], operands[3],
+                                   axisAttr);
+}
+
+#endif // UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+
+// --- utlx_memdesc_reshape: Reshape an SMEM descriptor without moving data ---
+//
+// The result encoding is inferred from the source's, as in fork TLX; a shape
+// the inference rejects is reported at the kernel line and leaves the slot
+// empty (checked_handle raises at the call site).
+static void createMemDescReshape(TritonOpBuilder &self,
+                                 std::vector<mlir::Value> &operands) {
+  // operands[0]      = result slot
+  // operands[1]      = source memdesc
+  // operands[2 .. N] = new shape
+  if (operands.size() < 3)
+    return;
+  auto srcType = mlir::dyn_cast<ttg::MemDescType>(operands[1].getType());
+  if (!srcType)
+    return;
+  llvm::SmallVector<int64_t> shape;
+  for (size_t i = 2; i < operands.size(); ++i) {
+    auto dim = extractConstantInt(operands[i]);
+    if (!dim)
+      return;
+    shape.push_back(*dim);
+  }
+  ttg::MemDescType dstType;
+  if (mlir::failed(ttg::MemDescReshapeOp::inferReturnTypes(
+          self.getContext(), self.getLastLoc(), srcType, shape, dstType)))
+    return;
+  operands[0] = self.create<ttg::MemDescReshapeOp>(dstType, operands[1]);
+}
+
 // --- utlx_alloc_barriers: Allocate mbarriers in shared memory ---
 static void createAllocBarriers(TritonOpBuilder &self,
                                 std::vector<mlir::Value> &operands) {
@@ -903,6 +981,13 @@ static void registerLowerWarpBarrierArrivePassFn() {
   utlx::registerLowerWarpBarrierArrivePass();
 }
 
+static void
+addScaledDotRegisterClassPass(mlir::PassManager *pm,
+                              const std::vector<std::string> &args) {
+  assert(args.size() == 1 && (args[0] == "record" || args[0] == "restore"));
+  pm->addPass(utlx::createScaledDotRegisterClassPass(args[0] == "record"));
+}
+
 static void addLowerWaveVotePass(mlir::PassManager *pm,
                                  const std::vector<std::string> &) {
   pm->addPass(utlx::createLowerWaveVotePass());
@@ -917,6 +1002,23 @@ static void addContractFloatOpsPass(mlir::PassManager *pm,
 
 static void registerContractFloatOpsPassFn() {
   utlx::registerContractFloatOpsPass();
+}
+static void addLowerRematerializedRangePass(mlir::PassManager *pm,
+                                            const std::vector<std::string> &) {
+  pm->addPass(utlx::createLowerRematerializedRangePass());
+}
+
+static void registerLowerRematerializedRangePassFn() {
+  utlx::registerLowerRematerializedRangePass();
+}
+
+static void addValidateAMDContiguityPass(mlir::PassManager *pm,
+                                         const std::vector<std::string> &) {
+  pm->addPass(utlx::createValidateAMDContiguityPass());
+}
+
+static void registerValidateAMDContiguityPassFn() {
+  utlx::registerValidateAMDContiguityPass();
 }
 
 static void addHideVolatileLoadsPass(mlir::PassManager *pm,
@@ -1152,10 +1254,16 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_ping_pong_sync", TRITON_EXT_VERSION, addPingPongSyncPass,
        registerPingPongSyncPassFn},
       // AMD passes
+      {"utlx_validate_amd_contiguity", TRITON_EXT_VERSION,
+       addValidateAMDContiguityPass, registerValidateAMDContiguityPassFn},
       {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,
        registerLowerWaveVotePassFn},
       {"utlx_contract_float_ops", TRITON_EXT_VERSION, addContractFloatOpsPass,
        registerContractFloatOpsPassFn},
+      {"utlx_lower_rematerialized_range", TRITON_EXT_VERSION,
+       addLowerRematerializedRangePass, registerLowerRematerializedRangePassFn},
+      {"utlx_scaled_dot_register_class", TRITON_EXT_VERSION,
+       addScaledDotRegisterClassPass, noopRegister},
       {"utlx_dot_operand_local_load", TRITON_EXT_VERSION,
        addDotOperandLocalLoadPass, registerDotOperandLocalLoadPassFn},
       {"utlx_keep_load_layout", TRITON_EXT_VERSION, addKeepLoadLayoutPass,
@@ -1213,6 +1321,11 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_tmem_store", createTMEMStore},
       {"utlx_local_store", createLocalStore},
       {"utlx_local_load", createLocalLoad},
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+      {"utlx_local_gather", createLocalGather},
+      {"utlx_local_scatter", createLocalScatter},
+#endif
+      {"utlx_memdesc_reshape", createMemDescReshape},
       {"utlx_alloc_barriers", createAllocBarriers},
       {"utlx_barrier_wait", createBarrierWait},
       {"utlx_barrier_arrive", createBarrierArrive},
@@ -1245,6 +1358,7 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_read_barrier_phase", utlx::createReadBarrierPhase},
       {"utlx_workgroup_barrier", utlx::createWorkgroupBarrier},
       {"utlx_wave_vote", utlx::createWaveVote},
+      {"utlx_rematerialized_range", utlx::createRematerializedRange},
       {"utlx_amd_sched_barrier", utlx::createAMDSchedBarrier},
       {"utlx_amd_sched_group_barrier", utlx::createAMDSchedGroupBarrier},
       {"utlx_amd_iglp_opt", utlx::createAMDIglpOpt},
