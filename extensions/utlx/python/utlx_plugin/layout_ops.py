@@ -10,6 +10,7 @@ which the plugin's ConvertTritonToTritonGPU turns into ttg.convert_layout.
 """
 
 import functools
+import hashlib
 import inspect
 
 import triton.language as tlang
@@ -38,6 +39,13 @@ class _carrier_type(tl.block_type):
 
     def to_ir(self, builder):
         return self._ir_type
+
+    def mangle(self):
+        # Triton uses this name to decide whether to reuse a helper already in
+        # the module. Shape and dtype alone would reuse a signature with the
+        # wrong encoding (or no encoding), along with its buffer lowering.
+        digest = hashlib.sha256(str(self._ir_type).encode("utf-8")).hexdigest()
+        return f"{super().mangle()}_utlx_layout_{digest}"
 
 
 def _carrier(handle, element_ty=None):
