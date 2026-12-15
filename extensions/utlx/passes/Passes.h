@@ -31,7 +31,8 @@ void registerOptimizeDescriptorEncodingPass();
 // view a TMA op copies through, updating the function signature. Returns
 // whether the descriptor now matches.
 bool matchTensorDescToSharedLayout(mlir::Value desc,
-                                   mlir::Attribute sharedEncoding);
+                                   mlir::Attribute sharedEncoding,
+                                   bool allowDeviceRowDesc = false);
 
 // Layout passes
 std::unique_ptr<mlir::Pass> createDotOperandLocalLoadPass();

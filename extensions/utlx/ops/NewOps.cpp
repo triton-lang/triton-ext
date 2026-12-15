@@ -221,6 +221,8 @@ void utlx::createAsyncTMAPrefetch(TritonOpBuilder &self,
 /// Give a kernel-argument descriptor the NVMMA layout of the shared view a
 /// TMA copy is about to go through, so the copy verifies against it; see
 /// utlx::matchTensorDescToSharedLayout.
+static std::optional<int64_t> extractConstInt(mlir::Value v);
+
 void utlx::createMatchTensorDescLayout(TritonOpBuilder &self,
                                        std::vector<mlir::Value> &operands) {
   if (operands.size() < 3)
@@ -228,7 +230,10 @@ void utlx::createMatchTensorDescLayout(TritonOpBuilder &self,
   auto viewType = mlir::dyn_cast<ttg::MemDescType>(operands[2].getType());
   if (!viewType)
     return;
-  utlx::matchTensorDescToSharedLayout(operands[1], viewType.getEncoding());
+  bool allowDeviceRowDesc =
+      operands.size() > 3 && extractConstInt(operands[3]).value_or(0);
+  utlx::matchTensorDescToSharedLayout(operands[1], viewType.getEncoding(),
+                                      allowDeviceRowDesc);
 }
 
 /// utlx_named_barrier_arrive(bar, numThreads)
@@ -284,8 +289,6 @@ void utlx::createWorkgroupBarrier(TritonOpBuilder &self,
   self.create<ttg::BarrierOp>(ttg::AddrSpace::Local);
   createSchedBarrierNone(builder, loc);
 }
-
-static std::optional<int64_t> extractConstInt(mlir::Value v);
 
 /// The amdg buffer ops take their optional operands as AttrSizedOperandSegments
 /// and a trusted `contiguity` vector-width attribute. `segments` gives each

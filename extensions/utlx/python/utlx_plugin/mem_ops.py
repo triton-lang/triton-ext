@@ -1062,6 +1062,90 @@ def async_descriptor_load(
         multicast, None)
 
 
+def _descriptor_row_operands(desc, buffer, x_offsets, y_offset, semantic):
+    from .mma_ops import require_nv_mma_shared_layout
+
+    builder = semantic.builder
+    arch = builder.options.arch
+    if not isinstance(
+            arch,
+            str) or not arch.startswith("sm") or cuda_parse_arch(arch) < 100:
+        raise NotImplementedError(
+            "TMA gather and scatter require Blackwell or newer")
+    if not isinstance(desc, tl.tensor_descriptor_base):
+        raise TypeError("desc must be a tensor descriptor")
+    if not isinstance(
+            buffer,
+            tlx.buffered_tensor) or buffer.type.storage != storage_kind.smem:
+        raise TypeError("buffer must be a buffered tensor in SMEM")
+    block_shape = [int(d) for d in desc.block_shape]
+    if len(block_shape) != 2 or block_shape[0] != 1:
+        raise ValueError("descriptor must have block shape [1, columns]")
+    if (not isinstance(x_offsets, tl.tensor) or not x_offsets.type.is_block()
+            or len(x_offsets.shape) != 1
+            or x_offsets.dtype not in (tl.int16, tl.int32)):
+        raise TypeError("x_offsets must be a 1D int16 or int32 tensor")
+    rows = int(x_offsets.shape[0])
+    if rows < 8 or rows % 4:
+        raise ValueError(
+            "x_offsets must have at least 8 rows and be a multiple of 4")
+    if [int(d) for d in buffer.shape] != [rows, block_shape[1]
+                                          ] or buffer.dtype != desc.dtype:
+        raise ValueError(
+            "buffer shape and dtype must match the row offsets and descriptor")
+    if desc.dtype.primitive_bitwidth > 32:
+        raise ValueError(
+            "TMA gather and scatter require an element width of at most 32 bits"
+        )
+    if block_shape[1] < 32 // desc.dtype.primitive_bitwidth * 8:
+        raise ValueError(
+            "descriptor block is too narrow for TMA gather or scatter")
+
+    y_offset = semantic.to_tensor(y_offset)
+    if y_offset.type.is_block() or not y_offset.dtype.is_int():
+        raise TypeError("y_offset must be a scalar integer")
+    y_offset = semantic.cast(y_offset, tl.int32)
+    x_offsets = semantic.cast(x_offsets, tl.int32)
+    handle = require_nv_mma_shared_layout(buffer, True, builder)
+    builder.utlx_match_tensor_desc_layout(
+        [desc.handle, handle, builder.get_int1(True)])
+    return handle, x_offsets.handle, y_offset.handle
+
+
+@tl.builtin
+def async_descriptor_gather(
+    desc: tl.tensor_descriptor_base,
+    result: tlx.buffered_tensor,
+    x_offsets: tl.tensor,
+    y_offset: tl.tensor,
+    barrier: tlx.mbarrier,
+    pred: tl.tensor = None,
+    multicast: bool = False,
+    _semantic=None,
+) -> None:
+    """Gather global rows into shared memory through a Blackwell TMA descriptor.
+
+    Expect the transfer bytes on ``barrier`` before the gather, then wait on
+    it before reading the result. ``y_offset`` selects the same column in
+    each row.
+    """
+    if not isinstance(barrier, tlx.mbarrier):
+        raise TypeError("barrier must be an mbarrier")
+    multicast = tl._unwrap_if_constexpr(multicast)
+    if not isinstance(multicast, bool):
+        raise TypeError("multicast must be a constexpr bool")
+    result_handle, x_handle, y_handle = _descriptor_row_operands(
+        desc, result, x_offsets, y_offset, _semantic)
+    pred = tl._unwrap_if_constexpr(pred)
+    pred = _semantic.to_tensor(True if pred is None else pred)
+    if pred.type.is_block():
+        raise TypeError("pred must be scalar")
+    pred = _semantic.cast(pred, tl.int1)
+    _semantic.builder.create_async_tma_gather(desc.handle, x_handle, y_handle,
+                                              barrier.handle, result_handle,
+                                              pred.handle, multicast)
+
+
 @tl.builtin
 def async_descriptor_prefetch_tensor(
     desc: tl.tensor_descriptor_base,
@@ -1148,6 +1232,24 @@ def async_descriptor_store(
         # Use gluon: create_async_tma_reduce(kind, desc, coord, src)
         _semantic.builder.create_async_tma_reduce(reduce_kind, desc.handle,
                                                   offsets, source_handle)
+
+
+@tl.builtin
+def async_descriptor_scatter(
+    desc: tl.tensor_descriptor_base,
+    source: tlx.buffered_tensor,
+    x_offsets: tl.tensor,
+    y_offset: tl.tensor,
+    _semantic=None,
+) -> None:
+    """Scatter shared rows to global memory through a Blackwell TMA descriptor.
+
+    Wait with ``async_descriptor_store_wait`` before reusing the source.
+    """
+    source_handle, x_handle, y_handle = _descriptor_row_operands(
+        desc, source, x_offsets, y_offset, _semantic)
+    _semantic.builder.create_async_tma_scatter(desc.handle, x_handle, y_handle,
+                                               source_handle)
 
 
 @tl.builtin

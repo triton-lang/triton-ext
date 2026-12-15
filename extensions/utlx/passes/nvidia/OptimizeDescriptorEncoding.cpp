@@ -112,6 +112,14 @@ bool sameTMAEncoding(ttg::NVMMASharedEncodingAttr a,
          a.getFp4Padded() == b.getFp4Padded();
 }
 
+mlir::Attribute getRowAccessSharedLayout(mlir::Operation *op) {
+  if (auto gather = mlir::dyn_cast<ttng::AsyncTMAGatherOp>(op))
+    return gather.getResult().getType().getEncoding();
+  if (auto scatter = mlir::dyn_cast<ttng::AsyncTMAScatterOp>(op))
+    return scatter.getSrc().getType().getEncoding();
+  return {};
+}
+
 class UTLXOptimizeDescriptorEncodingPass
     : public mlir::PassWrapper<UTLXOptimizeDescriptorEncodingPass,
                                mlir::OperationPass<mlir::ModuleOp>> {
@@ -143,6 +151,12 @@ public:
       else if (auto reduce = mlir::dyn_cast<ttng::AsyncTMAReduceOp>(op))
         utlx::matchTensorDescToSharedLayout(
             reduce.getDesc(), reduce.getSrc().getType().getEncoding());
+      else if (auto gather = mlir::dyn_cast<ttng::AsyncTMAGatherOp>(op))
+        utlx::matchTensorDescToSharedLayout(gather.getDesc(),
+                                            getRowAccessSharedLayout(op), true);
+      else if (auto scatter = mlir::dyn_cast<ttng::AsyncTMAScatterOp>(op))
+        utlx::matchTensorDescToSharedLayout(scatter.getDesc(),
+                                            getRowAccessSharedLayout(op), true);
     });
   }
 };
@@ -152,7 +166,8 @@ public:
 namespace utlx {
 
 bool matchTensorDescToSharedLayout(mlir::Value desc,
-                                   mlir::Attribute sharedEncoding) {
+                                   mlir::Attribute sharedEncoding,
+                                   bool allowDeviceRowDesc) {
   auto descTy = mlir::dyn_cast<tt::TensorDescType>(desc.getType());
   auto nvmma =
       mlir::dyn_cast_or_null<ttg::NVMMASharedEncodingAttr>(sharedEncoding);
@@ -165,9 +180,24 @@ bool matchTensorDescToSharedLayout(mlir::Value desc,
   if (nvmma.getRank() != descTy.getShape().size())
     return false;
 
+  auto newType = tt::TensorDescType::get(descTy.getShape(),
+                                         descTy.getElementType(), nvmma);
+  // Row TMA can consume a directly constructed descriptor. Retag it only
+  // if there are no other uses or all of them are row accesses that agree
+  // on the encoding; otherwise we would change the meaning of those uses.
+  if (allowDeviceRowDesc && desc.getDefiningOp<tt::MakeTensorDescOp>() &&
+      llvm::all_of(desc.getUsers(), [&](mlir::Operation *user) {
+        auto layout = mlir::dyn_cast_or_null<ttg::NVMMASharedEncodingAttr>(
+            getRowAccessSharedLayout(user));
+        return layout && sameTMAEncoding(layout, nvmma);
+      })) {
+    desc.setType(newType);
+    return true;
+  }
+
   // Only a kernel argument, i.e. a host-built descriptor whose TensorMap the
-  // launcher fills in from this layout. A descriptor built on the device,
-  // carried through a loop or passed to a device function keeps its layout.
+  // launcher fills in from this layout. Never retag an already-encoded device
+  // descriptor, a loop-carried descriptor, or a device-function argument.
   auto arg = mlir::dyn_cast<mlir::BlockArgument>(desc);
   if (!arg || !arg.getOwner()->isEntryBlock())
     return false;
@@ -175,8 +205,7 @@ bool matchTensorDescToSharedLayout(mlir::Value desc,
   if (!func || !tt::isKernel(func))
     return false;
 
-  arg.setType(tt::TensorDescType::get(descTy.getShape(),
-                                      descTy.getElementType(), nvmma));
+  arg.setType(newType);
   func.setFunctionType(mlir::FunctionType::get(
       func.getContext(), arg.getOwner()->getArgumentTypes(),
       func.getResultTypes()));
