@@ -109,6 +109,7 @@ __all__ = [
     "async_dot",
     "async_dot_scaled",
     "async_dot_wait",
+    "dot_scaled",
     "tcgen05_commit",
     # utility
     "cluster_cta_rank",
@@ -212,7 +213,8 @@ from .mem_ops import (
 from .layout_ops import (amd_mfma_layout, buffer_load, buffer_store,
                          dot_operand_layout, release_layout, require_layout,
                          slice_layout, swizzled_layout, zeros)
-from .mma_ops import async_dot, async_dot_scaled, async_dot_wait, tcgen05_commit
+from .mma_ops import (async_dot, async_dot_scaled, async_dot_wait, dot_scaled,
+                      tcgen05_commit)
 from .types import (
     async_token,
     buffered_tensor,

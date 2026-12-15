@@ -981,6 +981,13 @@ static void registerLowerWarpBarrierArrivePassFn() {
   utlx::registerLowerWarpBarrierArrivePass();
 }
 
+static void
+addScaledDotRegisterClassPass(mlir::PassManager *pm,
+                              const std::vector<std::string> &args) {
+  assert(args.size() == 1 && (args[0] == "record" || args[0] == "restore"));
+  pm->addPass(utlx::createScaledDotRegisterClassPass(args[0] == "record"));
+}
+
 static void addLowerWaveVotePass(mlir::PassManager *pm,
                                  const std::vector<std::string> &) {
   pm->addPass(utlx::createLowerWaveVotePass());
@@ -1189,6 +1196,8 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       // AMD passes
       {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,
        registerLowerWaveVotePassFn},
+      {"utlx_scaled_dot_register_class", TRITON_EXT_VERSION,
+       addScaledDotRegisterClassPass, noopRegister},
       {"utlx_dot_operand_local_load", TRITON_EXT_VERSION,
        addDotOperandLocalLoadPass, registerDotOperandLocalLoadPassFn},
       {"utlx_keep_load_layout", TRITON_EXT_VERSION, addKeepLoadLayoutPass,
