@@ -1688,6 +1688,24 @@ void utlx::createReconcileRegionTypes(TritonOpBuilder &self,
 // AMD wave-level control and scheduling hints
 // ---------------------------------------------------------------------------
 
+/// utlx_rematerialized_range(placement, start, end, identity) -> tensor<i32>.
+void utlx::createRematerializedRange(TritonOpBuilder &self,
+                                     std::vector<mlir::Value> &operands) {
+  if (operands.size() != 5)
+    return;
+  auto start = extractConstInt(operands[2]);
+  auto end = extractConstInt(operands[3]);
+  auto identity = extractConstInt(operands[4]);
+  if (!start || !end || !identity || *end <= *start)
+    return;
+  auto &builder = self.getBuilder();
+  auto type =
+      mlir::RankedTensorType::get({*end - *start}, builder.getI32Type());
+  operands[0] = self.create<tlx::RematerializedRangeOp>(
+      type, operands[1], builder.getI32IntegerAttr(*start),
+      builder.getI32IntegerAttr(*end), builder.getI32IntegerAttr(*identity));
+}
+
 /// utlx_wave_vote(pred, kind) -> i1: tlx.wave_vote; kind 0 = any, 1 = all.
 /// Lowered after TritonGPU-to-LLVM conversion by utlx_lower_wave_vote.
 void utlx::createWaveVote(TritonOpBuilder &self,

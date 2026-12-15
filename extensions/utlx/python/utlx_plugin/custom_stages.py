@@ -52,7 +52,9 @@ def is_tlx_module(mod):
     def visit(op):
         nonlocal found
         name = op.get_name()
-        if name.startswith("tlx.") or name in _TLX_TTIR_OPS:
+        is_hand_pipelined_tlx = (name.startswith("tlx.")
+                                 and name != "tlx.rematerialized_range")
+        if is_hand_pipelined_tlx or name in _TLX_TTIR_OPS:
             found = True
 
     mod.walk(visit)
@@ -114,28 +116,25 @@ def lower_warp_barrier_arrives_after_to_llvmir():
     ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_warp_barrier_arrives
 
 
-def lower_wave_votes_after_amd_to_llvmir():
-    """Run utlx_lower_wave_vote right after AMD's add_to_llvmir.
+def extend_amd_to_llvmir():
+    """Bracket AMD's LLVM conversion with uTLX range and vote lowerings.
 
-    tlx.wave_vote (tlx.warp_any / warp_all / warp_predicate on AMD) folds the
-    register values its predicate lowers to, so it can only be lowered once
-    the TritonGPU-to-LLVM conversion has run, and make_llir runs that
-    conversion and everything after it in one pass manager. Wrap the pass
-    adder so the lowering lands directly behind the conversion, as for
-    NVIDIA's warp barrier arrives. The pass does nothing in modules without
-    wave votes.
+    Ranges use the stock lane/warp ID operations, so lower them just before
+    the stock conversion, after layout selection and CSE. Wave votes fold
+    the register values their predicates lower to, so they go just after.
     """
     ttgpuir = amd.passes.ttgpuir
     add_to_llvmir = ttgpuir.add_to_llvmir
     if getattr(add_to_llvmir, "_utlx", False):
         return
 
-    def add_to_llvmir_then_lower_wave_votes(pm, *args, **kwargs):
+    def add_to_llvmir_with_utlx(pm, *args, **kwargs):
+        passes.plugin.utlx_lower_rematerialized_range(pm, [])
         add_to_llvmir(pm, *args, **kwargs)
         passes.plugin.utlx_lower_wave_vote(pm, [])
 
-    add_to_llvmir_then_lower_wave_votes._utlx = True
-    ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_wave_votes
+    add_to_llvmir_with_utlx._utlx = True
+    ttgpuir.add_to_llvmir = add_to_llvmir_with_utlx
 
 
 def optimize_descriptor_encoding_for_tma_copies():
@@ -326,7 +325,7 @@ def inspect_stages_hook(self=None,
         stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(
             src, metadata)
 
-        lower_wave_votes_after_amd_to_llvmir()
+        extend_amd_to_llvmir()
 
         # As on NVIDIA: make_llir's shared-memory alias analysis (via
         # ConvertWarpPipeline and AllocateAMDGPUSharedMemory) rejects

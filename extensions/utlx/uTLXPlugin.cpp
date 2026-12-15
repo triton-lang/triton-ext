@@ -988,6 +988,15 @@ static void addLowerWaveVotePass(mlir::PassManager *pm,
 
 static void registerLowerWaveVotePassFn() { utlx::registerLowerWaveVotePass(); }
 
+static void addLowerRematerializedRangePass(mlir::PassManager *pm,
+                                            const std::vector<std::string> &) {
+  pm->addPass(utlx::createLowerRematerializedRangePass());
+}
+
+static void registerLowerRematerializedRangePassFn() {
+  utlx::registerLowerRematerializedRangePass();
+}
+
 static void addHideVolatileLoadsPass(mlir::PassManager *pm,
                                      const std::vector<std::string> &) {
   pm->addPass(utlx::createHideVolatileLoadsPass());
@@ -1189,6 +1198,8 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       // AMD passes
       {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,
        registerLowerWaveVotePassFn},
+      {"utlx_lower_rematerialized_range", TRITON_EXT_VERSION,
+       addLowerRematerializedRangePass, registerLowerRematerializedRangePassFn},
       {"utlx_dot_operand_local_load", TRITON_EXT_VERSION,
        addDotOperandLocalLoadPass, registerDotOperandLocalLoadPassFn},
       {"utlx_keep_load_layout", TRITON_EXT_VERSION, addKeepLoadLayoutPass,
@@ -1275,6 +1286,7 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_read_barrier_phase", utlx::createReadBarrierPhase},
       {"utlx_workgroup_barrier", utlx::createWorkgroupBarrier},
       {"utlx_wave_vote", utlx::createWaveVote},
+      {"utlx_rematerialized_range", utlx::createRematerializedRange},
       {"utlx_amd_sched_barrier", utlx::createAMDSchedBarrier},
       {"utlx_amd_sched_group_barrier", utlx::createAMDSchedGroupBarrier},
       {"utlx_amd_iglp_opt", utlx::createAMDIglpOpt},
