@@ -116,12 +116,12 @@ def lower_warp_barrier_arrives_after_to_llvmir():
     ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_warp_barrier_arrives
 
 
-def extend_amd_to_llvmir():
-    """Bracket AMD's LLVM conversion with uTLX range and vote lowerings.
+def wrap_amd_to_llvmir():
+    """Validate layouts and lower ranges before conversion; lower votes after.
 
-    Ranges use the stock lane/warp ID operations, so lower them just before
-    the stock conversion, after layout selection and CSE. Wave votes fold
-    the register values their predicates lower to, so they go just after.
+    Contiguity needs the final distributed encodings. Ranges lower to the
+    stock lane/warp ID operations, which the conversion can then consume.
+    Wave votes need the register values produced by the conversion.
     """
     ttgpuir = amd.passes.ttgpuir
     add_to_llvmir = ttgpuir.add_to_llvmir
@@ -129,6 +129,7 @@ def extend_amd_to_llvmir():
         return
 
     def add_to_llvmir_with_utlx(pm, *args, **kwargs):
+        passes.plugin.utlx_validate_amd_contiguity(pm, [])
         passes.plugin.utlx_lower_rematerialized_range(pm, [])
         add_to_llvmir(pm, *args, **kwargs)
         passes.plugin.utlx_lower_wave_vote(pm, [])
@@ -191,6 +192,10 @@ def inspect_stages_hook(self=None,
             # Phase 1: Plugin ConvertTritonToTritonGPU
             pm = ir.pass_manager(mod.context)
             pm.enable_debug()
+            # uTLX: while tlx.require_layout still marks the pinned values,
+            # record the layout each reduction or scan of one was written in
+            # (utlx_keep_pinned_layouts puts it back after the layout passes).
+            passes.plugin.utlx_record_pinned_layouts(pm, [])
             passes.plugin.utlx_convert_triton_to_tritongpu(
                 pm, [
                     f"hip:{target}",
@@ -216,8 +221,10 @@ def inspect_stages_hook(self=None,
             passes.ttgpuir.add_remove_layout_conversions(pm)
             passes.ttgpuir.add_optimize_thread_locality(pm)
 
+            passes.plugin.utlx_scaled_dot_register_class(pm, ["record"])
             amd.passes.ttgpuir.add_accelerate_matmul(
                 pm, options.arch, options.matrix_instr_nonkdim, options.kpack)
+            passes.plugin.utlx_scaled_dot_register_class(pm, ["restore"])
             # uTLX: fix MemDesc encodings to match DotOp operand requirements
             passes.plugin.utlx_insert_and_propagate_layout(pm, [])
             # uTLX: lower tlx.require_layout / tlx.release_layout to
@@ -271,8 +278,10 @@ def inspect_stages_hook(self=None,
                 amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
             # uTLX: the layout passes are done; put tlx.buffer_* ops back in
-            # the layout their contiguity was promised for.
+            # the layout their contiguity was promised for, and reductions of
+            # pinned values in the layout that fixes their order.
             passes.plugin.utlx_keep_buffer_op_layout(pm, [])
+            passes.plugin.utlx_keep_pinned_layouts(pm, [])
             # uTLX: again, for the accesses a pass above rebuilt (e.g.
             # OptimizeEpilogue's stores).
             passes.plugin.utlx_mark_buffer_accesses(pm, [])
@@ -284,9 +293,9 @@ def inspect_stages_hook(self=None,
                 amd.passes.ttgpuir.add_canonicalize_pointers(pm)
                 passes.plugin.utlx_restore_buffer_op_bases(pm, [])
                 passes.common.add_canonicalizer(pm)
-                # uTLX: stock ConvertToBufferOps would turn a volatile load into a
-                # side-effect-free buffer load, erasing spin-wait loops (cross-rank
-                # barriers). fbtriton's pass skips volatile loads; hide them here.
+                # uTLX: hide volatile loads (the stock pass would erase their
+                # volatile semantics) and loads whose user-supplied width must
+                # survive for the plugin to establish the full register group.
                 passes.plugin.utlx_hide_volatile_loads(pm, [])
                 amd.passes.ttgpuir.add_convert_to_buffer_ops(
                     pm,
@@ -325,7 +334,7 @@ def inspect_stages_hook(self=None,
         stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(
             src, metadata)
 
-        extend_amd_to_llvmir()
+        wrap_amd_to_llvmir()
 
         # As on NVIDIA: make_llir's shared-memory alias analysis (via
         # ConvertWarpPipeline and AllocateAMDGPUSharedMemory) rejects

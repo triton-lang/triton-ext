@@ -981,6 +981,13 @@ static void registerLowerWarpBarrierArrivePassFn() {
   utlx::registerLowerWarpBarrierArrivePass();
 }
 
+static void
+addScaledDotRegisterClassPass(mlir::PassManager *pm,
+                              const std::vector<std::string> &args) {
+  assert(args.size() == 1 && (args[0] == "record" || args[0] == "restore"));
+  pm->addPass(utlx::createScaledDotRegisterClassPass(args[0] == "record"));
+}
+
 static void addLowerWaveVotePass(mlir::PassManager *pm,
                                  const std::vector<std::string> &) {
   pm->addPass(utlx::createLowerWaveVotePass());
@@ -995,6 +1002,15 @@ static void addLowerRematerializedRangePass(mlir::PassManager *pm,
 
 static void registerLowerRematerializedRangePassFn() {
   utlx::registerLowerRematerializedRangePass();
+}
+
+static void addValidateAMDContiguityPass(mlir::PassManager *pm,
+                                         const std::vector<std::string> &) {
+  pm->addPass(utlx::createValidateAMDContiguityPass());
+}
+
+static void registerValidateAMDContiguityPassFn() {
+  utlx::registerValidateAMDContiguityPass();
 }
 
 static void addHideVolatileLoadsPass(mlir::PassManager *pm,
@@ -1092,6 +1108,24 @@ static void addWidenUnalignedBufferLoadsPass(mlir::PassManager *pm,
 
 static void registerWidenUnalignedBufferLoadsPassFn() {
   utlx::registerWidenUnalignedBufferLoadsPass();
+}
+
+static void addRecordPinnedLayoutsPass(mlir::PassManager *pm,
+                                       const std::vector<std::string> &) {
+  pm->addPass(utlx::createRecordPinnedLayoutsPass());
+}
+
+static void registerRecordPinnedLayoutsPassFn() {
+  utlx::registerRecordPinnedLayoutsPass();
+}
+
+static void addKeepPinnedLayoutsPass(mlir::PassManager *pm,
+                                     const std::vector<std::string> &) {
+  pm->addPass(utlx::createKeepPinnedLayoutsPass());
+}
+
+static void registerKeepPinnedLayoutsPassFn() {
+  utlx::registerKeepPinnedLayoutsPass();
 }
 
 static void addKeepBufferOpLayoutPass(mlir::PassManager *pm,
@@ -1196,10 +1230,14 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_ping_pong_sync", TRITON_EXT_VERSION, addPingPongSyncPass,
        registerPingPongSyncPassFn},
       // AMD passes
+      {"utlx_validate_amd_contiguity", TRITON_EXT_VERSION,
+       addValidateAMDContiguityPass, registerValidateAMDContiguityPassFn},
       {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,
        registerLowerWaveVotePassFn},
       {"utlx_lower_rematerialized_range", TRITON_EXT_VERSION,
        addLowerRematerializedRangePass, registerLowerRematerializedRangePassFn},
+      {"utlx_scaled_dot_register_class", TRITON_EXT_VERSION,
+       addScaledDotRegisterClassPass, noopRegister},
       {"utlx_dot_operand_local_load", TRITON_EXT_VERSION,
        addDotOperandLocalLoadPass, registerDotOperandLocalLoadPassFn},
       {"utlx_keep_load_layout", TRITON_EXT_VERSION, addKeepLoadLayoutPass,
@@ -1215,6 +1253,10 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
        registerWidenUnalignedBufferLoadsPassFn},
       {"utlx_keep_buffer_op_layout", TRITON_EXT_VERSION,
        addKeepBufferOpLayoutPass, registerKeepBufferOpLayoutPassFn},
+      {"utlx_record_pinned_layouts", TRITON_EXT_VERSION,
+       addRecordPinnedLayoutsPass, registerRecordPinnedLayoutsPassFn},
+      {"utlx_keep_pinned_layouts", TRITON_EXT_VERSION, addKeepPinnedLayoutsPass,
+       registerKeepPinnedLayoutsPassFn},
       {"utlx_hide_volatile_loads", TRITON_EXT_VERSION, addHideVolatileLoadsPass,
        registerHideVolatileLoadsPassFn},
       {"utlx_restore_volatile_loads", TRITON_EXT_VERSION,

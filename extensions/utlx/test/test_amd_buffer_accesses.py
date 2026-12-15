@@ -11,12 +11,13 @@ ops. Compile-only, for gfx950, so it needs no GPU.
 
 import re
 
+import pytest
 import triton
 import triton.language as tl
 from triton._C.libtriton import amd, ir, passes
 from triton.backends.compiler import GPUTarget
 
-from conftest import tlx
+from conftest import is_hip_cdna4, tlx
 
 TARGET = GPUTarget("hip", "gfx950", 64)
 BLOCK = tl.constexpr(256)
@@ -176,3 +177,61 @@ def test_epilogue_store(tmp_path):
     assert "cache_modifier = wt" in stores[0], out
     assert "#blocked" not in stores[0], out  # the store's own layout
     assert _count(out, "tt.store") == 0, out
+
+
+@triton.jit
+def _copy_contiguous_rows(src, dst, stride, COLS: tl.constexpr,
+                          WIDTH: tl.constexpr):
+    row = tl.program_id(0) * 8 + tl.arange(0, 8)
+    col = tl.arange(0, COLS)
+    offsets = row[:, None] * stride + col[None, :]
+    vals = tlx.buffer_load(src, offsets, contiguity=WIDTH)
+    tl.store(dst + row[:, None] * COLS + col[None, :], vals)
+
+
+def _compile_contiguous_rows(cols, width):
+    src = triton.compiler.ASTSource(fn=_copy_contiguous_rows,
+                                    signature={
+                                        "src": "*fp32",
+                                        "dst": "*fp32",
+                                        "stride": "i32"
+                                    },
+                                    constexprs={
+                                        "COLS": cols,
+                                        "WIDTH": width
+                                    })
+    return triton.compile(src, target=TARGET, options={"num_warps": 4})
+
+
+def test_implicit_layout_establishes_full_contiguity():
+    compiled = _compile_contiguous_rows(512, 8)
+    ttgir = compiled.asm["ttgir"]
+    layout = _alias(ttgir, "#ttg.blocked<{sizePerThread = [1, 8]")
+    loads = [
+        line for line in ttgir.splitlines() if "amdg.buffer_load " in line
+    ]
+    assert len(loads) == 1 and f", {layout}>" in loads[0], ttgir
+    assert "contiguity = 4 : i32" in loads[0], ttgir
+    assert "buffer_load_dwordx4" in compiled.asm["amdgcn"]
+
+
+def test_implicit_layout_rejects_unavailable_contiguity(capfd):
+    # 8 x 32 over 4 wave64 warps leaves only one element per thread in the
+    # compiler's blocked layout policy.
+    with pytest.raises(RuntimeError):
+        _compile_contiguous_rows(32, 8)
+    assert "buffer_load contiguity 8 cannot be established" in capfd.readouterr(
+    ).err
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
+@pytest.mark.parametrize("width", [2, 8])
+def test_implicit_contiguity_strided_rows(device, width):
+    import torch
+
+    stride, cols = 1894, 512
+    src = torch.arange(16 * stride, device=device,
+                       dtype=torch.float32).reshape(16, stride)
+    dst = torch.empty((16, cols), device=device, dtype=src.dtype)
+    _copy_contiguous_rows[(2, )](src, dst, stride, cols, width, num_warps=4)
+    torch.testing.assert_close(dst, src[:, :cols], atol=0, rtol=0)

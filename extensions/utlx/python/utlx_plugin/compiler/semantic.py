@@ -205,6 +205,47 @@ class UTLXSemantic(_BaseSemantic[_TensorTy], Generic[_TensorTy]):
         fixed = _require(self, plain, enc)
         return (lhs, fixed) if lhs_c else (fixed, rhs)
 
+    def join(self, a, b):
+        """``tt.join`` requires both operands to have the same type.
+
+        As in :meth:`binary_op_type_checking_impl`: an operand without the
+        other's explicit layout (``tl.join(x, tl.zeros_like(x))``, where the
+        zeros come out plain) or with a different one is converted to the
+        layout of ``a``, or of ``b`` when only ``b`` has one.
+        """
+        a, b = _promote_value(a), _promote_value(b)
+        a_c, b_c = _has_layout(a), _has_layout(b)
+        if (a_c or b_c) and list(a.type.shape) == list(
+                b.type.shape) and (_encoding(a) != _encoding(b)):
+            if a_c:
+                b = _require(self, b, a)
+            else:
+                a = _require(self, a, b)
+        return super().join(a, b)
+
+    def ternary_op_type_checking_impl(self, a, b, c):
+        """Give the operands of ``tl.fma`` / ``tl.clamp`` one layout.
+
+        The base implementation broadcasts the operands pairwise without
+        :meth:`binary_op_type_checking_impl`, so a scalar or plain operand stays
+        unencoded next to one with an explicit layout. As there, operands of
+        the same shape without the first explicit layout are converted to it.
+        """
+        args = super().ternary_op_type_checking_impl(_promote_value(a),
+                                                     _promote_value(b),
+                                                     _promote_value(c))
+        args = [_promote_value(v) for v in args]
+        carrier = next((v for v in args if _has_layout(v)), None)
+        if carrier is None:
+            return tuple(args)
+        enc = _encoding(carrier)
+        shape = list(carrier.type.shape)
+        return tuple(
+            _require(self, v, carrier) if (
+                isinstance(getattr(v, "type", None), tl.block_type)
+                and list(v.type.shape) == shape and _encoding(v) != enc) else v
+            for v in args)
+
     # -- select -------------------------------------------------------------
 
     def where(self, condition, x, y):

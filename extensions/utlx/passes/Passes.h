@@ -6,6 +6,7 @@
 
 namespace mlir {
 class LLVMTypeConverter;
+class PatternBenefit;
 class RewritePatternSet;
 } // namespace mlir
 
@@ -31,7 +32,8 @@ void registerOptimizeDescriptorEncodingPass();
 // view a TMA op copies through, updating the function signature. Returns
 // whether the descriptor now matches.
 bool matchTensorDescToSharedLayout(mlir::Value desc,
-                                   mlir::Attribute sharedEncoding);
+                                   mlir::Attribute sharedEncoding,
+                                   bool allowDeviceRowDesc = false);
 
 // Layout passes
 std::unique_ptr<mlir::Pass> createDotOperandLocalLoadPass();
@@ -40,8 +42,14 @@ std::unique_ptr<mlir::Pass> createKeepLoadLayoutPass();
 void registerKeepLoadLayoutPass();
 std::unique_ptr<mlir::Pass> createRematDotOperandSlicesPass();
 void registerRematDotOperandSlicesPass();
+std::unique_ptr<mlir::Pass> createRecordPinnedLayoutsPass();
+void registerRecordPinnedLayoutsPass();
+std::unique_ptr<mlir::Pass> createKeepPinnedLayoutsPass();
+void registerKeepPinnedLayoutsPass();
 
 // AMD passes
+std::unique_ptr<mlir::Pass> createScaledDotRegisterClassPass(bool record);
+
 std::unique_ptr<mlir::Pass> createFallbackAsyncCopyPass();
 void registerFallbackAsyncCopyPass();
 
@@ -50,6 +58,9 @@ void registerWidenUnalignedLoadsPass();
 
 std::unique_ptr<mlir::Pass> createWidenUnalignedBufferLoadsPass();
 void registerWidenUnalignedBufferLoadsPass();
+
+std::unique_ptr<mlir::Pass> createValidateAMDContiguityPass();
+void registerValidateAMDContiguityPass();
 
 std::unique_ptr<mlir::Pass> createKeepBufferOpLayoutPass();
 void registerKeepBufferOpLayoutPass();

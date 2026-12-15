@@ -90,6 +90,7 @@ add_library(${TRITON_EXT_NAME} SHARED
     # Layout passes
     passes/DotOperandLocalLoad.cpp
     passes/KeepLoadLayout.cpp
+    passes/PinnedLayouts.cpp
     passes/RematDotOperandSlices.cpp
     # Ported passes - NVIDIA
     passes/nvidia/PruneUnusedBarriers.cpp
@@ -101,6 +102,7 @@ add_library(${TRITON_EXT_NAME} SHARED
     passes/amd/UnalignedVectorLoad.cpp
     passes/amd/BufferOps.cpp
     passes/amd/LowerRematerializedRange.cpp
+    passes/amd/ScaledDotRegisterClass.cpp
     passes/amd/LowerWaveVote.cpp)
 add_dependencies(${TRITON_EXT_NAME} uTLXTableGen)
 

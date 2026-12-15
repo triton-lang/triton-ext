@@ -10,6 +10,7 @@ which the plugin's ConvertTritonToTritonGPU turns into ttg.convert_layout.
 """
 
 import functools
+import hashlib
 import inspect
 
 import triton.language as tlang
@@ -39,6 +40,13 @@ class _carrier_type(tl.block_type):
     def to_ir(self, builder):
         return self._ir_type
 
+    def mangle(self):
+        # Triton uses this name to decide whether to reuse a helper already in
+        # the module. Shape and dtype alone would reuse a signature with the
+        # wrong encoding (or no encoding), along with its buffer lowering.
+        digest = hashlib.sha256(str(self._ir_type).encode("utf-8")).hexdigest()
+        return f"{super().mangle()}_utlx_layout_{digest}"
+
 
 def _carrier(handle, element_ty=None):
     """Wrap a layout-carrying handle so its encoding survives jit boundaries."""
@@ -51,8 +59,9 @@ def _carrier(handle, element_ty=None):
         return tl.tensor(handle, element_ty)
 
 
-def _require(semantic, src, layout):
-    """Apply a layout carrier's encoding to ``src`` (a tl.tensor).
+def _require(semantic, src, layout, pin=False):
+    """Apply a layout carrier's encoding to ``src`` (a tl.tensor); ``pin``
+    marks it as a hard anchor (see :func:`require_layout`).
 
     The result keeps a carrier type so the encoding survives a @triton.jit
     return as well as a jit argument -- Triton builds the function result type
@@ -60,8 +69,11 @@ def _require(semantic, src, layout):
     unencoded block_type.
     """
     layout = _uw(layout)
-    handle = semantic.builder.utlx_require_with_layout_carrier(
-        [src.handle, _layout_carrier(semantic, src, layout)])
+    b = semantic.builder
+    args = [src.handle, _layout_carrier(semantic, src, layout)]
+    if pin:
+        args.append(b.get_int32(1))
+    handle = b.utlx_require_with_layout_carrier(args)
     return _carrier(handle, src.type.scalar)
 
 
@@ -259,16 +271,21 @@ class slice_layout(_register_layout):
 @tl.builtin
 def require_layout(src,
                    layout,
-                   pin=False,
+                   pin=True,
                    late_address_compute=False,
                    _semantic=None):
     """Require that ``src`` be materialised in ``layout``.
 
-    ``pin`` and ``late_address_compute`` are accepted for source compatibility
-    and currently ignored: tlx.require_layout has no attributes to forward
-    them to. Neither changes the values produced.
+    With ``pin`` (the default, as in fork TLX) the layout is a hard anchor:
+    a reduction or scan of the value, or of values computed from it in the
+    same layout, runs in this layout, so its order (and its bits) is the one
+    the kernel chose. With ``pin=False`` layout passes may move it.
+    ``late_address_compute`` is accepted for source compatibility and ignored.
     """
-    return _require(_semantic, src, layout)
+    pin = _uw(pin)
+    assert isinstance(
+        pin, bool), (f"pin must be a constexpr bool, got {type(pin).__name__}")
+    return _require(_semantic, src, layout, pin=pin)
 
 
 @tl.builtin
@@ -476,8 +493,10 @@ def buffer_load(base,
 
     The result has the layout of ``offsets``, if they carry one. On AMD, for
     laid-out offsets, this is the fork's amdg.buffer_load, with
-    ``contiguity`` as its trusted vector width. Otherwise it is a load of
-    ``base + offsets``, with ``contiguity`` as axis-analysis hints.
+    ``contiguity`` as its trusted vector width. For offsets without an
+    explicit layout on AMD, the compiler must establish the full group along
+    the last dimension; it cannot silently use a narrower register group.
+    Other backends use ``base + offsets`` with axis-analysis hints.
     """
     from ._compat import checked_handle
     from .amd_ops import (_buffer_access_ptrs, _buffer_operands,
@@ -485,14 +504,27 @@ def buffer_load(base,
                           _set_cache_policy, _verify_buffer_ops)
     _verify_buffer_ops(base, offsets, _uw(mask), _uw(other))
     _check_contiguity(contiguity)
-    if not _native_buffer_ops(_semantic, offsets, cache):
-        return _load_keeping_layout(_buffer_access_ptrs(
-            _semantic, base, offsets, contiguity),
-                                    mask,
-                                    other,
-                                    cache,
-                                    _semantic=_semantic)
     b = _semantic.builder
+    if not _native_buffer_ops(_semantic, offsets, cache):
+        width = _uw(contiguity)
+        required = (getattr(b.options, "backend_name", None) == "hip"
+                    and width > 1
+                    and not isinstance(offsets.type, _carrier_type))
+        # The group promises adjacent addresses, not base-pointer alignment.
+        if required:
+            assert width <= _uw(offsets.type.shape[-1]), (
+                f"buffer_load contiguity {width} exceeds the last dimension")
+        ptrs = _buffer_access_ptrs(_semantic, base, offsets,
+                                   1 if required else contiguity)
+        out = _load_keeping_layout(ptrs,
+                                   mask,
+                                   other,
+                                   cache,
+                                   _semantic=_semantic)
+        if required:
+            out.handle.set_attr("utlx.buffer_load_contiguity",
+                                b.get_int32_attr(width))
+        return out
     handle = checked_handle(
         b.utlx_buffer_load(
             _buffer_operands(_semantic, base, offsets, mask, other) +

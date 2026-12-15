@@ -106,6 +106,54 @@ def _i1_or_true(builder, value):
 
 
 @tl.builtin
+def dot_scaled(
+    lhs,
+    lhs_scale,
+    lhs_format,
+    rhs,
+    rhs_scale,
+    rhs_format,
+    acc=None,
+    fast_math=False,
+    lhs_k_pack=True,
+    rhs_k_pack=True,
+    out_dtype=tl.float32,
+    register_class: tl.constexpr = None,
+    _semantic=None,
+) -> tl.tensor:
+    """Microscaled dot, optionally pinning the AMD MFMA accumulator registers.
+
+    ``register_class`` may be ``"agpr"`` or ``"vgpr"`` on AMD targets;
+    ``None`` leaves register allocation to the compiler. The rest of the
+    arguments are the same as for ``tl.dot_scaled``.
+    """
+    register_class = tl._unwrap_if_constexpr(register_class)
+    assert register_class in (None, "agpr", "vgpr"), \
+        'register_class must be None, "agpr", or "vgpr"'
+    builder = _semantic.builder
+    if register_class is not None:
+        assert builder.options.backend_name == "hip", \
+            "register_class is only supported on AMD targets"
+    result = tl.dot_scaled(lhs,
+                           lhs_scale,
+                           lhs_format,
+                           rhs,
+                           rhs_scale,
+                           rhs_format,
+                           acc=acc,
+                           fast_math=fast_math,
+                           lhs_k_pack=lhs_k_pack,
+                           rhs_k_pack=rhs_k_pack,
+                           out_dtype=out_dtype,
+                           _semantic=_semantic)
+    if register_class is not None:
+        regclass = "a" if register_class == "agpr" else "v"
+        result.handle.set_attr("amdg.cd_regclass",
+                               builder.get_string_attr(regclass))
+    return result
+
+
+@tl.builtin
 def async_dot(
     A,
     B,
