@@ -547,24 +547,35 @@ def buffer_store(value,
     """Store ``value`` to ``base[offsets]`` as a buffer store.
 
     As :func:`buffer_load`: amdg.buffer_store for laid-out offsets on AMD,
-    otherwise, or with a cache modifier, a store to ``base + offsets``.
+    otherwise a store to ``base + offsets``. With a cache modifier and a
+    trusted ``contiguity`` greater than one, Triton 3.9+ preserves the
+    explicit layout and splits groups wider than 128 bits into transactions.
     """
     from .amd_ops import (_buffer_access_ptrs, _buffer_operands,
                           _check_contiguity, _like_offsets, _native_buffer_ops,
                           _verify_buffer_ops)
     _verify_buffer_ops(base, offsets, _uw(mask))
     _check_contiguity(contiguity)
-    if not _native_buffer_ops(_semantic, offsets, cache, has_result=False):
+    cache = _uw(cache)
+    contiguity = _uw(contiguity)
+    b = _semantic.builder
+    element_ty = base.type.scalar.element_ty
+    # Preserve tl.store's bool-pointer handling. Width-one cached accesses
+    # have no layout promise, so keep the existing fallback for those too.
+    if (not _native_buffer_ops(_semantic, offsets, cache)
+            or (cache and (contiguity == 1 or element_ty == tl.int1))):
         return tlang.store(_buffer_access_ptrs(_semantic, base, offsets,
                                                contiguity),
                            value,
                            mask=mask,
                            cache_modifier=cache,
                            _semantic=_semantic)
-    b = _semantic.builder
-    value = _like_offsets(_semantic, value, offsets,
-                          base.type.scalar.element_ty)
-    b.utlx_buffer_store(
-        [value.handle] +
-        _buffer_operands(_semantic, base, offsets, mask, None) +
-        [b.get_int32(_uw(contiguity))])
+    if cache and (base.type.is_const() or base.type.scalar.is_const()):
+        raise ValueError("Cannot store to a constant pointer")
+    value = _like_offsets(_semantic, value, offsets, element_ty)
+    args = [value.handle] + _buffer_operands(_semantic, base, offsets, mask,
+                                             None) + [b.get_int32(contiguity)]
+    if cache:
+        modifier = _semantic._str_to_store_cache_modifier(cache)
+        args.insert(0, b.get_int32(modifier.value))
+    b.utlx_buffer_store(args)

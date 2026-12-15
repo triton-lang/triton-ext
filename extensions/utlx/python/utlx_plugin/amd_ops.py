@@ -81,24 +81,22 @@ def _verify_buffer_ops(ptr, offsets, mask=None, other=None):
         assert mask is not None, "when other is set, mask must also be set"
 
 
-def _native_buffer_ops(semantic, offsets, cache=None, has_result=True):
+def _native_buffer_ops(semantic, offsets, cache=None):
     """Whether to emit the amdg buffer ops directly, as the fork does.
 
     Only for offsets with an explicit layout: the ops keep it, and their
     trusted ``contiguity`` holds for it. Coalesce does not lay these ops out,
     so offsets without one take the ``ptr + offsets`` fallback, which it does,
     with the contiguity as axis-analysis hints (:func:`_trusted_ptrs`).
-    A cache modifier is set on the op's result afterwards
-    (:func:`_set_cache_policy`), which needs Triton 3.9's cache-policy
-    attribute and an op with a result; anything else that sets one keeps the
-    fallback.
+    A cache modifier needs Triton 3.9's cache-policy attribute, set either on
+    the result handle (loads) or by the native store builder itself.
     """
     b = semantic.builder
     if (getattr(b.options, "backend_name", None) != "hip"
             or not hasattr(b, "utlx_buffer_load")
             or not isinstance(offsets.type, _carrier_type)):
         return False
-    return not _uw(cache) or (has_result and hasattr(b, "get_cache_policy"))
+    return not _uw(cache) or hasattr(b, "get_cache_policy")
 
 
 def _trusted_ptrs(semantic, ptr, offsets, contiguity):

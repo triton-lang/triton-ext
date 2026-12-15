@@ -1,9 +1,10 @@
 """tlx.buffer_load / buffer_store that do not create the amdg ops themselves.
 
-With offsets that have no explicit layout, or for a store with a cache
-modifier, they are a tt.load / tt.store of ``base + offsets``. The stock
-ConvertToBufferOps leaves some of those global: offsets it cannot bound, a
-pointer behind a layout conversion, a store OptimizeEpilogue rebuilt. With
+With offsets that have no explicit layout, or for a cached store without a
+trusted explicit layout, the frontend emits a tt.load / tt.store of
+``base + offsets``. The stock ConvertToBufferOps leaves some of those global:
+offsets it cannot bound, a pointer behind a layout conversion, or a store
+OptimizeEpilogue rebuilt. With
 ``.cv`` / ``.wt`` such an access is volatile, and the backend waits for each
 one (``s_waitcnt vmcnt(0)``). utlx-lower-buffer-accesses makes them buffer
 ops. Compile-only, for gfx950, so it needs no GPU.
@@ -179,6 +180,7 @@ def test_epilogue_store(tmp_path):
     assert _count(out, "tt.store") == 0, out
 
 
+<<<<<<< HEAD
 @triton.jit
 def _copy_contiguous_rows(src, dst, stride, COLS: tl.constexpr,
                           WIDTH: tl.constexpr):
@@ -235,3 +237,90 @@ def test_implicit_contiguity_strided_rows(device, width):
     dst = torch.empty((16, cols), device=device, dtype=src.dtype)
     _copy_contiguous_rows[(2, )](src, dst, stride, cols, width, num_warps=4)
     torch.testing.assert_close(dst, src[:, :cols], atol=0, rtol=0)
+=======
+# Eight adjacent registers per thread, 256 threads. XOR swaps whole groups
+# rather than elements within a group, and keeps destinations disjoint.
+STORE_RUNS = tl.constexpr(
+    tlx.layout(
+        shape=((2, ) * 8, (2, ) * 3),
+        stride=((8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 4)),
+    ))
+
+
+@triton.jit
+def _cached_store(dst, active_groups, width: tl.constexpr,
+                  masked: tl.constexpr):
+    i = tl.arange(0, 2048)
+    offsets = tlx.require_layout(i ^ 8, STORE_RUNS)
+    values = tlx.require_layout(i, STORE_RUNS)
+    if masked:
+        tlx.buffer_store(values,
+                         dst,
+                         offsets,
+                         mask=i // 8 < active_groups,
+                         cache=".wt",
+                         contiguity=width)
+    else:
+        tlx.buffer_store(values, dst, offsets, cache=".wt", contiguity=width)
+
+
+def _compile_cached_store(width, masked):
+    src = triton.compiler.ASTSource(
+        fn=_cached_store,
+        signature={
+            "dst": "*i32",
+            "active_groups": "i32",
+            "width": "constexpr",
+            "masked": "constexpr"
+        },
+        constexprs={
+            "width": width,
+            "masked": masked
+        },
+    )
+    return triton.compile(src, target=TARGET, options={"num_warps": 4})
+
+
+@pytest.mark.parametrize("width,masked", [(4, False), (8, True)])
+def test_cached_store_keeps_register_groups(width, masked):
+    compiled = _compile_cached_store(width, masked)
+    ttgir = compiled.asm["ttgir"]
+    stores = [
+        line for line in ttgir.splitlines() if "amdg.buffer_store " in line
+    ]
+    assert len(stores) == 1, stores
+    store = stores[0]
+    layout = re.search(r"-> tensor<2048xi32, (#\w+)>", store)
+    assert layout, store
+    # Check actual register ownership, not the marker or instruction width:
+    # the old blocked layout also emitted dwordx4, but only held groups of four.
+    assert (
+        f"{layout[1]} = #ttg.linear<{{register = [[1], [2], [4]], lane = [[8],"
+        in ttgir), ttgir
+    assert "cache_modifier = wt" in store, store
+    assert "contiguity = 4 : i32" in store, store
+    insts = _memory_insts(compiled)
+    assert len(insts) == 2 and all(
+        s.startswith("buffer_store_dwordx4") and "sc0 sc1" in s
+        for s in insts), insts
+
+
+def test_cached_store_rejects_group_larger_than_layout(capfd):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        _compile_cached_store(16, False)
+    assert "contiguity 16 must divide the explicit layout's 8 elements" in (
+        capfd.readouterr().err)
+
+
+def test_cached_store_masked_values():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or (
+            triton.runtime.driver.active.get_current_target().arch
+            != "gfx950"):
+        pytest.skip("Requires gfx950")
+    dst = torch.full((2048, ), -1, dtype=torch.int32, device="cuda")
+    i = torch.arange(2048, dtype=torch.int32, device=dst.device)
+    _cached_store[(1, )](dst, 127, 8, True, num_warps=4)
+    src = i ^ 8
+    torch.testing.assert_close(dst, torch.where(src // 8 < 127, src, -1))
+>>>>>>> 07340da ([uTLX][AMD] Preserve the register groups of cached buffer stores)
