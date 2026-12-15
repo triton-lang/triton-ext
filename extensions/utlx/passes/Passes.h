@@ -6,6 +6,7 @@
 
 namespace mlir {
 class LLVMTypeConverter;
+class PatternBenefit;
 class RewritePatternSet;
 } // namespace mlir
 
@@ -47,6 +48,8 @@ std::unique_ptr<mlir::Pass> createKeepPinnedLayoutsPass();
 void registerKeepPinnedLayoutsPass();
 
 // AMD passes
+std::unique_ptr<mlir::Pass> createScaledDotRegisterClassPass(bool record);
+
 std::unique_ptr<mlir::Pass> createFallbackAsyncCopyPass();
 void registerFallbackAsyncCopyPass();
 

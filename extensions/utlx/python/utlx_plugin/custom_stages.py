@@ -220,8 +220,10 @@ def inspect_stages_hook(self=None,
             passes.ttgpuir.add_remove_layout_conversions(pm)
             passes.ttgpuir.add_optimize_thread_locality(pm)
 
+            passes.plugin.utlx_scaled_dot_register_class(pm, ["record"])
             amd.passes.ttgpuir.add_accelerate_matmul(
                 pm, options.arch, options.matrix_instr_nonkdim, options.kpack)
+            passes.plugin.utlx_scaled_dot_register_class(pm, ["restore"])
             # uTLX: fix MemDesc encodings to match DotOp operand requirements
             passes.plugin.utlx_insert_and_propagate_layout(pm, [])
             # uTLX: lower tlx.require_layout / tlx.release_layout to
