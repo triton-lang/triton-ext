@@ -385,6 +385,28 @@ void utlx::createBufferLoadToLocal(TritonOpBuilder &self,
     operands[0] = op->getResult(0);
 }
 
+/// Apply the layout of a directly pinned stored value to implicit offsets.
+/// A plain layout carrier or pin=False is not proof that the value is pinned.
+void utlx::createPinnedStoreOffsets(TritonOpBuilder &self,
+                                    std::vector<mlir::Value> &operands) {
+  if (operands.size() != 4)
+    return;
+  mlir::Value offsets = operands[1], value = operands[2];
+  auto pin = value.getDefiningOp<tlx::RequireLayoutOp>();
+  auto ty = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+  auto offsetTy = mlir::dyn_cast<mlir::RankedTensorType>(offsets.getType());
+  auto width = extractConstInt(operands[3]);
+  if (!pin || !pin->hasAttr("utlx.pinned") || !ty || !offsetTy ||
+      offsetTy.getShape() != ty.getShape() || !width || *width <= 1 ||
+      !mlir::isa_and_nonnull<ttg::DistributedEncodingTrait>(ty.getEncoding()))
+    return;
+  auto order = ttg::getOrder(ty);
+  if (order.empty() || *width > ttg::getContigPerThread(ty)[order.front()])
+    return;
+  operands[0] = self.create<tlx::RequireLayoutOp>(
+      offsetTy.cloneWithEncoding(ty.getEncoding()), offsets);
+}
+
 /// utlx_buffer_store([cache_modifier,] value, ptr, offsets, [mask,] contiguity)
 void utlx::createBufferStore(TritonOpBuilder &self,
                              std::vector<mlir::Value> &operands) {
