@@ -1049,6 +1049,15 @@ static void registerOptimizeDescriptorEncodingPassFn() {
   utlx::registerOptimizeDescriptorEncodingPass();
 }
 
+static void
+addOptimizeAMDDescriptorEncodingPass(mlir::PassManager *pm,
+                                     const std::vector<std::string> &) {
+  pm->addPass(utlx::createOptimizeAMDDescriptorEncodingPass());
+}
+static void registerOptimizeAMDDescriptorEncodingPassFn() {
+  utlx::registerOptimizeAMDDescriptorEncodingPass();
+}
+
 static void addPingPongPrepPass(mlir::PassManager *pm,
                                 const std::vector<std::string> &) {
   pm->addPass(utlx::createPingPongPrepPass());
@@ -1254,6 +1263,9 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_ping_pong_sync", TRITON_EXT_VERSION, addPingPongSyncPass,
        registerPingPongSyncPassFn},
       // AMD passes
+      {"utlx_optimize_amd_descriptor_encoding", TRITON_EXT_VERSION,
+       addOptimizeAMDDescriptorEncodingPass,
+       registerOptimizeAMDDescriptorEncodingPassFn},
       {"utlx_validate_amd_contiguity", TRITON_EXT_VERSION,
        addValidateAMDContiguityPass, registerValidateAMDContiguityPassFn},
       {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,

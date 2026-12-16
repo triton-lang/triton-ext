@@ -52,6 +52,8 @@ std::unique_ptr<mlir::Pass> createContractToFmaPass();
 void registerContractToFmaPass();
 
 // AMD passes
+std::unique_ptr<mlir::Pass> createOptimizeAMDDescriptorEncodingPass();
+void registerOptimizeAMDDescriptorEncodingPass();
 std::unique_ptr<mlir::Pass> createScaledDotRegisterClassPass(bool record);
 
 std::unique_ptr<mlir::Pass> createFallbackAsyncCopyPass();

@@ -260,7 +260,7 @@ def inspect_stages_hook(self=None,
             use_block_pingpong = is_pingpong_schedule_enabled(
                 options.arch, use_async_copy)
 
-            amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
+            passes.plugin.utlx_optimize_amd_descriptor_encoding(pm, [])
             if not hand_pipelined:
                 amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
                 amd.passes.ttgpuir.add_pipeline(pm, use_async_copy,

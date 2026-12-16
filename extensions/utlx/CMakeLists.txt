@@ -100,6 +100,7 @@ add_library(${TRITON_EXT_NAME} SHARED
     passes/nvidia/LowerWarpBarrierArrive.cpp
     passes/nvidia/OptimizeDescriptorEncoding.cpp
     # Ported passes - AMD
+    passes/amd/OptimizeDescriptorEncoding.cpp
     passes/amd/FallbackAsyncCopy.cpp
     passes/amd/UnalignedVectorLoad.cpp
     passes/amd/BufferOps.cpp
