@@ -301,10 +301,14 @@ void utlx::createWorkgroupBarrier(TritonOpBuilder &self,
 static mlir::Operation *
 createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
                mlir::TypeRange resultTypes, mlir::ValueRange args,
-               llvm::ArrayRef<int32_t> segments, mlir::Value contiguityVal) {
+               llvm::ArrayRef<int32_t> segments, mlir::Value contiguityVal,
+               mlir::Attribute cachePolicy = {}) {
   auto contiguity = extractConstInt(contiguityVal);
   if (!contiguity || *contiguity < 1)
     return nullptr;
+  // The register group the caller promised, before the transaction cap below:
+  // a cached store checks its layout against the whole group.
+  int64_t group = *contiguity;
   // A buffer access moves at most 128 bits; a wider vector cannot be selected
   // (as in ConvertToBufferOps, which takes min(128 / bits, contiguity)).
   for (mlir::Value arg : args)
@@ -323,9 +327,14 @@ createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
       builder.getNamedAttr("contiguity",
                            builder.getI32IntegerAttr(*contiguity)),
   };
+  if (cachePolicy) {
+    attrs.push_back(builder.getNamedAttr("cachePolicy", cachePolicy));
+    attrs.push_back(builder.getNamedAttr("utlx.buffer_store_group",
+                                         builder.getI32IntegerAttr(group)));
+  }
   // The contiguity holds for the offsets' layout only; record it for
   // utlx-keep-buffer-op-layout. All tensor operands share that layout.
-  if (*contiguity > 1)
+  if (group > 1)
     for (mlir::Value arg : args)
       if (auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(arg.getType()))
         if (tensorTy.getEncoding()) {
@@ -376,16 +385,36 @@ void utlx::createBufferLoadToLocal(TritonOpBuilder &self,
     operands[0] = op->getResult(0);
 }
 
-/// utlx_buffer_store(value, ptr, offsets, [mask,] contiguity)
+/// utlx_buffer_store([cache_modifier,] value, ptr, offsets, [mask,] contiguity)
 void utlx::createBufferStore(TritonOpBuilder &self,
                              std::vector<mlir::Value> &operands) {
-  if (operands.size() < 5 || operands.size() > 6)
+  if (operands.size() < 5 || operands.size() > 7)
     return;
-  int32_t numOpt = operands.size() - 5;
-  llvm::SmallVector<mlir::Value> args(operands.begin() + 1, operands.end() - 1);
+  // The stored value is always a tensor; a leading scalar is a cache enum.
+  bool hasCache = operands[1].getType().isInteger(32);
+  size_t firstArg = hasCache ? 2 : 1;
+  size_t numArgs = operands.size() - firstArg - 1;
+  if (numArgs < 3 || numArgs > 4)
+    return;
+  mlir::Attribute cachePolicy;
+#ifdef UTLX_TRITON_GE_3_9
+  if (hasCache) {
+    namespace tt = mlir::triton;
+    auto code = extractConstInt(operands[1]);
+    if (!code)
+      return;
+    cachePolicy = tt::CachePolicyAttr::get(
+        self.getBuilder().getContext(), static_cast<tt::CacheModifier>(*code),
+        tt::EvictionPolicy::NORMAL);
+  }
+#else
+  if (hasCache)
+    return;
+#endif
+  llvm::ArrayRef<mlir::Value> args(operands);
   // value, ptr, offsets, stride, mask
-  createBufferOp(self, "amdg.buffer_store", {}, args, {1, 1, 1, 0, numOpt},
-                 operands.back());
+  createBufferOp(self, "amdg.buffer_store", {}, args.slice(firstArg, numArgs),
+                 {1, 1, 1, 0, numArgs == 4}, operands.back(), cachePolicy);
 }
 
 // ---------------------------------------------------------------------------

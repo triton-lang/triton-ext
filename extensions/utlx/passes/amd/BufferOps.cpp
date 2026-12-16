@@ -30,9 +30,9 @@
 ///   can fold the round trip, feeds the materialized pointer to the buffer op
 ///   again, so axis analysis sees the base as before.
 ///
-/// The calls that cannot create the ops at TTIR level (offsets without an
-/// explicit layout, which Coalesce has to lay out, and stores with a cache
-/// modifier) are a tt.load / tt.store of `base + offsets`, left to the stock
+/// The calls that cannot create the ops at TTIR level (e.g. offsets without an
+/// explicit layout, which Coalesce has to lay out) are a tt.load / tt.store of
+/// `base + offsets`, left to the stock
 /// ConvertToBufferOps. That pass only converts an access whose pointer operand
 /// is `splat(base) + offsets` itself and whose offsets it can prove below
 /// 2 GB. It skips one whose pointer RemoveLayoutConversions or OptimizeEpilogue
@@ -147,17 +147,34 @@ public:
 
   void runOnOperation() override {
     llvm::SmallVector<std::pair<mlir::Operation *, mlir::Attribute>> moved;
-    getOperation().walk([&](mlir::Operation *op) {
+    auto result = getOperation().walk([&](mlir::Operation *op) {
       mlir::Attribute encoding = op->getAttr(kBufferLayoutAttr);
       if (!encoding || !isUTLXBufferOp(op))
-        return;
+        return mlir::WalkResult::advance();
       mlir::Value offsets = getOffsets(op);
       auto offsetsTy =
           offsets ? mlir::dyn_cast<mlir::RankedTensorType>(offsets.getType())
                   : nullptr;
-      if (offsetsTy && offsetsTy.getEncoding() != encoding)
+      if (!offsetsTy)
+        return mlir::WalkResult::advance();
+      if (auto group =
+              op->getAttrOfType<mlir::IntegerAttr>("utlx.buffer_store_group")) {
+        unsigned regs =
+            ttg::getTotalElemsPerThread(encoding, offsetsTy.getShape());
+        if (regs % group.getInt() != 0) {
+          op->emitOpError() << "contiguity " << group.getInt()
+                            << " must divide the explicit layout's " << regs
+                            << " elements per thread";
+          return mlir::WalkResult::interrupt();
+        }
+        op->removeAttr("utlx.buffer_store_group");
+      }
+      if (offsetsTy.getEncoding() != encoding)
         moved.emplace_back(op, encoding);
+      return mlir::WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return signalPassFailure();
     for (auto [op, encoding] : moved)
       rebuildInLayout(op, encoding);
   }
