@@ -7,7 +7,8 @@ offsets it cannot bound, a pointer behind a layout conversion, or a store
 OptimizeEpilogue rebuilt. With
 ``.cv`` / ``.wt`` such an access is volatile, and the backend waits for each
 one (``s_waitcnt vmcnt(0)``). utlx-lower-buffer-accesses makes them buffer
-ops. Compile-only, for gfx950, so it needs no GPU.
+ops. Compiled for gfx950; only the tests marked for gfx950 hardware run on a
+GPU.
 """
 
 import re
@@ -180,7 +181,6 @@ def test_epilogue_store(tmp_path):
     assert _count(out, "tt.store") == 0, out
 
 
-<<<<<<< HEAD
 @triton.jit
 def _copy_contiguous_rows(src, dst, stride, COLS: tl.constexpr,
                           WIDTH: tl.constexpr):
@@ -237,7 +237,8 @@ def test_implicit_contiguity_strided_rows(device, width):
     dst = torch.empty((16, cols), device=device, dtype=src.dtype)
     _copy_contiguous_rows[(2, )](src, dst, stride, cols, width, num_warps=4)
     torch.testing.assert_close(dst, src[:, :cols], atol=0, rtol=0)
-=======
+
+
 # Eight adjacent registers per thread, 256 threads. XOR swaps whole groups
 # rather than elements within a group, and keeps destinations disjoint.
 STORE_RUNS = tl.constexpr(
@@ -312,15 +313,12 @@ def test_cached_store_rejects_group_larger_than_layout(capfd):
         capfd.readouterr().err)
 
 
-def test_cached_store_masked_values():
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available() or (
-            triton.runtime.driver.active.get_current_target().arch
-            != "gfx950"):
-        pytest.skip("Requires gfx950")
-    dst = torch.full((2048, ), -1, dtype=torch.int32, device="cuda")
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
+def test_cached_store_masked_values(device):
+    import torch
+
+    dst = torch.full((2048, ), -1, dtype=torch.int32, device=device)
     i = torch.arange(2048, dtype=torch.int32, device=dst.device)
     _cached_store[(1, )](dst, 127, 8, True, num_warps=4)
     src = i ^ 8
     torch.testing.assert_close(dst, torch.where(src // 8 < 127, src, -1))
->>>>>>> 07340da ([uTLX][AMD] Preserve the register groups of cached buffer stores)
