@@ -46,7 +46,15 @@ TESTS=(
     "$UNIT/language/test_tlx_amd_gfx950.py"
     "$UNIT/language/test_tlx_amd_hip.py"
     "$UNIT/language/test_tlx_amd_fa_bwd_gfx950.py"
-    "$FBTRITON/third_party/tlx/tutorials/testing/test_correctness.py"
+)
+# facebookexperimental/triton#5875 removed the legacy tutorial suite.
+# Older checkouts still benefit from running it; on newer ones the maintained
+# operator tests above are the source of coverage.
+legacy_tutorials=$FBTRITON/third_party/tlx/tutorials/testing/test_correctness.py
+if [ -f "$legacy_tutorials" ]; then
+    TESTS+=("$legacy_tutorials")
+fi
+TESTS+=(
     # inductor
     "$UNIT/language/test_torchtlx_templates.py"
     "$UNIT/language/test_torchtlx_fusions.py"
