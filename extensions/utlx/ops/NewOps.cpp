@@ -18,7 +18,6 @@
 #include "passes/Passes.h"
 #include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -307,6 +306,9 @@ createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
   auto contiguity = extractConstInt(contiguityVal);
   if (!contiguity || *contiguity < 1)
     return nullptr;
+  // The register group the caller promised, before the transaction cap below:
+  // a cached store checks its layout against the whole group.
+  int64_t group = *contiguity;
   // A buffer access moves at most 128 bits; a wider vector cannot be selected
   // (as in ConvertToBufferOps, which takes min(128 / bits, contiguity)).
   for (mlir::Value arg : args)
@@ -319,14 +321,6 @@ createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
       break;
     }
   auto &builder = self.getBuilder();
-  int64_t group = *contiguity;
-  if (cachePolicy) {
-    // The cached store still owns the entire promised register group. Give
-    // LLVM a legal transaction width without changing that layout.
-    unsigned elemBits = mlir::triton::getPointeeBitWidth(args[1].getType());
-    int64_t maxVec = std::max(128u / elemBits, 1u);
-    contiguity = std::min(group, maxVec);
-  }
   llvm::SmallVector<mlir::NamedAttribute> attrs = {
       builder.getNamedAttr("operandSegmentSizes",
                            builder.getDenseI32ArrayAttr(segments)),
