@@ -673,7 +673,15 @@ def async_load(
     barrier: Optional[tlx.mbarrier] = None,
     _semantic=None,
 ) -> tlx.async_token:
-    """Loads buffer from global to local memory asynchronously."""
+    """Loads buffer from global to local memory asynchronously.
+
+    AMD targets do not support ``is_volatile=True`` for async copies.
+    """
+    # The portable async builder does not carry volatility. Reject it before
+    # either AMD lowering path can silently compile a nonvolatile copy.
+    if tl._unwrap_if_constexpr(is_volatile) and _detect_amd(_semantic.builder):
+        raise ValueError(
+            "volatile async copy to local is not supported on AMD targets")
     bulk = tl._unwrap_if_constexpr(bulk)
 
     if bulk:
