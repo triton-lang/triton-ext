@@ -36,6 +36,7 @@ void createAMDReadFirstLane(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createBufferLoad(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createBufferLoadToLocal(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createBufferStore(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createPinnedStoreOffsets(TritonOpBuilder &, std::vector<mlir::Value> &);
 
 // AMD TDM ops (CDNA5 Tensor Data Mover, amdg.*)
 void createAsyncTDMCopyGlobalToLocal(TritonOpBuilder &,

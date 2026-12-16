@@ -550,6 +550,12 @@ def buffer_store(value,
     otherwise a store to ``base + offsets``. With a cache modifier and a
     trusted ``contiguity`` greater than one, Triton 3.9+ preserves the
     explicit layout and splits groups wider than 128 bits into transactions.
+    An uncached AMD store with implicit offsets and ``contiguity > 1``
+    instead uses the stored value's directly pinned ``tlx.require_layout``
+    layout. It must have room for the full group, even if the hardware
+    splits the group into 128-bit transactions. The caller promises adjacent
+    addresses and a uniform mask within each group. Boolean stores still use
+    the pointer fallback.
     """
     from .amd_ops import (_buffer_access_ptrs, _buffer_operands,
                           _check_contiguity, _like_offsets, _native_buffer_ops,
@@ -560,6 +566,23 @@ def buffer_store(value,
     contiguity = _uw(contiguity)
     b = _semantic.builder
     element_ty = base.type.scalar.element_ty
+    if (getattr(b.options, "backend_name", None) == "hip" and contiguity > 1
+            and not cache and element_ty != tl.int1
+            and not isinstance(offsets.type, _carrier_type)):
+        if base.type.is_const() or base.type.scalar.is_const():
+            raise ValueError("Cannot store to a constant pointer")
+        if contiguity >= 2**31 or not isinstance(value, tl.tensor):
+            raise ValueError(
+                "invalid value or contiguity for AMD buffer_store")
+        handle = b.utlx_pinned_store_offsets(
+            [offsets.handle, value.handle,
+             b.get_int32(contiguity)])
+        if handle.id() == 0:
+            raise ValueError(
+                f"buffer_store contiguity {contiguity} requires a directly pinned "
+                "stored value with matching shape and enough elements "
+                "per thread along the layout's fastest dimension")
+        offsets = _carrier(handle, offsets.type.scalar)
     # Preserve tl.store's bool-pointer handling. Width-one cached accesses
     # have no layout promise, so keep the existing fallback for those too.
     if (not _native_buffer_ops(_semantic, offsets, cache)

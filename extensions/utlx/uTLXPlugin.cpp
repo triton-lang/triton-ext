@@ -1378,6 +1378,7 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_buffer_load", utlx::createBufferLoad},
       {"utlx_buffer_load_to_local", utlx::createBufferLoadToLocal},
       {"utlx_buffer_store", utlx::createBufferStore},
+      {"utlx_pinned_store_offsets", utlx::createPinnedStoreOffsets},
       // AMD TDM ops (runtime op creation)
       {"utlx_async_tdm_copy_global_to_local",
        utlx::createAsyncTDMCopyGlobalToLocal},
