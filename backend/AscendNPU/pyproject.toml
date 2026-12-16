@@ -1,0 +1,27 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "cmake>=3.26", "ninja", "nanobind==2.10.2", "triton==3.9.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "triton-ascend-backend"
+version = "0.1.0"
+description = "Experimental Huawei A5 SIMT backend using BiShengIR and CANN"
+requires-python = ">=3.11,<3.16"
+dependencies = ["triton==3.9.0"]
+
+[project.entry-points."triton.backends"]
+ascend_a5 = "triton_ascend_backend"
+
+[tool.scikit-build]
+cmake.version = ">=3.26"
+cmake.build-type = "Release"
+wheel.exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.egg-info/**"]
+sdist.include = ["CMakeLists.txt", "src/**", "python/**"]
+sdist.exclude = ["build/**", "**/*.so", "**/*.egg-info/**"]
+
+[tool.scikit-build.wheel.packages]
+triton_ascend_backend = "python/triton_ascend_backend"
+
+[tool.triton-ext]
+status = "experimental"
+enabled = true
