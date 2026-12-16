@@ -1412,8 +1412,10 @@ def tdm_update_tensor_descriptor(
 
     handle = checked_handle(builder.utlx_update_tensor_descriptor(args),
                             "tdm_update_tensor_descriptor")
-    return tl.tensor_descriptor(handle, list(desc.shape), list(desc.strides),
-                                desc.type)
+    if isinstance(desc, tl.tensor_descriptor):
+        return tl.tensor_descriptor(handle, list(desc.shape.values),
+                                    list(desc.strides.values), desc.block_type)
+    return tl.tensor_descriptor_base(handle, desc.block_type)
 
 
 @tl.builtin
