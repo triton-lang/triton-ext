@@ -306,6 +306,7 @@ def _install_tensor_descriptor_layout_patch():
     encoding optimize-descriptor-encoding would have chosen anyway.
     """
     from triton.language import core as _core
+    from .mem_ops import _detect_amd
 
     base = _core.tensor_descriptor_base_type
     if getattr(base, '_utlx_descriptor_layout_patched', False):
@@ -313,8 +314,10 @@ def _install_tensor_descriptor_layout_patch():
     _orig_flatten_ir_types = base._flatten_ir_types
 
     def _flatten_ir_types(self, builder, out):
-        # Only on the plugin's builder, and only for the 2-D+ tiles NVMMA
-        # describes; anything else keeps the unencoded type.
+        # AMD TDM layouts are assigned from LDS consumers by the AMD passes.
+        # Only NVIDIA 2-D+ tiles need the NVMMA encoding up front.
+        if _detect_amd(builder):
+            return _orig_flatten_ir_types(self, builder, out)
         make_layout_ty = getattr(builder, 'get_tensor_descriptor_layout_type',
                                  None)
         block_ty = self.block_type
@@ -349,6 +352,7 @@ def _install_make_tensor_descriptor_layout_patch():
     """
     from triton.language import core as _core
     from triton.language.semantic import TritonSemantic
+    from .mem_ops import _detect_amd
 
     if getattr(TritonSemantic, '_utlx_descriptor_layout_patched', False):
         return
@@ -361,6 +365,9 @@ def _install_make_tensor_descriptor_layout_patch():
                                block_shape,
                                padding_option="zero"):
         builder = self.builder
+        if _detect_amd(builder):
+            return _orig_make(self, base, shape, strides, block_shape,
+                              padding_option)
         make_layout_ty = getattr(builder, 'get_tensor_descriptor_layout_type',
                                  None)
         block = list(_core._unwrap_shape(block_shape))
