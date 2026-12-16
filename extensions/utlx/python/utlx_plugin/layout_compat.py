@@ -192,15 +192,13 @@ def _fit_to(bases, dims, shape):
     return _shrink_to(_grow_to(bases, dims, shape), dims, shape)
 
 
-def _transpose(bases, dims, order):
-    """transposeLinearLayout: permute out-dim positions, keeping the names."""
+def _unpermute_bases(bases, axes):
+    """Write physical coordinates back into their named tensor axes."""
     out = []
     for basis in bases:
-        positional = [basis[d] for d in dims]
-        permuted = [positional[i] for i in order]
-        new = [0] * len(basis)
-        for pos, d in enumerate(dims):
-            new[d] = permuted[pos]
+        new = [0] * len(axes)
+        for axis, value in zip(axes, basis):
+            new[axis] = value
         out.append(new)
     return out
 
@@ -256,25 +254,16 @@ def _nvmma_tiled_offset_bases(shape, elem_bitwidth, swizzle_byte_width,
         tma[contig] = contig_size
     if fp4_padded:
         tma[contig] //= 2
-    # Moves the outer dim innermost, the order the transposed layout is built in.
-    rotated = tma[1:] + tma[:1] if transposed else list(tma)
-    transpose_order = [rank - 1] + list(range(rank - 1))
+    # Keep one order for both the TMA box and its repetitions. The
+    # transposed layout moves dim0 to the innermost position without changing
+    # the relative order of the other axes.
+    axes = [*range(1, rank), 0] if transposed else list(range(rank))
+    physical_shape = [tma[d] for d in axes]
 
     if swizzle_byte_width == 0:
-        # Row-major identity, built innermost dim first, so the layout's out
-        # dims run dim<rank-1> .. dim0.
-        dims = list(reversed(range(rank)))
-        bases = []
-        stride = [1] * rank
-        for d in dims:
-            for _ in range(rotated[d].bit_length() - 1):
-                basis = [0] * rank
-                basis[d] = stride[d]
-                bases.append(basis)
-                stride[d] *= 2
-        if transposed:
-            bases = _transpose(bases, dims, transpose_order)
-        return _fit_to(bases, dims, shape)
+        inner_first = list(reversed(axes))
+        bases = _grow_to([], inner_first, tma)
+        return _fit_to(bases, axes if transposed else inner_first, shape)
 
     # getCoreMatrixLinearLayout: one 8-row core matrix, swizzled per row.
     vec = 128 // elem_bitwidth
@@ -294,27 +283,21 @@ def _nvmma_tiled_offset_bases(shape, elem_bitwidth, swizzle_byte_width,
         core.append([row, swizzle])
         row *= 2
 
-    # Collapse the outer dims into one, tile the core matrix over it, then
-    # reshape back to the N-d (pre-transpose) shape.
-    collapsed = [1, tma[-1]]
-    for d in tma[:-1]:
-        collapsed[0] *= d
-    if transposed:
-        collapsed.reverse()
+    # Flatten only the physical outer dimensions. Swizzle bits correspond to
+    # the innermost dimension, regardless of its logical axis number.
+    cols = physical_shape[-1]
+    collapsed = [_prod(physical_shape[:-1]), cols]
     core_rows, core_cols = _out_sizes(core, 2)
     packing = 2 if fp4_padded else 1
-    if collapsed[1] * packing < core_cols or collapsed[0] < core_rows:
+    if cols * packing < core_cols or collapsed[0] < core_rows:
         raise ValueError(f"tile shape {shape} is smaller than one {core_rows}x"
                          f"{core_cols // packing} NVMMA core matrix")
     bases = _grow_to(core, [0, 1], collapsed)
     sizes = _out_sizes(bases, 2)
-    if sizes[0] * sizes[1] != _prod(rotated):
+    if sizes[0] * sizes[1] != _prod(physical_shape):
         raise ValueError(f"cannot tile an NVMMA layout over shape {shape}")
-    bases = _reshape(bases, sizes, rotated)
-    dims = list(range(rank))
-    if transposed:
-        bases = _transpose(bases, dims, transpose_order)
-    return _fit_to(bases, dims, shape)
+    bases = _reshape(bases, sizes, physical_shape)
+    return _fit_to(_unpermute_bases(bases, axes), axes, shape)
 
 
 def make_nv_mma_tiled_shared_linear_encoding_attr(self, atomShape, order,

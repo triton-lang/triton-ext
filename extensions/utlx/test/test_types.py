@@ -415,8 +415,9 @@ class TestNvMmaSharedLayoutEncoding:
 class TestNvmmaTiledOffsetBases:
     """layout_compat's port of nvmmaSharedToLinearLayout(..., TMAMode::Tiled).
 
-    Expected bases are what stock Triton's GluonOpBuilder.to_linear_layout
-    returns for the same atom and tile shape.
+    Existing cases use the stock Triton bases where the two implementations
+    agree. The rank-three transposed cases check the physical axis order
+    required by the tiled layout, rather than the older stock conversion.
     """
 
     @pytest.mark.parametrize(
@@ -438,13 +439,20 @@ class TestNvmmaTiledOffsetBases:
             ([64, 64], 8, 128, False, True,
              [[0, 1], [0, 2], [0, 4], [0, 0], [0, 8], [0, 16], [0, 32], [1, 8],
               [2, 16], [4, 32], [8, 0], [16, 0], [32, 0]]),
-            # Rank 3, transposed: the offsets past dim0's extent broadcast.
+            # Transposed rank three: logical dim0 is contiguous; rows advance
+            # through dim2 before reaching dim1.
             ([8, 8, 16], 8, 0, True, False,
-             [[0, 1, 0], [0, 2, 0], [0, 4, 0], [1, 0, 0], [2, 0, 0], [4, 0, 0],
-              [0, 0, 0], [0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8]]),
+             [[1, 0, 0], [2, 0, 0], [4, 0, 0], [0, 0, 1], [0, 0, 2], [0, 0, 4],
+              [0, 0, 8], [0, 1, 0], [0, 2, 0], [0, 4, 0]]),
+            # 64B-swizzled f32: each 8-row core xors the dim0 coordinate
+            # as dim2 advances. Extra bits in dim0 repeat the entire box.
+            ([64, 4, 32], 32, 64, True,
+             False, [[1, 0, 0], [2, 0, 0], [4, 0, 0], [8, 0, 0], [0, 0, 1],
+                     [4, 0, 2], [8, 0, 4], [0, 0, 8], [0, 0, 16], [0, 1, 0],
+                     [0, 2, 0], [16, 0, 0], [32, 0, 0]]),
         ])
-    def test_matches_upstream(self, shape, bitwidth, swizzle, transposed, fp4,
-                              bases):
+    def test_offset_bases(self, shape, bitwidth, swizzle, transposed, fp4,
+                          bases):
         from utlx_plugin import layout_compat
         assert layout_compat._nvmma_tiled_offset_bases(shape, bitwidth,
                                                        swizzle, transposed,
