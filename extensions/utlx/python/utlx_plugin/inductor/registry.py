@@ -967,12 +967,14 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
         num_mma_groups: int,
         num_ctas: int,
         epilogue_subtile: int,
+        *,
+        split_k: int = 1,
     ) -> bool:
-        """Like _is_valid_config but with a safety margin on SMEM.
+        """Check operand shared memory plus margin before choosing a store.
 
-        SMEM only: every caller has already run the structural rules and the
-        TMEM check, either via ``_is_valid_config`` when the autotuning pool
-        was built or via ``_fix_config_if_needed`` on the heuristic config.
+        A single CTA can fall back to tl.store; _yield_tma_variants separately
+        charges the TMA staging buffer if it chooses TMA. Pair-CTA configurations
+        require TMA, and split-K still needs its own partials workspace.
         """
         return validate_config(
             cls._tile(
@@ -985,7 +987,8 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                 num_ctas,
                 epilogue_subtile,
             ),
-            charge_epilogue=True,
+            charge_epilogue=num_ctas == 2 and split_k == 1,
+            split_k=split_k,
             smem_margin=cls._SMEM_SAFETY_MARGIN,
             check_rules=False,
             check_tmem=False,
@@ -1128,6 +1131,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                 heuristic_config["NUM_MMA_GROUPS"],
                 NUM_CTAS,
                 heuristic_config["EPILOGUE_SUBTILE"],
+                split_k=template_kwargs["SPLIT_K"],
             )
             heuristic_yielded = False
             if skip_heuristic:
@@ -1223,6 +1227,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                 NUM_MMA_GROUPS,
                 NUM_CTAS,
                 EPILOGUE_SUBTILE,
+                split_k=template_kwargs["SPLIT_K"],
             ):
                 continue
 
