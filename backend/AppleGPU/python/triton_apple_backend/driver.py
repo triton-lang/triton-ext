@@ -11,6 +11,7 @@ import re as _re
 import struct as _struct
 import subprocess as _subprocess
 import time as _time
+import warnings as _warnings
 from triton.backends import driver as _tt_driver
 from triton.backends.driver import DriverBase, decompose_descriptor, expand_signature
 from triton.runtime.errors import OutOfResources
@@ -197,19 +198,28 @@ class _NativeRuntime:
 _RUNTIME = None
 
 
-def _torch_installed():
+def _importable(name):
     try:
-        return _importlib_util.find_spec("torch") is not None
+        return _importlib_util.find_spec(name) is not None
     except Exception:
         return False
 
 
 def _runtime():
-    """Torch wins whenever it is installed; metal_native serves a box without
-    it."""
+    """Use torch when both it and metal_torch are installed, else
+    metal_native."""
     global _RUNTIME
     if _RUNTIME is None:
-        _RUNTIME = (_TorchRuntime if _torch_installed() else _NativeRuntime)()
+        torch = _importable("torch")
+        bridge = _importable("triton_apple_backend.metal_torch")
+        if torch and not bridge:
+            _warnings.warn(
+                "torch is installed but triton_apple_backend was built without "
+                "metal_torch: MPS tensors are not accepted, only MetalBuffer. "
+                "Rebuild the backend with torch available.",
+                RuntimeWarning,
+                stacklevel=2)
+        _RUNTIME = (_TorchRuntime if torch and bridge else _NativeRuntime)()
         if isinstance(_RUNTIME, _TorchRuntime):
             _check_asserts_on_torch_sync(_RUNTIME)
     return _RUNTIME
@@ -303,7 +313,10 @@ def _build_scalar_struct(scalar_types, offsets, total_size):
     return _struct.Struct(''.join(parts))
 
 
-def _pack_scalars(scalar_types, scalar_values, total_size, offsets,
+def _pack_scalars(scalar_types,
+                  scalar_values,
+                  total_size,
+                  offsets,
                   fast_struct=None):
     if fast_struct is not None:
         try:
@@ -438,9 +451,8 @@ class MetalLauncher:
                 if name not in self.signature
                 or self.signature[name] == 'constexpr')
             non_constexpr_sig = [
-                self.signature[name] for name in arg_names
-                if name in self.signature
-                and self.signature[name] != 'constexpr'
+                self.signature[name] for name in arg_names if
+                name in self.signature and self.signature[name] != 'constexpr'
             ]
             n_undeclared = 0
         else:
@@ -507,8 +519,9 @@ class MetalLauncher:
                 raise RuntimeError(
                     f"packed scalar args are {self.total_size} bytes, over "
                     f"Metal's {_SETBYTES_LIMIT}-byte setBytes limit")
-            self._scalar_struct = _build_scalar_struct(
-                self.scalar_types, self.field_offsets, self.total_size)
+            self._scalar_struct = _build_scalar_struct(self.scalar_types,
+                                                       self.field_offsets,
+                                                       self.total_size)
         else:
             self.total_size = 0
             self.field_offsets = []
@@ -666,7 +679,8 @@ class MetalLauncher:
         # kernel has run.
         if print_buffer is not None:
             words = rt.as_u32(print_buffer)
-            for line in format_records(self._print_layout, words,
+            for line in format_records(self._print_layout,
+                                       words,
                                        grid=(gridX, gridY, gridZ)):
                 print(line)
 

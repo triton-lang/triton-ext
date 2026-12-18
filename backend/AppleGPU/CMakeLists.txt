@@ -166,10 +166,7 @@ if(APPLE)
 
     find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
     list(APPEND CMAKE_PREFIX_PATH "${Python_SITEARCH}/torch/share/cmake")
-    # Required, not optional: the driver dispatches through torch's MPS stream
-    # and has no other runtime. Failing here beats producing a wheel whose
-    # backend silently deactivates at import.
-    find_package(Torch REQUIRED)
+    find_package(Torch QUIET)
     set(BRIDGE_PY
         "${CMAKE_CURRENT_SOURCE_DIR}/python/triton_apple_backend")
 
@@ -184,6 +181,14 @@ if(APPLE)
     install(TARGETS metal_native LIBRARY DESTINATION triton_apple_backend)
     add_dependencies(TritonAppleGPUBackend metal_native)
 
+    if(NOT Torch_FOUND)
+        message(WARNING "torch not found for ${Python_EXECUTABLE}: building "
+                        "without metal_torch, so kernels take MetalBuffer "
+                        "arguments, not MPS tensors")
+    endif()
+endif()
+
+if(APPLE AND Torch_FOUND)
     python_add_library(metal_torch MODULE "${BRIDGE_PY}/metal_torch.mm"
                        WITH_SOABI)
     target_compile_options(metal_torch PRIVATE
