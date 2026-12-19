@@ -41,7 +41,7 @@ def _log1p(x):
 
 @triton.jit
 def _narrow_like(res, ref):
-    if ref.dtype == tl.float16 or ref.dtype == tl.bfloat16:
+    if ref.dtype == tl.float16 or ref.dtype == tl.bfloat16 or ref.dtype == tl.float64:
         return res.to(ref.dtype)
     else:
         return res
