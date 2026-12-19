@@ -4,6 +4,7 @@
 #include "Dialect/TritonAppleGPU/IR/Dialect.h"
 #include "TritonAppleGPUTransforms/Passes.h"
 #include "agpu/core/Units.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -99,6 +100,32 @@ static bool isRelayableLayoutParametricOp(Operation *op) {
              arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::SelectOp,
              arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::ConstantOp,
              ttg::ConvertLayoutOp>(op);
+}
+
+// Address math read only after a matmul's loop moves below it, so that it does
+// not hold registers across the loop.
+static void sinkBelowDotLoop(scf::ForOp loop) {
+  const bool hasDot =
+      loop.walk([](tt::DotOp) { return WalkResult::interrupt(); })
+          .wasInterrupted();
+  if (!hasDot)
+    return;
+  Block *block = loop->getBlock();
+  for (Operation *op = loop->getPrevNode(), *prev; op; op = prev) {
+    prev = op->getPrevNode();
+    if (!isRelayableLayoutParametricOp(op) || isa<ttg::ConvertLayoutOp>(op) ||
+        !isa<RankedTensorType>(op->getResult(0).getType()))
+      continue;
+    Operation *first = nullptr;
+    const bool onlyAfter = llvm::all_of(op->getUsers(), [&](Operation *user) {
+      Operation *at = block->findAncestorOpInBlock(*user);
+      if (!first || at->isBeforeInBlock(first))
+        first = at;
+      return loop->isBeforeInBlock(at);
+    });
+    if (first && onlyAfter)
+      op->moveBefore(first);
+  }
 }
 
 class StoreShuffleLayoutPass
@@ -306,6 +333,8 @@ class StoreShuffleLayoutPass
       if (newMask)
         store.getMaskMutable().assign(newMask);
     }
+
+    mod.walk(sinkBelowDotLoop);
   }
 };
 
