@@ -111,6 +111,7 @@ def _header_constant(header: str, name: str) -> int:
     ("WARP_SIZE", "core/Units.h", "kWarpSize"),
     ("SG_FRAG_DIM", "core/Units.h", "kSgFragDim"),
     ("TG_BUDGET_BYTES", "core/Units.h", "kTGResidentBudgetBytes"),
+    ("TG_CORE_BUDGET_BYTES", "cost/Occupancy.h", "kTGCoreBudgetBytes"),
     ("MAX_PIPELINE_STAGES", "cost/Pipeline.h", "kMaxPipelineStages"),
 ])
 def test_hardware_constants_match_the_cxx_owner(py_name, header, cxx_name):

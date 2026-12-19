@@ -88,7 +88,7 @@ int main() {
     msl::Context c;
     msl::Block body;
     ShufflePlan p = planShuffle({0, 1}, {xorLanes(4), xorLanes(4)});
-    CHECK(p.linearLanePerm);
+    CHECK(p.perms.front().linear);
     emitShuffle(c, body, p, names("v", 2), names("d", 2), elem, nm);
     const std::string out = render(body);
     CHECK_EQ(countOf(out, "int sl ="), 1);
@@ -119,7 +119,7 @@ int main() {
     std::swap(m[3], m[5]);
     ShufflePlan p = planShuffle({0}, {m});
     CHECK(p.usable());
-    CHECK(!p.linearLanePerm);
+    CHECK(!p.perms.front().linear);
     emitShuffle(c, body, p, names("v", 1), names("d", 1), elem, nm);
     CHECK_HAS(render(body), "lanetab[lane]");
   }
@@ -224,7 +224,7 @@ int main() {
     const ShufflePlan p = planShuffleFromElems({src}, {dst});
     CHECK(p.usable());
     CHECK(!p.isRebind());
-    CHECK(p.linearLanePerm);
+    CHECK(p.perms.front().linear);
     CHECK_EQ(p.shuffleCount(), (int64_t)1);
   }
 

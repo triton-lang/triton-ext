@@ -65,7 +65,6 @@ static inline void appendErrorDetail(NSMutableString *full, NSError *error) {
 struct LaunchGeometry {
   long tx = 0, ty = 0, tz = 0;
   long gx = 0, gy = 0, gz = 0;
-  long tgmem = 0;
 };
 
 struct LaunchOptions {
@@ -124,7 +123,6 @@ static inline bool parseLaunchVectorcall(PyObject *const *args, size_t nargsf,
                                          LaunchOptions *out) {
   static PyObject *kThreads = kwKey("threads");
   static PyObject *kGroupSize = kwKey("group_size");
-  static PyObject *kTgMem = kwKey("threadgroup_mem");
   static PyObject *kExposes = kwKey("exposes_addresses");
   static PyObject *kReads = kwKey("reads_addresses");
 
@@ -133,7 +131,6 @@ static inline bool parseLaunchVectorcall(PyObject *const *args, size_t nargsf,
 
   PyObject *threads_obj = NULL;
   PyObject *group_obj = NULL;
-  PyObject *tgmem_obj = NULL;
   PyObject *exposes_obj = NULL;
   PyObject *reads_obj = NULL;
 
@@ -146,8 +143,6 @@ static inline bool parseLaunchVectorcall(PyObject *const *args, size_t nargsf,
         threads_obj = v;
       else if (matchKw(k, kGroupSize))
         group_obj = v;
-      else if (matchKw(k, kTgMem))
-        tgmem_obj = v;
       else if (matchKw(k, kExposes))
         exposes_obj = v;
       else if (matchKw(k, kReads))
@@ -158,17 +153,6 @@ static inline bool parseLaunchVectorcall(PyObject *const *args, size_t nargsf,
   if (!threads_obj || !group_obj) {
     PyErr_SetString(PyExc_ValueError, "threads and group_size required");
     return false;
-  }
-
-  out->geom.tgmem = 0;
-  if (tgmem_obj) {
-    out->geom.tgmem = PyLong_AsLong(tgmem_obj);
-    if (out->geom.tgmem == -1 && PyErr_Occurred())
-      return false;
-    if (out->geom.tgmem < 0) {
-      PyErr_SetString(PyExc_ValueError, "threadgroup_mem must not be negative");
-      return false;
-    }
   }
 
   long threads[3], group[3];

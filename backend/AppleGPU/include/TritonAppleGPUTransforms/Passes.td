@@ -133,7 +133,7 @@ def PrefetchLoads : Pass<"triton-apple-prefetch-loads", "mlir::ModuleOp"> {
   ];
 }
 
-def EmitMSL : Pass<"emit-msl", "mlir::ModuleOp"> {
+def EmitMSL : Pass<"triton-apple-emit-msl", "mlir::ModuleOp"> {
   let summary = "Emit Metal Shading Language from TTGIR";
 
   let description = [{

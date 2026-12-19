@@ -74,9 +74,6 @@ inline bool permIsLinear(const std::vector<int32_t> &perm,
 struct ShufflePlan {
   std::vector<ShuffleStep> steps;
   std::vector<ShufflePerm> perms;
-  bool linearLanePerm = false;
-  std::vector<int32_t> laneBasis;
-  int32_t laneOffset = 0; // where lane 0 lands
 
   // Any non-empty in-warp plan is usable: each distinct non-identity lane
   // permutation gets its own lane index variable.
@@ -140,11 +137,6 @@ planShuffle(const std::vector<int> &srcRegs,
     p.steps.push_back(std::move(st));
   }
 
-  if (!p.perms.empty()) {
-    p.linearLanePerm = p.perms.front().linear;
-    p.laneBasis = p.perms.front().basis;
-    p.laneOffset = p.perms.front().offset;
-  }
   return p;
 }
 

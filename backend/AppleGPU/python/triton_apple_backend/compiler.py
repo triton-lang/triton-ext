@@ -360,9 +360,7 @@ class MetalBackend(BaseBackend):
                                         if not line.startswith('#loc'))
         with tempfile.NamedTemporaryFile(suffix='.metal', delete=False) as f:
             msl_path = f.name
-        mod.set_attr(
-            _GPU_FAMILY_ATTR,
-            ir.builder(mod.context).get_int32_attr(apple_gpu_family()))
+        self._stamp_module_attrs(mod, options)
         pm = ir.pass_manager(mod.context)
         _pmaybe_enable_debug(pm)
         _plugin.add_emit_msl(pm, [msl_path])

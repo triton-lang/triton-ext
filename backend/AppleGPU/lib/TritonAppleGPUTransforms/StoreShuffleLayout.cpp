@@ -254,9 +254,7 @@ class StoreShuffleLayoutPass
           shape[nAxis] % agpu::kSgFragDim != 0)
         continue;
 
-      // Same 8x8 cells as the mma layout, different lanes. Try wider spt
-      // (4/8 elements for narrow types) first for coalesced 8/16-byte stores,
-      // falling back to spt=2.
+      // Same 8x8 cells as the mma layout, different lanes.
       auto wpc = mmaEnc.getWarpsPerCTA();
       SmallVector<unsigned> ord;
       for (int d = rank; d-- > 0;)
@@ -273,44 +271,19 @@ class StoreShuffleLayoutPass
           warps[ord[0]] *= factor;
       }
 
-      const unsigned elemBits = dstTy.getElementType().isIntOrFloat()
-                                    ? dstTy.getElementTypeBitWidth()
-                                    : 32;
-      const int64_t rowsPerWarp =
-          warps[mAxis] > 0 ? shape[mAxis] / warps[mAxis] : 0;
-      struct Candidate {
-        unsigned sptN, tpwM, tpwN;
-      };
-      SmallVector<Candidate, 3> cands;
-      if (elemBits <= 8 && rowsPerWarp >= 32)
-        cands.push_back({8, 32, 1});
-      if (elemBits <= 16 && rowsPerWarp >= 16)
-        cands.push_back({4, 16, 2});
-      cands.push_back({2, 8, 4});
-
-      ttg::BlockedEncodingAttr wEnc;
-      RankedTensorType wType;
-      for (const Candidate &cand : cands) {
-        SmallVector<unsigned> spt(rank, 1);
-        SmallVector<unsigned> tpw(rank, 1);
-        spt[nAxis] = cand.sptN;
-        tpw[mAxis] = cand.tpwM;
-        tpw[nAxis] = cand.tpwN;
-        auto enc = ttg::BlockedEncodingAttr::get(ctx, spt, tpw, warps, ord,
-                                                 blkEnc.getCGALayout());
-        auto ty = RankedTensorType::get(shape, dstTy.getElementType(), enc);
-        if (cvtNeedsSharedMemoryForTypes(srcTy, ty))
-          continue;
-        CanRelayMemo checkMemo;
-        if (!canRelay(store.getPtr(), enc, checkMemo))
-          continue;
-        if (store.getMask() && !canRelay(store.getMask(), enc, checkMemo))
-          continue;
-        wEnc = enc;
-        wType = ty;
-        break;
-      }
-      if (!wEnc)
+      SmallVector<unsigned> spt(rank, 1);
+      SmallVector<unsigned> tpw(rank, 1);
+      spt[nAxis] = 2;
+      tpw[mAxis] = 8;
+      tpw[nAxis] = 4;
+      auto wEnc = ttg::BlockedEncodingAttr::get(ctx, spt, tpw, warps, ord,
+                                                blkEnc.getCGALayout());
+      auto wType = RankedTensorType::get(shape, dstTy.getElementType(), wEnc);
+      if (cvtNeedsSharedMemoryForTypes(srcTy, wType))
+        continue;
+      CanRelayMemo checkMemo;
+      if (!canRelay(store.getPtr(), wEnc, checkMemo) ||
+          (store.getMask() && !canRelay(store.getMask(), wEnc, checkMemo)))
         continue;
 
       OpBuilder b(store);

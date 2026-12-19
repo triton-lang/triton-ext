@@ -23,6 +23,7 @@ from triton_apple_backend.device_assert import parse_assert_layout
 from triton_apple_backend.device_print import format_records, parse_print_layout
 from triton_apple_backend.hw_constants import TARGET as _TARGET
 from triton_apple_backend.hw_constants import TG_BUDGET_BYTES as _TG_BUDGET_BYTES
+from triton_apple_backend.hw_constants import TG_CORE_BUDGET_BYTES as _TG_CORE_BUDGET_BYTES
 from triton_apple_backend.hw_constants import WARP_SIZE as _WARP_SIZE
 from triton_apple_backend.tables import SCALAR_PACK_INFO as _SCALAR_PACK_INFO
 from triton_apple_backend.tables import TY_TO_CPP as _TY_TO_CPP
@@ -529,9 +530,6 @@ class MetalLauncher:
 
         self._requested_threads = getattr(metadata, "num_warps",
                                           4) * _WARP_SIZE
-        # All AppleGPU threadgroup memory is statically declared inside MSL
-        # (`threadgroup char pool[N]`); metadata.shared reports that size for
-        # inspection and must not be re-allocated as dynamic threadgroup_mem.
         self._shared = int(getattr(metadata, "shared", 0) or 0)
         self._cross_tg_barrier = bool(
             getattr(metadata, "cross_tg_barrier", False))
@@ -577,13 +575,10 @@ class MetalLauncher:
         if self._cross_tg_barrier:
             total_tgs = gridX * gridY * gridZ
             cores = _runtime().core_count()
-            thread_res = max(1, max_threads // self._requested_threads)
-            # Mirror `agpu::cost::residency`: cap per-core co-residency by both
-            # register/thread slots and threadgroup memory budget (60 KiB/core).
-            tg_core_budget = 61440
-            tg_res = (max(1, tg_core_budget //
-                          self._shared) if self._shared > 0 else thread_res)
-            capacity = cores * min(thread_res, tg_res)
+            resident = max_threads // self._requested_threads
+            if self._shared > 0:
+                resident = min(resident, _TG_CORE_BUDGET_BYTES // self._shared)
+            capacity = cores * max(1, resident)
             if total_tgs > capacity:
                 raise OutOfResources(
                     total_tgs, capacity,
@@ -721,12 +716,18 @@ def _native_do_bench(fn,
         fn()
         rt.synchronize()
         times.append((time.perf_counter() - t0) * 1000.0)
+    if quantiles is None and return_mode == "all":
+        return times
     times.sort()
     if quantiles is not None:
-        return [
-            times[min(len(times) - 1, int(q * (len(times) - 1)))]
-            for q in quantiles
-        ]
+
+        def at(q):
+            lo, frac = divmod(q * (len(times) - 1), 1)
+            lo = int(lo)
+            hi = min(lo + 1, len(times) - 1)
+            return times[lo] + (times[hi] - times[lo]) * frac
+
+        return [at(q) for q in quantiles]
     if return_mode == "min":
         return times[0]
     if return_mode == "max":

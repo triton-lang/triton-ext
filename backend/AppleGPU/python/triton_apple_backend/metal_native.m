@@ -469,8 +469,6 @@ static bool encodeDispatch(MetalKernelObject *self, const LaunchGeometry &geom,
     }
     id<MTLComputeCommandEncoder> enc = g_openEnc;
     [enc setComputePipelineState:self->pso];
-    if (geom.tgmem > 0)
-      [enc setThreadgroupMemoryLength:geom.tgmem atIndex:0];
     for (Py_ssize_t i = 0; i < nargs; i++) {
       const ArgInfo &info = argInfos[i];
       switch (info.kind) {

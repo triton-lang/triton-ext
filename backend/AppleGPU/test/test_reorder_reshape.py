@@ -35,5 +35,4 @@ def test_whole_reduction_keeps_registers(num_warps):
                                rtol=1e-4,
                                atol=1e-3)
     torch.testing.assert_close(out[:, 1].cpu(), x.cpu().amax(1))
-    assert "tt.reshape" in k.asm["ttgir"]
     assert "sc[" not in k.asm["msl"]

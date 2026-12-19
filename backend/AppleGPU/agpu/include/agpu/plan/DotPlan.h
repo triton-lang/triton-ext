@@ -431,7 +431,7 @@ struct FusedParams {
 // partial one, and where the budget leaves no room: the drain falls back to
 // guarded scalar stores. Overlays the staged operand pool after the K-loop
 // barrier (`EmitDot.h`).
-inline Bytes edgeScratchFor(const DotFacts &f, Bytes /*staged*/, Bytes budget) {
+inline Bytes edgeScratchFor(const DotFacts &f, Bytes budget) {
   if (!f.ragged())
     return Bytes(0);
   const Bytes want(f.numWarps * kSgFragDim * kSgFragDim * kAccBytes);
@@ -624,7 +624,7 @@ struct CReserve {
   // drain addresses.
   Bytes operator()(const FusedParams &fp) const {
     if (cDrainSkipsPool(fp, f))
-      return maxBytes(stagedAB, edgeScratchFor(f, stagedAB, budget));
+      return maxBytes(stagedAB, edgeScratchFor(f, budget));
     if (f.cRename)
       return stagedAB;
     return maxBytes(stagedAB, cFull(fp.stagePad));
@@ -1037,7 +1037,7 @@ planDotAs(const DotFacts &facts, Bytes budget,
   // 5. Fields that need the pool fixed first. Only Direct has any.
   std::visit(PoolDependent{f, p.pool}, p.params);
   if (p.storesCDirect())
-    p.edgeScratch = edgeScratchFor(f, p.stage.ab(), budget);
+    p.edgeScratch = edgeScratchFor(f, budget);
   return p;
 }
 

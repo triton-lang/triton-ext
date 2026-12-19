@@ -281,9 +281,6 @@ static void encodeDispatch(MetalKernelObject *self, const LaunchOptions &opts,
 
       [enc setComputePipelineState:self->pso];
 
-      if (geom.tgmem > 0)
-        [enc setThreadgroupMemoryLength:geom.tgmem atIndex:0];
-
       bindArguments(enc, argInfos, nargs);
       bindResidentResources(enc, resident);
 

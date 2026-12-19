@@ -43,7 +43,7 @@ public:
   EmitMSLPass(const EmitMSLPass &other)
       : PassWrapper(other), outPath(other.outPath) {}
 
-  StringRef getArgument() const final { return "emit-msl"; }
+  StringRef getArgument() const final { return "triton-apple-emit-msl"; }
   StringRef getDescription() const final {
     return "Emit MSL source from TritonGPU IR";
   }
