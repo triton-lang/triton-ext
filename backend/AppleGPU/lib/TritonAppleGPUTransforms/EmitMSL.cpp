@@ -3,9 +3,12 @@
 
 #include "../TritonAppleGPUToMSL/AgpuEmitter.h"
 #include "TritonAppleGPUToMSL/Passes.h"
+#include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/Support/raw_ostream.h"
+
 #include <cstdlib>
 #include <string>
 
@@ -40,13 +43,20 @@ public:
   EmitMSLPass(const EmitMSLPass &other)
       : PassWrapper(other), outPath(other.outPath) {}
 
-  StringRef getArgument() const final { return "emit-msl"; }
+  StringRef getArgument() const final { return "triton-apple-emit-msl"; }
   StringRef getDescription() const final {
     return "Emit MSL source from TritonGPU IR";
   }
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
+    RewritePatternSet expand(mod.getContext());
+    arith::populateCeilFloorDivExpandOpsPatterns(expand);
+    if (failed(applyPatternsGreedily(mod, std::move(expand)))) {
+      signalPassFailure();
+      return;
+    }
+
     std::string msl;
     llvm::raw_string_ostream ss(msl);
 
@@ -56,6 +66,18 @@ public:
       return;
     }
     ss.flush();
+
+    // Tells the host launcher whether the whole grid must be resident at once,
+    // and which buffers it must make resident.
+    const agpu::LaunchFacts facts = bridge::launchFactsOf(mod);
+    const auto flag = [&](const char *name, bool value) {
+      mod->setAttr(
+          name, IntegerAttr::get(IntegerType::get(mod.getContext(), 1), value));
+    };
+    flag(agpu::kGridResidencyAttr,
+         agpu::residencyFor(facts) == agpu::GridResidency::CoResident);
+    flag(agpu::kExposesAddressesAttr, facts.exposesAddresses);
+    flag(agpu::kReadsAddressesAttr, facts.readsAddresses);
 
     if (mslDumpEnabled())
       llvm::errs() << "// -----// MSL Dump After EmitMSL "

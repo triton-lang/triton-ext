@@ -23,11 +23,6 @@ inline msl::Stmt *poisonDecl(msl::Context &c, const msl::Str &dst,
   return c.declStmt(mslTypeOf(elem), dst, poisonValue(c, elem));
 }
 
-inline msl::Stmt *poisonPointerDecl(msl::Context &c, const msl::Str &dst,
-                                    msl::Type ptrType) {
-  return c.declStmt(ptrType, dst, poisonPointer(c, ptrType));
-}
-
 } // namespace agpu
 
 #endif // AGPU_EMIT_POISON_H

@@ -1,8 +1,9 @@
-// Handlers that introduce a value: grid query, splat, constant, range.
+// Handlers that introduce a value: grid query, splat, poison, constant, range.
 #include "AgpuEmitter.h"
 #include "AgpuOpTables.h"
 
 #include "agpu/emit/EmitGridBuiltins.h"
+#include "agpu/emit/EmitPoison.h"
 
 namespace mlir::triton::applegpu::bridge {
 
@@ -38,27 +39,83 @@ agpu::Decision AgpuEmitter::emitConstantOp(const agpu::OpView &o) {
   if (!res)
     return declined(o.name, "result value was never recorded");
   const auto resTy = cast<RankedTensorType>(res.getType());
+  const agpu::CoordSource cs = coordSourceOf(resTy);
+  if ((int)cs.dims.size() != resTy.getRank())
+    return declined(o.name, "constant tensor has no per-thread coordinates");
+
+  bool threadVarying = false;
+  for (const agpu::LayoutBasis &lb : cs.dims)
+    if (!lb.lane.empty() || !lb.warp.empty()) {
+      threadVarying = true;
+      break;
+    }
+
+  if (!threadVarying) {
+    return emitPerRegister(o, registerCount(resTy), elem, 'k', [&](int64_t r) {
+      RegValue v;
+      const std::optional<int64_t> flat = flatElemAt(resTy, (int)r);
+      if (flat && *flat < (int64_t)vals.size())
+        v.value = literal(vals[(std::size_t)*flat]);
+      return v;
+    });
+  }
+
+  // Thread-varying non-splat dense constant: emit a constant lookup table and
+  // index it by each thread/register's linearized coordinate.
+  const am::Str tblName = "ktbl" + std::to_string(o.results[0]) + body_.scope;
+  am::ArrayDecl *tbl = mc.arrayDecl(ty.inAddrSpace(am::AddrSpace::Constant),
+                                    tblName, (int64_t)vals.size());
+  for (const ConstantValue &cv : vals)
+    tbl->init.push_back(literal(cv));
+  cur_->push_back(tbl);
+
+  const agpu::TileView view = rowMajorViewOf(resTy);
   return emitPerRegister(o, registerCount(resTy), elem, 'k', [&](int64_t r) {
     RegValue v;
-    const std::optional<int64_t> flat = flatElemAt(resTy, (int)r);
-    if (flat && *flat < (int64_t)vals.size())
-      v.value = literal(vals[(std::size_t)*flat]);
+    v.value =
+        mc.subscript(mc.var(tblName), agpu::offsetExprOf(mc, view, (int)r, cs));
     return v;
   });
+}
+
+agpu::Decision AgpuEmitter::emitPoisonOp(const agpu::OpView &o) {
+  am::Context &mc = agpu_.context();
+  if (o.results.size() != 1)
+    return declined("ub.poison", "expected one result");
+  const Value res = mlirValueOf(o.results[0]);
+  if (!res)
+    return declined("ub.poison", "result type was never recorded");
+  const std::optional<agpu::ElemType> held = heldTypeFor(res);
+  if (!held)
+    return declined("ub.poison", "no representation for this type");
+
+  const am::Type ty = agpu::mslTypeOf(*held);
+  const bool isPtr = held->isPointer();
+  const agpu::Decision d = emitPerRegister(
+      o, registersHeldByType(res.getType()), *held, 'u', [&](int64_t) {
+        RegValue v;
+        v.value =
+            isPtr ? agpu::poisonPointer(mc, ty) : agpu::poisonValue(mc, *held);
+        return v;
+      });
+  if (d.ok() && isPtr)
+    markBasePointer(o.results[0]);
+  return d;
 }
 
 agpu::Decision AgpuEmitter::emitSplatOp(const agpu::OpView &o) {
   const Ready ready = readyForCounted(o, 0, 1, 1, "the source was never bound");
   if (!ready.ok())
     return ready.why;
-  body_.sym.bindScalar(o.results[0], ready.ops[0].at(0));
+  aliasValue(o.operands[0], o.results[0], agpu::ValueNames{ready.ops[0].at(0)});
 
   // A pointer register is a name and an offset, so a splat carries
   // both.
   for (int64_t r = 0, n = registersHeldBy(o.results[0]); r < n; ++r)
     inheritOffset(o.operands[0], 0, o.results[0], r);
-
-  inheritBasePointer(o.operands[0], o.results[0]);
+  if (const Value res = mlirValueOf(o.results[0]))
+    if (auto rt = dyn_cast<RankedTensorType>(res.getType()))
+      body_.affine[o.results[0]] = agpu::uniformFamily((int)rt.getRank());
   return agpu::Decision::emitted();
 }
 
@@ -72,22 +129,6 @@ agpu::Decision AgpuEmitter::emitGridQueryOp(const agpu::OpView &o) {
   cur_->push_back(s);
   body_.sym.bindScalar(o.results[0], n);
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerValueHandlers() {
-  table_.add("grid", agpu::forOps({kGetProgramId, "tt.get_num_programs"},
-                                  [this](const agpu::OpView &o) {
-                                    return emitGridQueryOp(o);
-                                  }));
-
-  table_.add("splat", agpu::forOps({"tt.splat"}, [this](const agpu::OpView &o) {
-               return emitSplatOp(o);
-             }));
-
-  table_.add("constant",
-             agpu::forOps({"arith.constant"}, [this](const agpu::OpView &o) {
-               return emitConstantOp(o);
-             }));
 }
 
 agpu::Decision AgpuEmitter::emitMakeRangeOp(const agpu::OpView &o) {
@@ -109,14 +150,8 @@ agpu::Decision AgpuEmitter::emitMakeRangeOp(const agpu::OpView &o) {
     names.push_back(n);
   }
   body_.sym.bindRegs(o.results[0], std::move(names));
+  body_.affine[o.results[0]] = agpu::AffineFamily{{1}};
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerRangeHandler() {
-  table_.add("range",
-             agpu::forOps({"tt.make_range"}, [this](const agpu::OpView &o) {
-               return emitMakeRangeOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge
