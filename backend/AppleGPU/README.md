@@ -24,8 +24,8 @@ triton-ext/backend/AppleGPU/
 
 ## Prerequisites
 
-macOS 15+ with Xcode, for the Metal framework and clang. Everything else (LLVM,
-Triton, cmake, ninja) is the repo-wide setup in the
+macOS 15+ with Xcode 16 or newer, for the Metal framework and clang. Everything
+else (LLVM, Triton, cmake, ninja) is the repo-wide setup in the
 [top-level README](../../README.md).
 
 The Metal toolchain (`xcrun metal`, `xcrun metallib`) must be installed, since
@@ -77,7 +77,9 @@ command queue, and kernel pointer arguments are `metal_native.MetalBuffer`
 objects, from `alloc(nbytes, dtype)` or `wrap(array)` over numpy /
 buffer-protocol memory (zero-copy where Metal accepts the address; the
 documented requirement is page alignment). Read results back through the buffer
-protocol (`np.frombuffer(buf, dtype)`), which waits for the queue.
+protocol (`np.frombuffer(buf, dtype)`), which waits for the queue. Launches are
+sent in batches, so an array passed to `wrap` holds the results only after such
+a read or `metal_native.synchronize()`.
 
 ### Run
 
