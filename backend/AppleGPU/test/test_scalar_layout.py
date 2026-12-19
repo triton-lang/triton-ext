@@ -8,10 +8,11 @@ back from. A drift between them is a silently wrong scalar argument.
 from __future__ import annotations
 
 import random
+import struct
 
 import pytest
 
-from triton_apple_backend.driver import _compute_scalar_layout
+from triton_apple_backend.driver import _compute_scalar_layout, _pack_scalars
 from triton_apple_backend.tables import SCALAR_PACK_INFO
 
 BITS = {
@@ -60,3 +61,20 @@ def test_both_layouts_agree_on_random_signatures():
     for _ in range(2000):
         seq = [rng.choice(types) for _ in range(rng.randint(1, 8))]
         assert _compute_scalar_layout(seq) == cpp_layout(seq), seq
+
+
+def test_an_fp64_keeps_its_eight_byte_slot():
+    types = ["fp64", "i32"]
+    size, offsets = _compute_scalar_layout(types)
+    packed = _pack_scalars(types, [1.5, 7], size, offsets)
+    assert len(packed) == size
+    assert struct.unpack_from("<i", packed, offsets[1]) == (7, )
+
+
+@pytest.mark.parametrize("ty,bits", [("fp16", 0xFC00), ("bf16", 0xFF80),
+                                     ("fp32", 0xFF800000)])
+def test_a_float_out_of_range_packs_as_infinity(ty, bits):
+    fmt = "<H" if bits < 1 << 16 else "<I"
+    size, offsets = _compute_scalar_layout([ty])
+    assert _pack_scalars([ty], [-1e50], size,
+                         offsets) == struct.pack(fmt, bits)
