@@ -40,30 +40,48 @@ def _log1p(x):
 
 
 @triton.jit
+def _narrow_like(res, ref):
+    if ref.dtype == tl.float16 or ref.dtype == tl.bfloat16:
+        return res.to(ref.dtype)
+    else:
+        return res
+
+
+@triton.jit
+def _metal1(x, NAME: tl.constexpr):
+    res = tl.inline_asm_elementwise(NAME,
+                                    "=r,r", [tl.cast(x, tl.float32)],
+                                    dtype=tl.float32,
+                                    is_pure=True,
+                                    pack=1)
+    return _narrow_like(res, x)
+
+
+@triton.jit
+def _metal2(x, y, NAME: tl.constexpr):
+    res = tl.inline_asm_elementwise(
+        NAME,
+        "=r,r,r", [tl.cast(x, tl.float32),
+                   tl.cast(y, tl.float32)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1)
+    return _narrow_like(res, x + y)
+
+
+@triton.jit
 def _exp10(x):
-    return tl.inline_asm_elementwise("agpu.math.exp10",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.exp10")
 
 
 @triton.jit
 def _log10(x):
-    return tl.inline_asm_elementwise("agpu.math.log10",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.log10")
 
 
 @triton.jit
 def _cbrt(x):
-    return tl.inline_asm_elementwise("agpu.math.cbrt",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.cbrt")
 
 
 @triton.jit
@@ -95,16 +113,13 @@ def _pow_mag(ax, y):
     tf = (hi - ki) + e
     ki1 = tl.minimum(tl.maximum(ki, -126.0), 127.0)
     ki2 = ki - ki1
-    return tl.math.exp2(tf) * tl.math.exp2(ki1) * tl.math.exp2(ki2)
+    mag = tl.math.exp2(tf) * tl.math.exp2(ki1) * tl.math.exp2(ki2)
+    return tl.where(
+        tl.abs(hi) > 512.0, tl.where(hi > 0.0, float("inf"), 0.0), mag)
 
 
 @triton.jit
 def _pow(x, y):
-    # IEEE-754 pow(x, y):
-    # - pow(x, ±0) == 1 even when x is NaN / inf / 0
-    # - pow(+1, y) == 1 even when y is NaN / inf
-    # - pow(-1, ±inf) == 1
-    # - otherwise any NaN returns NaN
     xf = tl.cast(x, tl.float32)
     yf = tl.cast(y, tl.float32)
     ax = tl.abs(xf)
@@ -113,7 +128,7 @@ def _pow(x, y):
     mag = tl.where(ax == 0.0, zero_mag, mag)
     inf_mag = tl.where(yf < 0.0, 0.0, float("inf"))
     mag = tl.where(_isinf(xf), inf_mag, mag)
-    y_rounded = _round_to_int(yf)
+    y_rounded = tl.floor(yf)
     is_int = (y_rounded == yf) & _finitef(yf)
     odd = is_int & ((y_rounded * 0.5 - tl.floor(y_rounded * 0.5)) != 0.0)
     neg_sign = tl.where(odd, -1.0, 1.0)
@@ -123,128 +138,72 @@ def _pow(x, y):
     res = tl.where(xf < 0.0, neg_result, mag)
     res = tl.where(_isnan(xf) | _isnan(yf), nan, res)
     res = tl.where((yf == 0.0) | (xf == 1.0), 1.0, res)
-    return res
+    return _narrow_like(res, x + y)
 
 
 @triton.jit
 def _tan(x):
-    return tl.inline_asm_elementwise("agpu.math.tan",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.tan")
 
 
 @triton.jit
 def _tanh(x):
-    return tl.inline_asm_elementwise("agpu.math.tanh",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.tanh")
 
 
 @triton.jit
 def _sinh(x):
-    return tl.inline_asm_elementwise("agpu.math.sinh",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.sinh")
 
 
 @triton.jit
 def _cosh(x):
-    return tl.inline_asm_elementwise("agpu.math.cosh",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.cosh")
 
 
 @triton.jit
 def _asinh(x):
-    return tl.inline_asm_elementwise("agpu.math.asinh",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.asinh")
 
 
 @triton.jit
 def _acosh(x):
-    return tl.inline_asm_elementwise("agpu.math.acosh",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.acosh")
 
 
 @triton.jit
 def _atanh(x):
-    return tl.inline_asm_elementwise("agpu.math.atanh",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.atanh")
 
 
 @triton.jit
 def _atan(x):
-    return tl.inline_asm_elementwise("agpu.math.atan",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.atan")
 
 
 @triton.jit
 def _atan2(y, x):
-    return tl.inline_asm_elementwise(
-        "agpu.math.atan2",
-        "=r,r,r", [tl.cast(y, tl.float32),
-                   tl.cast(x, tl.float32)],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1)
+    return _metal2(y, x, "agpu.math.atan2")
 
 
 @triton.jit
 def _asin(x):
-    return tl.inline_asm_elementwise("agpu.math.asin",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.asin")
 
 
 @triton.jit
 def _acos(x):
-    return tl.inline_asm_elementwise("agpu.math.acos",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.acos")
 
 
 @triton.jit
 def _fmod(x, y):
-    return tl.inline_asm_elementwise(
-        "agpu.math.fmod",
-        "=r,r,r", [tl.cast(x, tl.float32),
-                   tl.cast(y, tl.float32)],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1)
+    return _metal2(x, y, "agpu.math.fmod")
 
 
 @triton.jit
 def _rint(x):
-    return tl.inline_asm_elementwise("agpu.math.rint",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.rint")
 
 
 @triton.jit
@@ -335,7 +294,9 @@ def _lgamma(x):
     # Gamma has a pole at every non-positive integer. sin(pi*x) only rounds to
     # zero there, so the reflection returns a finite value where inf is due.
     pole = (x <= 0.0) & (x == tl.floor(x))
-    return tl.where(pole, float("inf"), tl.where(x > 0.0, pos, refl))
+    res = tl.where(x > 0.0, pos, refl)
+    res = tl.where(tl.abs(x) < 1e-6, -tl.log(tl.abs(x)), res)
+    return tl.where(pole, float("inf"), res)
 
 
 @triton.jit
@@ -371,11 +332,7 @@ def _erfinv(x):
 
 @triton.jit
 def _trunc(x):
-    return tl.inline_asm_elementwise("agpu.math.trunc",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1).to(x.dtype)
+    return _metal1(x, "agpu.math.trunc")
 
 
 @triton.jit
@@ -423,12 +380,17 @@ def _div_rz(x, y):
     both_finite = _finitef(xf) & _finitef(yf) & (yf != 0.0)
     overflowed = both_finite & (q_abs == 0x7F800000)
     flt_max = ((q_bits & 0x80000000) | 0x7F7FFFFF).to(tl.float32, bitcast=True)
-    return tl.where(overflowed, flt_max, q_out)
+    return _narrow_like(tl.where(overflowed, flt_max, q_out), x + y)
 
 
 @triton.jit
 def _fast_dividef(x, y):
     return x / y
+
+
+@triton.jit
+def _rcp_rn(x):
+    return 1.0 / x
 
 
 @triton.jit
@@ -515,18 +477,14 @@ def _hypot(x, y):
     rx = ax / safe_m
     ry = ay / safe_m
     res = tl.where(m == 0.0, 0.0, m * tl.sqrt(rx * rx + ry * ry))
-    return tl.where(_isinf(xf) | _isinf(yf), float("inf"), res)
+    res = tl.where(_isnan(xf) | _isnan(yf), float("nan"), res)
+    res = tl.where(_isinf(xf) | _isinf(yf), float("inf"), res)
+    return _narrow_like(res, x + y)
 
 
 @triton.jit
 def _copysign(x, y):
-    return tl.inline_asm_elementwise(
-        "agpu.math.copysign",
-        "=r,r,r", [tl.cast(x, tl.float32),
-                   tl.cast(y, tl.float32)],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1)
+    return _metal2(x, y, "agpu.math.copysign")
 
 
 @triton.jit
@@ -720,7 +678,7 @@ def _ldexp(x, n):
     inf_signed = _copysign(float("inf"), xf)
     res = tl.where((ni < -278) & _finitef(xf), zero_signed, res)
     res = tl.where((ni > 278) & _finitef(xf) & (xf != 0.0), inf_signed, res)
-    return res
+    return _narrow_like(res, x)
 
 
 @triton.jit
@@ -784,7 +742,10 @@ COMPOSITES = {
     'div_rz': _div_rz,
     'mul_rn': _mul_rn,
     'fast_dividef': _fast_dividef,
+    'rcp_rn': _rcp_rn,
+    'nextafterf': _nextafter,
     'fast_tanh': _tanh,
+    'fast_tanhf': _tanh,
     'fast_erf': DIRECT.get('erf', _tanh),
     'fast_gelu': _fast_gelu,
     'cyl_bessel_i0': _cyl_bessel_i0,
@@ -800,3 +761,16 @@ ALL_STUBS = {**DIRECT, **COMPOSITES}
 # Export every stub as a module attribute so MetalBackend.get_module_map()
 # maps triton.language.extra.libdevice directly to this module.
 globals().update(ALL_STUBS)
+
+
+# Triton resolves every libdevice name a module imports, used or not, so a
+# missing one may only fail once a kernel calls it.
+def __getattr__(name):
+    if name.startswith("__"):
+        raise AttributeError(name)
+
+    def missing(*args):
+        raise NotImplementedError(missing.__qualname__)
+
+    missing.__qualname__ = f"libdevice.{name} (not available on Apple GPUs)"
+    return missing
