@@ -20,11 +20,37 @@ void createAsyncCLCTryCancel(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createCLCQueryCancel(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createVoteBallotSync(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createAsyncTMAPrefetch(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createMatchTensorDescLayout(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createNamedBarrierArrive(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createNamedBarrierWait(TritonOpBuilder &, std::vector<mlir::Value> &);
 
 // AMD ops
 void createReadBarrierPhase(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createWorkgroupBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createWaveVote(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createRematerializedRange(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createAMDSchedBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createAMDSchedGroupBarrier(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createAMDIglpOpt(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createAMDReadFirstLane(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createBufferLoad(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createBufferLoadToLocal(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createBufferStore(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createPinnedStoreOffsets(TritonOpBuilder &, std::vector<mlir::Value> &);
+
+// AMD TDM ops (CDNA5 Tensor Data Mover, amdg.*)
+void createAsyncTDMCopyGlobalToLocal(TritonOpBuilder &,
+                                     std::vector<mlir::Value> &);
+void createAsyncTDMFusedCopyGlobalToLocal(TritonOpBuilder &,
+                                          std::vector<mlir::Value> &);
+void createAsyncTDMCopyLocalToGlobal(TritonOpBuilder &,
+                                     std::vector<mlir::Value> &);
+void createAsyncTDMGather(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createAsyncTDMScatter(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createTDMPrefetch(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createAsyncTDMWait(TritonOpBuilder &, std::vector<mlir::Value> &);
+void createUpdateTensorDescriptor(TritonOpBuilder &,
+                                  std::vector<mlir::Value> &);
 
 // Modified ops (wrappers for extended signatures)
 void createFpToFpWithRbits(TritonOpBuilder &, std::vector<mlir::Value> &);
@@ -54,6 +80,7 @@ void createAsyncLoad(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createGlobalScratchAlloc(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createMakeDummyRegisterLayout(TritonOpBuilder &,
                                    std::vector<mlir::Value> &);
+void createReconcileRegionTypes(TritonOpBuilder &, std::vector<mlir::Value> &);
 void createRequireWithLayoutCarrier(TritonOpBuilder &,
                                     std::vector<mlir::Value> &);
 void createAllocClcResponses(TritonOpBuilder &, std::vector<mlir::Value> &);

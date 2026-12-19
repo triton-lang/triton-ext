@@ -4,7 +4,8 @@
 /// from lib/Conversion/TritonToTritonGPU/TritonToTritonGPUPass.cpp and
 /// lib/Conversion/TritonToTritonGPU/TritonGPUConversion.cpp, with additional
 /// addDynamicallyLegalOp and GenericOpPattern entries for
-/// ttg.local_store, ttg.local_load, and ttg.async_copy_global_to_local.
+/// ttg.local_store, ttg.local_load, ttg.async_copy_global_to_local, and (on
+/// NVIDIA targets) ttng.warp_group_dot_wait.
 ///
 /// Exports pass functions used by tritonGetPluginInfo() in
 /// uTLXPlugin.cpp.
@@ -21,6 +22,7 @@
 #include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/Triton/Transforms/FunctionTypeConversion.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -71,6 +73,74 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
     rewriter.replaceOpWithNewOp<Op>(op, retTypes, adaptor.getOperands(),
                                     op->getAttrs());
 
+    return success();
+  }
+};
+
+// AMD headers are not shipped in every Triton wheel. These registered runtime
+// ops still need type conversion: gather/scatter row indices are tensors, and
+// leaving the ops legal with their original unencoded operands prevents the
+// conversion from resolving its source materializations.
+struct TDMRowIndicesPattern : public ConversionPattern {
+  TDMRowIndicesPattern(TypeConverter &converter, StringRef name,
+                       MLIRContext *context)
+      : ConversionPattern(converter, name, 1, context) {}
+
+  LogicalResult
+  matchAndRewrite(Operation *op, ArrayRef<Value> operands,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> types;
+    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(), types)))
+      return failure();
+    auto *converter = getTypeConverter<TritonGPUTypeConverter>();
+    auto indicesTy = cast<RankedTensorType>(operands[1].getType());
+    // The layout the AMD backend gives these ops when it creates them itself
+    // (getTDMGatherScatterIndexEncoding): one instruction reads up to 256 bits
+    // of indices from SGPRs, so every lane holds the same indices, and each
+    // warp holds runs of consecutive rows that one instruction covers.
+    unsigned rowsPerInstr = 256 / indicesTy.getElementTypeBitWidth();
+    auto parent = BlockedEncodingAttr::get(
+        getContext(), ArrayRef<unsigned>{1, rowsPerInstr},
+        ArrayRef<unsigned>{
+            static_cast<unsigned>(converter->getThreadsPerWarp()), 1},
+        ArrayRef<unsigned>{1, static_cast<unsigned>(converter->getNumWarps())},
+        ArrayRef<unsigned>{0, 1},
+        CGAEncodingAttr::get1CTALayout(getContext(), /*rank=*/2));
+    auto encoding = SliceEncodingAttr::get(getContext(), 0, parent);
+    SmallVector<Value> converted(operands);
+    converted[1] = ConvertLayoutOp::create(
+        rewriter, op->getLoc(), indicesTy.cloneWithEncoding(encoding),
+        operands[1]);
+    OperationState state(op->getLoc(), op->getName());
+    state.addOperands(converted);
+    state.addTypes(types);
+    state.addAttributes(op->getAttrs());
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
+// The amdg buffer ops the plugin creates at TTIR level (utlx_buffer_load and
+// friends), matched by name for the same reason as TDMRowIndicesPattern. The
+// frontend only creates them for offsets with a layout and gives mask, other
+// and a stored value that layout too, so this is a safety net: operands and
+// results only need their types converted.
+struct BufferOpTypesPattern : public ConversionPattern {
+  BufferOpTypesPattern(TypeConverter &converter, StringRef name,
+                       MLIRContext *context)
+      : ConversionPattern(converter, name, 1, context) {}
+
+  LogicalResult
+  matchAndRewrite(Operation *op, ArrayRef<Value> operands,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> types;
+    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(), types)))
+      return failure();
+    OperationState state(op->getLoc(), op->getName());
+    state.addOperands(operands);
+    state.addTypes(types);
+    state.addAttributes(op->getAttrs());
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
     return success();
   }
 };
@@ -343,9 +413,53 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
   }
 };
 
-// TritonCatPattern removed: triton::CatOp no longer exists in Triton
-// (the pinned commit in ci/triton-hash.txt has no TT_CatOp), so the
-// pattern could not compile. Nothing to convert -- drop it.
+// Triton main removed triton::CatOp (triton-lang/triton#11293); release/3.8
+// still emits it for tl.cat. CMake defines UTLX_TRITON_HAS_CAT_OP when it does.
+#ifdef UTLX_TRITON_HAS_CAT_OP
+struct TritonCatPattern : public OpConversionPattern<triton::CatOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::CatOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // The cat op satisfy two conditions:
+    // 1. output.numel = lhs.numel + rhs.numel
+    // 2. output.total_elems_per_thread =
+    // next_power_of_2(lhs.total_elems_per_thread + rhs.total_elems_per_thread)
+    // For now, this behaves like generic, but this
+    // will evolve when we add support for `can_reorder=False`.
+    auto retType = cast<RankedTensorType>(
+        this->getTypeConverter()->convertType(op.getType()));
+    auto retEncoding =
+        cast<triton::gpu::BlockedEncodingAttr>(retType.getEncoding());
+    auto lhsType = adaptor.getLhs().getType();
+    auto rhsType = adaptor.getRhs().getType();
+    auto lhsTotalElemsPerThread = triton::gpu::getTotalElemsPerThread(lhsType);
+    auto rhsTotalElemsPerThread = triton::gpu::getTotalElemsPerThread(rhsType);
+    auto retTotalElemsPerThread = triton::gpu::getTotalElemsPerThread(retType);
+    auto retOrder = retEncoding.getOrder();
+    auto retThreadsPerWarp = retEncoding.getThreadsPerWarp();
+    auto retWarpsPerCTA = retEncoding.getWarpsPerCTA();
+    // Get new retSizePerThread if ret elems per thread is not enough.
+    // We have to round it up to the next power of 2 due to triton's tensor size
+    // constraint.
+    auto newRetTotalElemsPerThread =
+        nextPowOf2(lhsTotalElemsPerThread + rhsTotalElemsPerThread);
+    auto newRetSizePerThread = llvm::to_vector(retEncoding.getSizePerThread());
+    newRetSizePerThread[retOrder[0]] *=
+        newRetTotalElemsPerThread / retTotalElemsPerThread;
+    triton::gpu::BlockedEncodingAttr newRetEncoding =
+        triton::gpu::BlockedEncodingAttr::get(
+            getContext(), newRetSizePerThread, retThreadsPerWarp,
+            retWarpsPerCTA, retOrder, retEncoding.getCGALayout());
+    auto newRetType = retType.cloneWithEncoding(newRetEncoding);
+    addNamedAttrs(rewriter.replaceOpWithNewOp<triton::CatOp>(
+                      op, newRetType, adaptor.getOperands()),
+                  adaptor.getAttributes());
+    return success();
+  }
+};
+#endif
 
 struct TritonJoinOpPattern : public OpConversionPattern<triton::JoinOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -524,29 +638,6 @@ struct TritonMapElementwisePattern
   }
 };
 
-class TritonFuncOpPattern : public OpConversionPattern<triton::FuncOp> {
-public:
-  using OpConversionPattern::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(triton::FuncOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto converter = getTypeConverter();
-    TypeConverter::SignatureConversion result(op.getNumArguments());
-    auto newOp = rewriter.replaceOpWithNewOp<triton::FuncOp>(
-        op, op.getName(), op.getFunctionType());
-    addNamedAttrs(newOp, adaptor.getAttributes());
-    rewriter.inlineRegionBefore(op.getBody(), newOp.getBody(),
-                                newOp.getBody().end());
-    // Convert just the entry block. The remaining unstructured control flow is
-    // converted by br patterns.
-    if (!newOp.getBody().empty())
-      rewriter.applySignatureConversion(&newOp.getBody().front(), result,
-                                        converter);
-    return success();
-  }
-};
-
 class TritonCallOpPattern : public OpConversionPattern<triton::CallOp> {
 public:
   using OpConversionPattern::OpConversionPattern;
@@ -644,9 +735,6 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::DescriptorReduceOp>,
       // this assumes the right layout will be set later for dot scaled.
       GenericOpPattern<triton::DotScaledOp>,
-      GenericOpPattern<triton::CallOp>,
-      GenericOpPattern<ReturnOp>,
-      TritonFuncOpPattern,
       // TLX plugin additions: legalize ttg ops that may appear with
       // unencoded tensor types from plugin custom ops at TTIR level.
       GenericOpPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
@@ -654,6 +742,22 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::gpu::LocalLoadOp>
       // clang-format on
       >(typeConverter, context);
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+  patterns.insert<GenericOpPattern<triton::gpu::LocalGatherOp>,
+                  GenericOpPattern<triton::gpu::LocalScatterOp>>(typeConverter,
+                                                                 context);
+#endif
+#ifdef UTLX_TRITON_HAS_CAT_OP
+  patterns.insert<TritonCatPattern>(typeConverter, context);
+#endif
+#ifdef UTLX_TRITON_HAS_ATOMIC_LOAD_STORE
+  // As upstream's populateTritonPatterns (triton-lang/triton#11591): without
+  // these, tl.atomic_load / atomic_poll / atomic_store fail to legalize.
+  patterns.insert<GenericOpPattern<triton::AtomicLoadOp>,
+                  GenericOpPattern<triton::AtomicPollOp>,
+                  GenericOpPattern<triton::AtomicStoreOp>>(typeConverter,
+                                                           context);
+#endif
 }
 
 //
@@ -867,7 +971,8 @@ public:
 
   StringRef getDescription() const override {
     return "Plugin version of ConvertTritonToTritonGPU with additional "
-           "legalization for ttg.local_store/local_load/async_copy ops";
+           "legalization for ttg.local_store/local_load/async_copy ops and, "
+           "on NVIDIA, ttng.warp_group_dot_wait";
   }
 
   void runOnOperation() override {
@@ -882,26 +987,47 @@ public:
     // --- Conversion target (from TritonGPUConversion.cpp) ---
     TritonGPUConversionTarget convTarget(*context, typeConverter);
 
-    // TLX addition: override blanket TritonGPUDialect legality for ops that
-    // may appear with unencoded tensor types from plugin custom ops.
+    // TLX addition: override blanket TritonGPUDialect (and, below,
+    // TritonNvidiaGPUDialect) legality for ops that may appear with unencoded
+    // tensor types from plugin custom ops. Op-level legality takes precedence
+    // over the dialect-level addLegalDialect.
+    auto allTensorsEncoded = [](Operation *op) -> bool {
+      for (auto operandType : op->getOperandTypes()) {
+        if (auto rtt = dyn_cast<RankedTensorType>(operandType)) {
+          if (!rtt.getEncoding())
+            return false;
+        }
+      }
+      for (auto resultType : op->getResultTypes()) {
+        if (auto rtt = dyn_cast<RankedTensorType>(resultType)) {
+          if (!rtt.getEncoding())
+            return false;
+        }
+      }
+      return true;
+    };
     convTarget.addDynamicallyLegalOp<triton::gpu::AsyncCopyGlobalToLocalOp,
                                      triton::gpu::LocalLoadOp,
                                      triton::gpu::LocalStoreOp>(
-        [](Operation *op) -> bool {
-          for (auto operandType : op->getOperandTypes()) {
-            if (auto rtt = dyn_cast<RankedTensorType>(operandType)) {
-              if (!rtt.getEncoding())
-                return false;
-            }
-          }
-          for (auto resultType : op->getResultTypes()) {
-            if (auto rtt = dyn_cast<RankedTensorType>(resultType)) {
-              if (!rtt.getEncoding())
-                return false;
-            }
-          }
-          return true;
-        });
+        allTensorsEncoded);
+#ifdef UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER
+    convTarget.addDynamicallyLegalOp<triton::gpu::LocalGatherOp,
+                                     triton::gpu::LocalScatterOp>(
+        allTensorsEncoded);
+#endif
+
+    // TLX addition, NVIDIA only: tlx.async_dot_wait (ttng.warp_group_dot_wait,
+    // Hopper wgmma) can wait on a value with no encoding, e.g. an accumulator
+    // carried out of a loop through tlx.release_layout. AMD has no wgmma and
+    // never emits the op.
+    const bool isCuda = target.find("cuda:") == 0;
+    if (isCuda) {
+      namespace ttng = triton::nvidia_gpu;
+      convTarget.addDynamicallyLegalOp<ttng::WarpGroupDotWaitOp,
+                                       ttng::AsyncTMAGatherOp,
+                                       ttng::AsyncTMAScatterOp>(
+          allTensorsEncoded);
+    }
 
     // TLX addition: on AMD targets, rewrite ttng.init_barrier →
     // amdg.init_barrier before the conversion, since the AMD backend
@@ -939,12 +1065,38 @@ public:
     RewritePatternSet patterns(context);
     populateArithPatternsAndLegality(typeConverter, patterns, convTarget);
     populateMathPatternsAndLegality(typeConverter, patterns, convTarget);
+    FuncArgRenamer renamer;
+    populateFunctionTypeConversions(typeConverter, renamer, patterns);
     populateTritonPatterns(typeConverter, patterns, numCTAs);
+
+    if (target.find("hip:") == 0) {
+      for (StringRef name :
+           {"amdg.async_tdm_gather", "amdg.async_tdm_scatter"}) {
+        convTarget.addDynamicallyLegalOp(
+            OperationName(name, context),
+            [&](Operation *op) { return typeConverter.isLegal(op); });
+        patterns.add<TDMRowIndicesPattern>(typeConverter, name, context);
+      }
+      for (StringRef name : {"amdg.buffer_load", "amdg.buffer_load_to_local",
+                             "amdg.buffer_store"}) {
+        convTarget.addDynamicallyLegalOp(
+            OperationName(name, context),
+            [&](Operation *op) { return typeConverter.isLegal(op); });
+        patterns.add<BufferOpTypesPattern>(typeConverter, name, context);
+      }
+    }
     // TODO: can we use
     //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...) here?
     populateSCFPatterns(typeConverter, patterns);
     populateCFPatterns(typeConverter, patterns);
     patterns.insert<GenericOpPattern<ub::PoisonOp>>(typeConverter, context);
+    if (isCuda) {
+      namespace ttng = triton::nvidia_gpu;
+      patterns.add<GenericOpPattern<ttng::WarpGroupDotWaitOp>,
+                   GatherScatterOpPattern<ttng::AsyncTMAGatherOp>,
+                   GatherScatterOpPattern<ttng::AsyncTMAScatterOp>>(
+          typeConverter, context);
+    }
     patterns.insert<TlxRequireLayoutPattern, TlxReleaseLayoutPattern>(
         typeConverter, context);
     // Tensor-typed layout ops must be converted; MemDesc-typed require_layout
@@ -954,6 +1106,13 @@ public:
           return !isa<RankedTensorType>(op.getType());
         });
     convTarget.addIllegalOp<mlir::triton::tlx::ReleaseLayoutOp>();
+    // tlx.wave_vote takes a tensor predicate: give it the encoded operand.
+    convTarget.addDynamicallyLegalOp<mlir::triton::tlx::WaveVoteOp,
+                                     mlir::triton::tlx::RematerializedRangeOp>(
+        allTensorsEncoded);
+    patterns.insert<GenericOpPattern<mlir::triton::tlx::WaveVoteOp>,
+                    GenericOpPattern<mlir::triton::tlx::RematerializedRangeOp>>(
+        typeConverter, context);
 
     // Set module attributes (same as upstream ConvertTritonToTritonGPU).
     Builder b(&getContext());
@@ -979,7 +1138,10 @@ private:
 // After accelerate_matmul assigns DotOperandEncodingAttr to dot inputs,
 // this pass finds LocalLoadOps feeding DotOps and updates their source
 // MemDesc encodings to match what the dots require, propagating backward
-// through the MemDesc def chain (MemDescIndexOp → LocalAllocOp).
+// through the MemDesc def chain (MemDescIndexOp → LocalAllocOp) and forward
+// to the other views of the same buffer. Across a MemDescTransOp the encoding
+// is permuted, as in Meta's fork's LayoutPropagation, so the transposed view
+// stays verifier-consistent.
 // ===========================================================================
 
 class TLXInsertAndPropagateLayout
@@ -996,32 +1158,130 @@ public:
            "requirements (combined InsertRequireLayout + PropagateLayout)";
   }
 
-  void propagateEncodingBackward(Value memDesc, Attribute targetEncoding,
-                                 DenseSet<Value> &visited) {
+  // The encoding a MemDescTransOp's source needs for its result to carry
+  // `resultEncoding`: the dialect's transpose inference, run with the inverse
+  // permutation.
+  static FailureOr<Attribute>
+  inferTransSourceEncoding(triton::gpu::MemDescTransOp transOp,
+                           Attribute resultEncoding) {
+    auto order = transOp.getOrder();
+    SmallVector<int32_t> inverse(order.size());
+    for (auto [i, dim] : llvm::enumerate(order))
+      inverse[dim] = i;
+    auto *inferLayout = dyn_cast<triton::DialectInferLayoutInterface>(
+        &resultEncoding.getDialect());
+    Attribute srcEncoding;
+    if (!inferLayout || failed(inferLayout->inferTransOpEncoding(
+                            resultEncoding, transOp.getType().getShape(),
+                            inverse, srcEncoding, transOp.getLoc())))
+      return failure();
+    return srcEncoding;
+  }
+
+  // The encoding a MemDescTransOp's result has when its source carries
+  // `srcEncoding`.
+  static FailureOr<Attribute>
+  inferTransResultEncoding(triton::gpu::MemDescTransOp transOp,
+                           Attribute srcEncoding) {
+    auto *inferLayout = dyn_cast<triton::DialectInferLayoutInterface>(
+        &srcEncoding.getDialect());
+    Attribute resultEncoding;
+    if (!inferLayout ||
+        failed(inferLayout->inferTransOpEncoding(
+            srcEncoding, transOp.getSrc().getType().getShape(),
+            transOp.getOrder(), resultEncoding, transOp.getLoc())))
+      return failure();
+    return resultEncoding;
+  }
+
+  // Set by tlx.local_alloc(layout=...) on the alloc it creates with the
+  // kernel's encoding (mem_ops._PINNED_ALLOC_ATTR).
+  static constexpr llvm::StringLiteral kPinnedAllocAttr = "utlx.pinned_layout";
+
+  // Whether the memdesc view chain of `memDesc` starts at such an alloc.
+  static bool reachesPinnedAlloc(Value memDesc) {
+    DenseSet<Value> seen;
+    SmallVector<Value> work{memDesc};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        continue;
+      if (def->hasAttr(kPinnedAllocAttr))
+        return true;
+      for (Value operand : def->getOperands())
+        if (isa<triton::gpu::MemDescType>(operand.getType()))
+          work.push_back(operand);
+    }
+    return false;
+  }
+
+  // Give `memDesc` the encoding `targetEncoding`, then carry it to every view
+  // of the same buffer: backward through the def chain to the allocation, and
+  // forward from each value to the views taken of it (e.g. the memdesc_index a
+  // prologue async_copy writes through), so all of them agree.
+  LogicalResult propagateEncoding(Value memDesc, Attribute targetEncoding,
+                                  DenseSet<Value> &visited) {
     if (!visited.insert(memDesc).second)
-      return;
+      return success();
 
     auto memDescType = dyn_cast<triton::gpu::MemDescType>(memDesc.getType());
     if (!memDescType)
-      return;
+      return success();
 
     auto newType = triton::gpu::MemDescType::get(
         memDescType.getShape(), memDescType.getElementType(), targetEncoding,
         memDescType.getMemorySpace(), memDescType.getMutableMemory());
     memDesc.setType(newType);
 
-    if (auto defOp = memDesc.getDefiningOp()) {
-      for (auto operand : defOp->getOperands()) {
-        if (isa<triton::gpu::MemDescType>(operand.getType()))
-          propagateEncodingBackward(operand, targetEncoding, visited);
+    if (auto *defOp = memDesc.getDefiningOp()) {
+      if (auto transOp = dyn_cast<triton::gpu::MemDescTransOp>(defOp)) {
+        FailureOr<Attribute> srcEncoding =
+            inferTransSourceEncoding(transOp, targetEncoding);
+        if (failed(srcEncoding))
+          return transOp.emitError("cannot infer the source encoding of a "
+                                   "transposed view of ")
+                 << targetEncoding;
+        if (failed(propagateEncoding(transOp.getSrc(), *srcEncoding, visited)))
+          return failure();
+      } else {
+        for (auto operand : defOp->getOperands()) {
+          if (isa<triton::gpu::MemDescType>(operand.getType()) &&
+              failed(propagateEncoding(operand, targetEncoding, visited)))
+            return failure();
+        }
       }
     }
+
+    for (Operation *user : llvm::make_early_inc_range(memDesc.getUsers())) {
+      if (auto transOp = dyn_cast<triton::gpu::MemDescTransOp>(user)) {
+        if (transOp.getSrc() != memDesc)
+          continue;
+        FailureOr<Attribute> resultEncoding =
+            inferTransResultEncoding(transOp, targetEncoding);
+        if (failed(resultEncoding))
+          return transOp.emitError("cannot infer the encoding of a "
+                                   "transposed view of ")
+                 << targetEncoding;
+        if (failed(propagateEncoding(transOp.getResult(), *resultEncoding,
+                                     visited)))
+          return failure();
+      } else if (isa<triton::gpu::MemDescIndexOp,
+                     triton::gpu::MemDescSubsliceOp>(user)) {
+        if (failed(
+                propagateEncoding(user->getResult(0), targetEncoding, visited)))
+          return failure();
+      }
+    }
+    return success();
   }
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
 
-    mod.walk([&](triton::DotOp dotOp) {
+    WalkResult result = mod.walk([&](triton::DotOp dotOp) {
       SetVector<Operation *> backwardSet;
       BackwardSliceOptions options;
       options.inclusive = false;
@@ -1041,12 +1301,46 @@ public:
         if (!encoding)
           continue;
 
+        // The derived encoding takes its order from the loaded registers.
+        // Keep the order the memdesc already has instead, as fbtriton does: for
+        // a transposed view of a row-major load (tlx.local_trans) the register
+        // order would make the buffer column-major, which no direct-to-LDS
+        // async copy can write.
+        auto srcType = cast<triton::gpu::MemDescType>(
+            localLoadOp->getOperand(0).getType());
+        // Padded and shared-linear encodings only come from an explicit
+        // tlx.local_alloc(layout=...): the kernel pinned that image (and sized
+        // its async copies for it), so it is not ours to retag.
+        if (isa_and_nonnull<triton::gpu::PaddedSharedEncodingAttr,
+                            triton::gpu::SharedLinearEncodingAttr>(
+                srcType.getEncoding()))
+          continue;
+        // Likewise any alloc the kernel gave a layout (e.g. a swizzled
+        // shared layout chosen against bank conflicts). The encoding alone
+        // cannot tell: an alloc without layout= is swizzled too (the
+        // default), and that one is ours to retag, so mem_ops marks the
+        // explicit ones.
+        if (reachesPinnedAlloc(localLoadOp->getOperand(0)))
+          continue;
+        if (isa_and_nonnull<triton::gpu::SharedEncodingTrait>(
+                srcType.getEncoding())) {
+          SmallVector<unsigned> userOrder = triton::gpu::getOrder(srcType);
+          if (ArrayRef<unsigned>(userOrder) != encoding.getOrder())
+            encoding = triton::gpu::SwizzledSharedEncodingAttr::get(
+                encoding.getContext(), encoding.getVec(),
+                encoding.getPerPhase(), encoding.getMaxPhase(), userOrder,
+                encoding.getCGALayout());
+        }
+
         DenseSet<Value> visited;
-        propagateEncodingBackward(localLoadOp->getOperand(0),
-                                  cast<Attribute>(encoding), visited);
+        if (failed(propagateEncoding(localLoadOp->getOperand(0),
+                                     cast<Attribute>(encoding), visited)))
+          return WalkResult::interrupt();
       }
       return WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      signalPassFailure();
   }
 };
 

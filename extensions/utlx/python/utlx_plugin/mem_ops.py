@@ -35,6 +35,11 @@ _DTYPE_TO_BUILDER_METHOD = {
 def _make_type_carrier(builder, dtype):
     """Create a type-carrier scalar constant of the desired element type."""
     builder_method = _DTYPE_TO_BUILDER_METHOD.get(dtype)
+    if builder_method is None and dtype.is_fp8():
+        # The builder has no fp8 constant getters. Only the carrier's element
+        # type is read, so an int8 zero reinterpreted as fp8 serves.
+        return builder.create_bitcast(builder.get_int8(0),
+                                      dtype.to_ir(builder))
     if builder_method is None:
         raise ValueError(f"Unsupported dtype: {dtype}")
 
@@ -156,11 +161,17 @@ def local_alloc(
     # If reuse is a buffered_tensor, use local_alias (share memory with existing buffer)
     if reuse is not None and isinstance(reuse, tlx.buffered_tensor):
         return _local_alloc_with_alias(_semantic, reuse, dtype, full_shape,
-                                       unwrapped_shape, unwrapped_num, storage)
+                                       unwrapped_shape, unwrapped_num, storage,
+                                       tl._unwrap_if_constexpr(layout))
 
     if storage == tlx.storage_kind.tmem:
         return _local_alloc_tmem(_semantic, dtype, full_shape, unwrapped_shape,
                                  unwrapped_num)
+
+    layout = tl._unwrap_if_constexpr(layout)
+    if _is_pinned_shared_layout(layout):
+        return _local_alloc_pinned(_semantic, dtype, full_shape,
+                                   unwrapped_shape, unwrapped_num, layout)
 
     type_carrier = _make_type_carrier(_semantic.builder, dtype)
     shape_values = [
@@ -181,6 +192,48 @@ def local_alloc(
 
     return tlx.buffered_tensor(tensor_handle, dtype, unwrapped_shape,
                                unwrapped_num, storage, py_layout)
+
+
+def _is_pinned_shared_layout(layout):
+    """Whether ``layout=`` on an SMEM alloc is kept as given.
+
+    Padded, shared-linear and swizzled-shared encodings describe a physical
+    image the kernel was written against (an XOR swizzle chosen against bank
+    conflicts, or a padding / linear image its async copies are sized for).
+    Other values (e.g. NVMMA shared) are left to the layout pass.
+    """
+    return isinstance(
+        layout,
+        (tlx.padded_shared_layout_encoding, tlx.shared_linear_layout_encoding,
+         tlx.swizzled_shared_layout_encoding))
+
+
+# Marks an alloc whose encoding the kernel gave explicitly; the uTLX layout
+# passes do not retag its memdesc chain (TLXInsertAndPropagateLayout).
+_PINNED_ALLOC_ATTR = "utlx.pinned_layout"
+
+
+def _local_alloc_pinned(semantic, dtype, full_shape, unwrapped_shape,
+                        unwrapped_num, layout):
+    """Allocate SMEM with an explicit padded/shared-linear/swizzled encoding.
+
+    Other ``layout=`` values are ignored and the layout pass picks the
+    encoding from the consumers. These describe a physical image the kernel
+    was written against (a swizzle against bank conflicts, or an image the AMD
+    async copies are sized for), so the encoding goes on the alloc as given and
+    the layout pass leaves it alone. The encoding may cover only the
+    per-buffer dims; the leading ``num`` dim is the multi-buffering dim
+    upstream's verifier accepts.
+    """
+    builder = semantic.builder
+    mem_desc_ty = builder.get_shared_mem_desc_ty(dtype.to_ir(builder),
+                                                 full_shape,
+                                                 layout.to_ir(builder),
+                                                 full_shape)
+    tensor_handle = builder.create_local_alloc(mem_desc_ty)
+    tensor_handle.set_attr(_PINNED_ALLOC_ATTR, builder.get_unit_attr())
+    return tlx.buffered_tensor(tensor_handle, dtype, unwrapped_shape,
+                               unwrapped_num, tlx.storage_kind.smem, layout)
 
 
 def _local_alloc_with_storage_alias(semantic, spec, dtype, full_shape,
@@ -234,13 +287,35 @@ def _local_alloc_tmem(semantic, dtype, full_shape, unwrapped_shape,
                                unwrapped_num, storage_kind.tmem, py_layout)
 
 
-def _local_alloc_with_alias(semantic, reuse_tensor, dtype, full_shape,
-                            unwrapped_shape, unwrapped_num, storage):
-    """Allocate via utlx_local_alias (share memory with existing buffered_tensor)."""
+def _local_alloc_with_alias(semantic,
+                            reuse_tensor,
+                            dtype,
+                            full_shape,
+                            unwrapped_shape,
+                            unwrapped_num,
+                            storage,
+                            layout=None):
+    """Allocate via utlx_local_alias (share memory with existing buffered_tensor).
+
+    The alias takes the encoding of ``reuse_tensor`` unless ``layout`` is a
+    pinned encoding (see :func:`_local_alloc_pinned`). Those are tied to a
+    shape, so the source's would not fit an alias of a different shape.
+    """
     if reuse_tensor.type.storage != storage:
         raise ValueError(
             f"reuse tensor has storage {reuse_tensor.type.storage} but "
             f"allocation requests {storage}")
+    if storage == storage_kind.smem and _is_pinned_shared_layout(layout):
+        builder = semantic.builder
+        mem_desc_ty = builder.get_shared_mem_desc_ty(dtype.to_ir(builder),
+                                                     full_shape,
+                                                     layout.to_ir(builder),
+                                                     full_shape)
+        carrier = builder.create_poison(mem_desc_ty)
+        tensor_handle = builder.utlx_local_alias(
+            [reuse_tensor.handle, carrier])
+        return tlx.buffered_tensor(tensor_handle, dtype, unwrapped_shape,
+                                   unwrapped_num, storage, layout)
     type_carrier = _make_type_carrier(semantic.builder, dtype)
     shape_values = [semantic.builder.get_int32(int(dim)) for dim in full_shape]
     is_tmem = storage == storage_kind.tmem
@@ -467,9 +542,21 @@ def local_reinterpret(
     src: tlx.buffered_tensor,
     dtype: tl.dtype,
     shape=None,
+    layout=None,
+    pin=True,
     _semantic=None,
 ) -> tlx.buffered_tensor:
-    """Reinterpret the dtype and shape of a buffered tensor."""
+    """Reinterpret the dtype and shape of a buffered tensor.
+
+    With ``layout`` the view also takes that explicit shared-memory layout, as
+    in fork TLX. ``pin`` is accepted for compatibility: explicit shared layouts
+    are always kept as given here. Without ``layout`` the source layout is
+    preserved.
+    """
+    layout = tl._unwrap_if_constexpr(layout)
+    pin = tl._unwrap_if_constexpr(pin)
+    assert isinstance(
+        pin, bool), (f"pin must be a constexpr bool, got {type(pin).__name__}")
     if shape is None:
         shape = src.type.shape
     else:
@@ -477,11 +564,99 @@ def local_reinterpret(
             src, tlx.buffered_tensor
         ) and src.type.storage == tlx.storage_kind.smem, (
             "TLX local_reinterpret with reshaping only supports SMEM")
+    shape = [int(tl._unwrap_if_constexpr(d)) for d in shape]
 
-    reinterpreted_value_handle = _semantic.builder.create_memdesc_reinterpret(
-        src.handle, dtype.to_ir(_semantic.builder), shape)
-    return tlx.buffered_tensor(reinterpreted_value_handle, dtype, shape,
-                               src.type.num, src.type.storage, src.type.layout)
+    b = _semantic.builder
+    if layout is not None:
+        assert (src.type.storage == tlx.storage_kind.smem
+                and isinstance(layout, tlx.shared_layout_encoding)), (
+                    "TLX local_reinterpret only supports explicit "
+                    "shared-memory layouts")
+        ty = b.get_shared_mem_desc_ty(dtype.to_ir(b), shape, layout.to_ir(b),
+                                      shape)
+        handle = b.create_memdesc_reinterpret(ty, src.handle)
+    else:
+        handle = b.utlx_memdesc_reinterpret(
+            [src.handle, b.get_null_value(dtype.to_ir(b))] +
+            [b.get_int32(d) for d in shape])
+        layout = src.type.layout
+    return tlx.buffered_tensor(handle, dtype, shape, src.type.num,
+                               src.type.storage, layout)
+
+
+@tl.builtin
+def local_reshape(
+    src: tlx.buffered_tensor,
+    shape: list[tl.constexpr],
+    _semantic=None,
+) -> tlx.buffered_tensor:
+    """Reshape a shared-memory descriptor without moving data."""
+    assert isinstance(
+        src,
+        tlx.buffered_tensor) and src.type.storage == tlx.storage_kind.smem, (
+            "TLX local_reshape only supports SMEM")
+    shape = [int(tl._unwrap_if_constexpr(d)) for d in shape]
+    b = _semantic.builder
+    handle = checked_handle(
+        b.utlx_memdesc_reshape([src.handle] + [b.get_int64(d) for d in shape]),
+        "local_reshape")
+    layout = tlx.swizzled_shared_layout_encoding.make_default(rank=len(shape))
+    return tlx.buffered_tensor(handle, src.type.scalar, shape, src.type.num,
+                               src.type.storage, layout)
+
+
+@tl.builtin
+def local_gather(
+    src: tlx.buffered_tensor,
+    indices: tl.tensor,
+    axis: int,
+    token: Optional[tlx.async_token] = None,
+    _semantic=None,
+) -> tl.tensor:
+    """Gather elements from shared memory along ``axis`` at ``indices``.
+
+    ``result[i...] = src[i... with i[axis] replaced by indices[i...]]``; the
+    result has the shape of ``indices``. ``token`` is accepted for
+    compatibility with fork TLX and not used.
+    """
+    assert src.type.storage == tlx.storage_kind.smem, "local_gather only supports shared memory!"
+    axis = int(tl._unwrap_if_constexpr(axis))
+    indices = _semantic._drop_layout(indices) if hasattr(
+        _semantic, "_drop_layout") else indices
+    b = _semantic.builder
+    handle = checked_handle(
+        b.utlx_local_gather([src.handle, indices.handle,
+                             b.get_int32(axis)]), "local_gather")
+    return tl.tensor(handle,
+                     tl.block_type(src.type.element_ty, indices.type.shape))
+
+
+@tl.builtin
+def local_scatter(
+    dst: tlx.buffered_tensor,
+    src: tl.tensor,
+    indices: tl.tensor,
+    axis: int,
+    token: Optional[tlx.async_token] = None,
+    _semantic=None,
+) -> tl.tensor:
+    """Scatter ``src`` into shared memory along ``axis`` at ``indices``.
+
+    ``dst[i... with i[axis] replaced by indices[i...]] = src[i...]``; ``src``
+    and ``indices`` have the same shape. Where two elements hit the same
+    location, which one lands is unspecified. ``token`` is accepted for
+    compatibility with fork TLX and not used.
+    """
+    assert dst.type.storage == tlx.storage_kind.smem, "local_scatter only supports shared memory!"
+    axis = int(tl._unwrap_if_constexpr(axis))
+    if hasattr(_semantic, "_drop_layout"):
+        src, indices = _semantic._drop_layout(src), _semantic._drop_layout(
+            indices)
+    b = _semantic.builder
+    b.utlx_local_scatter(
+        [dst.handle, src.handle, indices.handle,
+         b.get_int32(axis)])
+    return tl.tensor(src.handle, tl.void)
 
 
 @tl.builtin
@@ -498,7 +673,15 @@ def async_load(
     barrier: Optional[tlx.mbarrier] = None,
     _semantic=None,
 ) -> tlx.async_token:
-    """Loads buffer from global to local memory asynchronously."""
+    """Loads buffer from global to local memory asynchronously.
+
+    AMD targets do not support ``is_volatile=True`` for async copies.
+    """
+    # The portable async builder does not carry volatility. Reject it before
+    # either AMD lowering path can silently compile a nonvolatile copy.
+    if tl._unwrap_if_constexpr(is_volatile) and _detect_amd(_semantic.builder):
+        raise ValueError(
+            "volatile async copy to local is not supported on AMD targets")
     bulk = tl._unwrap_if_constexpr(bulk)
 
     if bulk:
@@ -593,8 +776,8 @@ def async_load_wait_group(
         t.handle for t in tokens if t is not None and t.handle is not None
     ]
     args = [_semantic.builder.get_int32(pendings)] + handles
-    _semantic.builder.utlx_async_wait_group(args)
-    return tlx.async_token(None)
+    token = _semantic.builder.utlx_async_wait_group(args)
+    return tlx.async_token(checked_handle(token, "async_load_wait_group"))
 
 
 @tl.builtin
@@ -602,6 +785,9 @@ def local_load(
     src: tlx.buffered_tensor,
     token: Optional[tlx.async_token] = None,
     layout=None,
+    relaxed=False,
+    rematerialize_coordinates=False,
+    rematerialize_coordinates_group=None,
     _semantic=None,
 ) -> tl.tensor:
     """Load from SMEM/TMEM buffer into a register tensor.
@@ -609,6 +795,12 @@ def local_load(
     ``layout`` optionally names the register layout the result should land in
     (a carrier from e.g. ``amd_mfma_layout`` / ``dot_operand_layout``), matching
     the ``layout=`` that ``local_alloc`` already accepts.
+
+    ``relaxed`` and ``rematerialize_coordinates(_group)`` are Meta-fork AMD
+    lowering hints (skip the redundant async-copy dependency/wait count after
+    an explicit wait; recompute LDS addresses at the load). They are accepted
+    and ignored: the load keeps upstream's conservative wait tracking and
+    addressing, which yields the same values.
     """
     block_type = tl.block_type(src.type.element_ty, src.type.shape)
     storage = src.type.storage
@@ -633,7 +825,7 @@ def local_load(
         result = tl.tensor(output, block_type)
         if layout is not None:
             from .layout_ops import _require
-            result = _require(_semantic, result, layout)
+            result = _require(_semantic, result, layout, pin=True)
         return result
 
 
@@ -752,6 +944,7 @@ def make_tensor_descriptor(
     _semantic=None,
 ) -> tl.tensor_descriptor_base:
     """Create a TMA descriptor on device."""
+    desc_ptr = tl._unwrap_if_constexpr(desc_ptr)
     if desc_ptr is not None and not isinstance(desc_ptr,
                                                tlx.tensor_descriptor_ptr):
         raise TypeError(
@@ -860,6 +1053,10 @@ def async_descriptor_load(
     assert len(offsets) == ndim
     result_handle = require_nv_mma_shared_layout(result, True,
                                                  _semantic.builder)
+    # An explicit NVMMA view (e.g. narrower-swizzled atoms) needs the
+    # descriptor to carry its layout for the copy to verify.
+    _semantic.builder.utlx_match_tensor_desc_layout(
+        [desc.handle, result_handle])
     offsets = _semantic._convert_to_ir_values(offsets, require_i64=False)
     if pred is None:
         pred_handle = _semantic.builder.get_int1(True)
@@ -871,6 +1068,90 @@ def async_descriptor_load(
     _semantic.builder.create_async_tma_copy_global_to_local(
         desc.handle, offsets, barrier.handle, result_handle, pred_handle,
         multicast, None)
+
+
+def _descriptor_row_operands(desc, buffer, x_offsets, y_offset, semantic):
+    from .mma_ops import require_nv_mma_shared_layout
+
+    builder = semantic.builder
+    arch = builder.options.arch
+    if not isinstance(
+            arch,
+            str) or not arch.startswith("sm") or cuda_parse_arch(arch) < 100:
+        raise NotImplementedError(
+            "TMA gather and scatter require Blackwell or newer")
+    if not isinstance(desc, tl.tensor_descriptor_base):
+        raise TypeError("desc must be a tensor descriptor")
+    if not isinstance(
+            buffer,
+            tlx.buffered_tensor) or buffer.type.storage != storage_kind.smem:
+        raise TypeError("buffer must be a buffered tensor in SMEM")
+    block_shape = [int(d) for d in desc.block_shape]
+    if len(block_shape) != 2 or block_shape[0] != 1:
+        raise ValueError("descriptor must have block shape [1, columns]")
+    if (not isinstance(x_offsets, tl.tensor) or not x_offsets.type.is_block()
+            or len(x_offsets.shape) != 1
+            or x_offsets.dtype not in (tl.int16, tl.int32)):
+        raise TypeError("x_offsets must be a 1D int16 or int32 tensor")
+    rows = int(x_offsets.shape[0])
+    if rows < 8 or rows % 4:
+        raise ValueError(
+            "x_offsets must have at least 8 rows and be a multiple of 4")
+    if [int(d) for d in buffer.shape] != [rows, block_shape[1]
+                                          ] or buffer.dtype != desc.dtype:
+        raise ValueError(
+            "buffer shape and dtype must match the row offsets and descriptor")
+    if desc.dtype.primitive_bitwidth > 32:
+        raise ValueError(
+            "TMA gather and scatter require an element width of at most 32 bits"
+        )
+    if block_shape[1] < 32 // desc.dtype.primitive_bitwidth * 8:
+        raise ValueError(
+            "descriptor block is too narrow for TMA gather or scatter")
+
+    y_offset = semantic.to_tensor(y_offset)
+    if y_offset.type.is_block() or not y_offset.dtype.is_int():
+        raise TypeError("y_offset must be a scalar integer")
+    y_offset = semantic.cast(y_offset, tl.int32)
+    x_offsets = semantic.cast(x_offsets, tl.int32)
+    handle = require_nv_mma_shared_layout(buffer, True, builder)
+    builder.utlx_match_tensor_desc_layout(
+        [desc.handle, handle, builder.get_int1(True)])
+    return handle, x_offsets.handle, y_offset.handle
+
+
+@tl.builtin
+def async_descriptor_gather(
+    desc: tl.tensor_descriptor_base,
+    result: tlx.buffered_tensor,
+    x_offsets: tl.tensor,
+    y_offset: tl.tensor,
+    barrier: tlx.mbarrier,
+    pred: tl.tensor = None,
+    multicast: bool = False,
+    _semantic=None,
+) -> None:
+    """Gather global rows into shared memory through a Blackwell TMA descriptor.
+
+    Expect the transfer bytes on ``barrier`` before the gather, then wait on
+    it before reading the result. ``y_offset`` selects the same column in
+    each row.
+    """
+    if not isinstance(barrier, tlx.mbarrier):
+        raise TypeError("barrier must be an mbarrier")
+    multicast = tl._unwrap_if_constexpr(multicast)
+    if not isinstance(multicast, bool):
+        raise TypeError("multicast must be a constexpr bool")
+    result_handle, x_handle, y_handle = _descriptor_row_operands(
+        desc, result, x_offsets, y_offset, _semantic)
+    pred = tl._unwrap_if_constexpr(pred)
+    pred = _semantic.to_tensor(True if pred is None else pred)
+    if pred.type.is_block():
+        raise TypeError("pred must be scalar")
+    pred = _semantic.cast(pred, tl.int1)
+    _semantic.builder.create_async_tma_gather(desc.handle, x_handle, y_handle,
+                                              barrier.handle, result_handle,
+                                              pred.handle, multicast)
 
 
 @tl.builtin
@@ -899,6 +1180,23 @@ def async_descriptor_prefetch_tensor(
 
 
 @tl.builtin
+def prefetch(pointer, level="L2", mask=None, tensormap=False, _semantic=None):
+    """Prefetch hint for a pointer tensor, or for a TMA descriptor object.
+
+    The fork lowers this to ``ttng.prefetch`` / ``ttng.prefetch_tensormap``,
+    neither of which stock Triton has. A prefetch only warms a cache, so here
+    it checks its arguments as the fork does and emits nothing: kernels that
+    use it compile and compute the same result, without the hint.
+    """
+    level = tl._unwrap_if_constexpr(level)
+    if tl._unwrap_if_constexpr(tensormap):
+        assert isinstance(pointer, tl.tensor_descriptor_base), \
+            "prefetch(tensormap=True) takes a tensor descriptor"
+        return
+    assert level in ("L1", "L2"), f"level must be 'L1' or 'L2', got '{level}'"
+
+
+@tl.builtin
 def async_descriptor_store(
     desc: tl.tensor_descriptor_base,
     source: tlx.buffered_tensor,
@@ -921,6 +1219,8 @@ def async_descriptor_store(
     assert len(offsets) == ndim
     source_handle = require_nv_mma_shared_layout(source, True,
                                                  _semantic.builder)
+    _semantic.builder.utlx_match_tensor_desc_layout(
+        [desc.handle, source_handle])
     offsets = _semantic._convert_to_ir_values(offsets, require_i64=False)
 
     if store_reduce == "":
@@ -943,6 +1243,24 @@ def async_descriptor_store(
 
 
 @tl.builtin
+def async_descriptor_scatter(
+    desc: tl.tensor_descriptor_base,
+    source: tlx.buffered_tensor,
+    x_offsets: tl.tensor,
+    y_offset: tl.tensor,
+    _semantic=None,
+) -> None:
+    """Scatter shared rows to global memory through a Blackwell TMA descriptor.
+
+    Wait with ``async_descriptor_store_wait`` before reusing the source.
+    """
+    source_handle, x_handle, y_handle = _descriptor_row_operands(
+        desc, source, x_offsets, y_offset, _semantic)
+    _semantic.builder.create_async_tma_scatter(desc.handle, x_handle, y_handle,
+                                               source_handle)
+
+
+@tl.builtin
 def async_descriptor_store_wait(
     pendings: tl.constexpr,
     read_only: tl.constexpr = True,
@@ -958,6 +1276,382 @@ def async_descriptor_store_wait(
     read_only = tl._unwrap_if_constexpr(read_only)
     # Use gluon: create_async_tma_store_wait(pendings, read_only)
     _semantic.builder.create_async_tma_store_wait(pendings, read_only)
+
+
+# ---------------------------------------------------------------------------
+# AMD TDM ops (CDNA5 Tensor Data Mover)
+# ---------------------------------------------------------------------------
+# TLX spellings of upstream Triton's Gluon cdna5.tdm builtins
+# (triton.experimental.gluon.language.amd.cdna5.tdm in triton-lang/triton).
+# Each lowers through a portable plugin op (utlx_async_tdm_*, see
+# ops/NewOps.cpp) that creates the amdg.* MLIR op by registered name, so the
+# same kernel source builds on a Triton whose AMD dialect is absent -- the
+# op then reports itself unavailable via checked_handle instead of failing
+# to build. Descriptors come from make_tensor_descriptor above; destinations
+# and sources are tlx.buffered_tensor shared-memory buffers, as with
+# async_descriptor_load/store.
+
+_TDM_CACHE_CODES = {
+    "": -1,
+    "none": 0,
+    ".ca": 1,
+    "ca": 1,
+    ".cg": 2,
+    "cg": 2,
+    ".wb": 3,
+    "wb": 3,
+    ".cs": 4,
+    "cs": 4,
+    ".wt": 5,
+    "wt": 5,
+    ".cv": 6,
+    "cv": 6,
+}
+_TDM_SCOPE_CODES = {"cta": 0, "gpu": 1, "sys": 2}
+_TDM_POLICY_CODES = {
+    "regular": 0,
+    "none": 1,
+    "high": 2,
+    "last_use": 3,
+}
+
+
+def _tdm_code(table, value, what):
+    value = tl._unwrap_if_constexpr(value)
+    if value is None:
+        return -1
+    if value not in table:
+        raise ValueError(
+            f"tdm {what} must be one of {sorted(table)}, got '{value}'")
+    return table[value]
+
+
+def _tdm_attr_handles(_semantic, cache_modifier, scope, cache_policy,
+                      with_cache):
+    """Encode TDM op attributes as trailing i32 constants for the plugin."""
+    builder = _semantic.builder
+    handles = []
+    if with_cache:
+        handles.append(
+            builder.get_int32(
+                _tdm_code(_TDM_CACHE_CODES, cache_modifier, "cache_modifier")))
+    handles.append(
+        builder.get_int32(_tdm_code(_TDM_SCOPE_CODES, scope, "scope")))
+    handles.append(
+        builder.get_int32(
+            _tdm_code(_TDM_POLICY_CODES, cache_policy, "cache_policy")))
+    return handles
+
+
+def _tdm_pred_handle(pred, _semantic):
+    """Coerce a TDM descriptor predicate to the i32 the op carries."""
+    pred = tl._unwrap_if_constexpr(pred)
+    if isinstance(pred, bool):
+        pred = int(pred)
+    pred = _semantic.to_tensor(pred)
+    if pred.type.is_int1():
+        pred = _semantic.cast(pred, tl.int32)
+    assert pred.type.is_int32(), (
+        f"Expected pred to be an int32 or int1 value, but got {pred.type}")
+    return pred.handle
+
+
+@tl.builtin
+def tdm_update_tensor_descriptor(
+    desc: tl.tensor_descriptor_base,
+    add_offsets=None,
+    set_bounds=None,
+    pred=None,
+    clamp_bounds=False,
+    _semantic=None,
+) -> tl.tensor_descriptor_base:
+    """Return a copy of a TDM descriptor with selected fields rewritten.
+
+    Mirrors upstream ``tdm.update_tensor_descriptor``: ``add_offsets`` moves
+    the tile position only (bounds are untouched), ``set_bounds`` rewrites
+    the bounds outright, ``pred`` replaces the predicate, and
+    ``clamp_bounds=True`` additionally shrinks the bounds by ``add_offsets``
+    so the descriptor carries the out-of-bounds extent of the moved tile.
+    """
+    if add_offsets is None and set_bounds is None and pred is None:
+        raise ValueError(
+            "tdm_update_tensor_descriptor requires at least one of "
+            "add_offsets, set_bounds, pred")
+    clamp_bounds = tl._unwrap_if_constexpr(clamp_bounds)
+    if clamp_bounds:
+        if add_offsets is None:
+            raise ValueError(
+                "tdm_update_tensor_descriptor: clamp_bounds requires "
+                "add_offsets")
+        if set_bounds is not None:
+            raise ValueError(
+                "tdm_update_tensor_descriptor: clamp_bounds and set_bounds "
+                "are mutually exclusive")
+    rank = len(desc.block_shape)
+
+    builder = _semantic.builder
+    args = [desc.handle]
+    add_handles = []
+    if add_offsets is not None:
+        if len(add_offsets) != rank:
+            raise ValueError(
+                f"add_offsets must have length {rank} (descriptor rank), "
+                f"got {len(add_offsets)}")
+        add_handles = _semantic._convert_to_ir_values(add_offsets,
+                                                      require_i64=False)
+    set_handles = []
+    if set_bounds is not None:
+        if len(set_bounds) != rank:
+            raise ValueError(
+                f"set_bounds must have length {rank} (descriptor rank), "
+                f"got {len(set_bounds)}")
+        set_handles = _semantic._convert_to_ir_values(set_bounds,
+                                                      require_i64=False)
+    args.append(builder.get_int32(len(add_handles)))
+    args.extend(add_handles)
+    args.append(builder.get_int32(len(set_handles)))
+    args.extend(set_handles)
+    if pred is not None:
+        args.append(builder.get_int32(1))
+        args.append(_tdm_pred_handle(pred, _semantic))
+    else:
+        args.append(builder.get_int32(0))
+    args.append(builder.get_int32(1 if clamp_bounds else 0))
+
+    handle = checked_handle(builder.utlx_update_tensor_descriptor(args),
+                            "tdm_update_tensor_descriptor")
+    if isinstance(desc, tl.tensor_descriptor):
+        return tl.tensor_descriptor(handle, list(desc.shape.values),
+                                    list(desc.strides.values), desc.block_type)
+    return tl.tensor_descriptor_base(handle, desc.block_type)
+
+
+@tl.builtin
+def tdm_async_load(
+    desc: tl.tensor_descriptor_base,
+    dest: tlx.buffered_tensor,
+    offsets=None,
+    pred=None,
+    mbarrier: Optional[tlx.mbarrier] = None,
+    warp_used_hint=None,
+    cache_modifier: str = "",
+    scope=None,
+    cache_policy=None,
+    *,
+    clamp_bounds: tl.constexpr = True,
+    _semantic=None,
+) -> tlx.async_token:
+    """Asynchronously copy a descriptor tile from global to shared memory.
+
+    TLX spelling of upstream ``tdm.async_load``. As upstream, the descriptor
+    is expected to be positioned already (see tdm_update_tensor_descriptor);
+    passing ``offsets`` (and optionally ``pred``) positions it immediately
+    before the copy as a convenience. By default, this also shrinks the bounds
+    by ``offsets``; set ``clamp_bounds=False`` to preserve the original bounds.
+    """
+    if offsets:
+        eff_pred = True if pred is None else pred
+        desc = tdm_update_tensor_descriptor(desc,
+                                            add_offsets=offsets,
+                                            pred=eff_pred,
+                                            clamp_bounds=clamp_bounds,
+                                            _semantic=_semantic)
+    elif pred is not None:
+        desc = tdm_update_tensor_descriptor(desc,
+                                            pred=pred,
+                                            _semantic=_semantic)
+
+    builder = _semantic.builder
+    args = [desc.handle, dest.handle]
+    if mbarrier is not None:
+        args.append(mbarrier.handle)
+    args.extend(
+        _tdm_attr_handles(_semantic,
+                          cache_modifier,
+                          scope,
+                          cache_policy,
+                          with_cache=True))
+    hint = tl._unwrap_if_constexpr(warp_used_hint)
+    args.append(builder.get_int32(-1 if hint is None else int(hint)))
+    token = builder.utlx_async_tdm_copy_global_to_local(args)
+    return tlx.async_token(checked_handle(token, "tdm_async_load"))
+
+
+@tl.builtin
+def tdm_async_load_fused(
+    members,
+    cache_modifier: str = "",
+    scope=None,
+    cache_policy=None,
+    _semantic=None,
+) -> tlx.async_token:
+    """Issue one fused TDM load for 2-4 (desc, dest, warp_used_hint) members.
+
+    TLX spelling of upstream ``tdm.async_load_fused``. Descriptors must
+    already encode their tile offsets, predicates and bounds.
+    """
+    members = tl._unwrap_if_constexpr(members)
+    if not 2 <= len(members) <= 4:
+        raise ValueError(
+            f"tdm_async_load_fused requires 2 to 4 members, got {len(members)}"
+        )
+    builder = _semantic.builder
+    args = [builder.get_int32(len(members))]
+    for desc, dest, hint in members:
+        args.append(desc.handle)
+    for desc, dest, hint in members:
+        args.append(dest.handle)
+    for desc, dest, hint in members:
+        hint = tl._unwrap_if_constexpr(hint)
+        if hint is None:
+            raise ValueError(
+                "tdm_async_load_fused members require a warp_used_hint")
+        args.append(builder.get_int32(int(hint)))
+    args.extend(
+        _tdm_attr_handles(_semantic,
+                          cache_modifier,
+                          scope,
+                          cache_policy,
+                          with_cache=True))
+    token = builder.utlx_async_tdm_fused_copy_global_to_local(args)
+    return tlx.async_token(checked_handle(token, "tdm_async_load_fused"))
+
+
+@tl.builtin
+def tdm_async_store(
+    desc: tl.tensor_descriptor_base,
+    src: tlx.buffered_tensor,
+    offsets=None,
+    mbarrier: Optional[tlx.mbarrier] = None,
+    cache_modifier: str = "",
+    scope=None,
+    cache_policy=None,
+    *,
+    clamp_bounds: tl.constexpr = True,
+    _semantic=None,
+) -> tlx.async_token:
+    """Asynchronously copy a shared-memory buffer to a descriptor tile.
+
+    TLX spelling of upstream ``tdm.async_store``; see tdm_async_load for how
+    ``offsets`` and ``clamp_bounds`` position the descriptor. Stores take no
+    ``pred``.
+    """
+    if offsets:
+        desc = tdm_update_tensor_descriptor(desc,
+                                            add_offsets=offsets,
+                                            clamp_bounds=clamp_bounds,
+                                            _semantic=_semantic)
+    builder = _semantic.builder
+    args = [desc.handle, src.handle]
+    if mbarrier is not None:
+        args.append(mbarrier.handle)
+    args.extend(
+        _tdm_attr_handles(_semantic,
+                          cache_modifier,
+                          scope,
+                          cache_policy,
+                          with_cache=True))
+    token = builder.utlx_async_tdm_copy_local_to_global(args)
+    return tlx.async_token(checked_handle(token, "tdm_async_store"))
+
+
+@tl.builtin
+def tdm_async_gather(
+    desc: tl.tensor_descriptor_base,
+    src_row_indices: tl.tensor,
+    dst: tlx.buffered_tensor,
+    mbarrier: Optional[tlx.mbarrier] = None,
+    scope=None,
+    cache_policy=None,
+    _semantic=None,
+) -> tlx.async_token:
+    """Gather non-contiguous global rows into shared memory via TDM.
+
+    TLX spelling of upstream ``tdm.async_gather`` (2D descriptors only; the
+    column offset and predicate ride on the descriptor).
+    """
+    assert len(desc.block_shape) == 2, (
+        f"TDM gather only supports 2D tensors, got {len(desc.block_shape)}D")
+    builder = _semantic.builder
+    args = [desc.handle, src_row_indices.handle, dst.handle]
+    if mbarrier is not None:
+        args.append(mbarrier.handle)
+    args.extend(
+        _tdm_attr_handles(_semantic, "", scope, cache_policy,
+                          with_cache=False))
+    token = builder.utlx_async_tdm_gather(args)
+    return tlx.async_token(checked_handle(token, "tdm_async_gather"))
+
+
+@tl.builtin
+def tdm_async_scatter(
+    desc: tl.tensor_descriptor_base,
+    dst_row_indices: tl.tensor,
+    src: tlx.buffered_tensor,
+    mbarrier: Optional[tlx.mbarrier] = None,
+    scope=None,
+    cache_policy=None,
+    _semantic=None,
+) -> tlx.async_token:
+    """Scatter shared memory to non-contiguous global rows via TDM.
+
+    TLX spelling of upstream ``tdm.async_scatter`` (2D descriptors only; the
+    column offset rides on the descriptor).
+    """
+    assert len(desc.block_shape) == 2, (
+        f"TDM scatter only supports 2D tensors, got {len(desc.block_shape)}D")
+    builder = _semantic.builder
+    args = [desc.handle, dst_row_indices.handle, src.handle]
+    if mbarrier is not None:
+        args.append(mbarrier.handle)
+    args.extend(
+        _tdm_attr_handles(_semantic, "", scope, cache_policy,
+                          with_cache=False))
+    token = builder.utlx_async_tdm_scatter(args)
+    return tlx.async_token(checked_handle(token, "tdm_async_scatter"))
+
+
+@tl.builtin
+def tdm_prefetch(
+    desc: tl.tensor_descriptor_base,
+    offsets: list,
+    pred=True,
+    speculative=False,
+    _semantic=None,
+) -> None:
+    """Prefetch a descriptor tile from global memory into L2.
+
+    TLX spelling of upstream ``tdm.prefetch``.
+    """
+    builder = _semantic.builder
+    offset_handles = _semantic._convert_to_ir_values(offsets,
+                                                     require_i64=False)
+    pred_handle = _semantic.to_tensor(pred).handle
+    speculative = tl._unwrap_if_constexpr(speculative)
+    builder.utlx_tdm_prefetch(
+        [desc.handle] + offset_handles +
+        [pred_handle, builder.get_int32(1 if speculative else 0)])
+
+
+@tl.builtin
+def tdm_async_wait(
+    num_outstanding: tl.constexpr = 0,
+    tokens=None,
+    _semantic=None,
+) -> tlx.async_token:
+    """Wait until at most ``num_outstanding`` TDM copies are outstanding.
+
+    TLX spelling of upstream ``tdm.async_wait``.
+    """
+    num_outstanding = tl._unwrap_if_constexpr(num_outstanding)
+    if tokens is None:
+        tokens = []
+    handles = [
+        t.handle for t in tokens if t is not None and t.handle is not None
+    ]
+    args = [_semantic.builder.get_int32(int(num_outstanding))] + handles
+    token = _semantic.builder.utlx_async_tdm_wait(args)
+    return tlx.async_token(checked_handle(token, "tdm_async_wait"))
 
 
 # Monkey-patch __getitem__ for indexing support

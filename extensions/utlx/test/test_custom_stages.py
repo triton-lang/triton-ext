@@ -28,11 +28,18 @@ def test_inspect_stages_hook_returns_key_hash():
 
 
 def test_inspect_stages_hook_key_is_file_content():
-    """Key should be the source code of custom_stages.py."""
+    """Key should be the source code of custom_stages.py plus libutlx.so's digest.
+
+    The native plugin lowers ops after TTIR, so a rebuilt libutlx.so must
+    change the key even when TTIR and these stages do not.
+    """
+    import hashlib
     import pathlib
     key, _ = custom_stages.inspect_stages_hook()
-    expected = pathlib.Path(custom_stages.__file__).read_text()
-    assert key == expected
+    here = pathlib.Path(custom_stages.__file__)
+    digest = hashlib.sha256(
+        (here.parent / "libutlx.so").read_bytes()).hexdigest()
+    assert key == here.read_text() + "\nlibutlx.so sha256 " + digest
 
 
 def test_inspect_stages_hook_hash_deterministic():

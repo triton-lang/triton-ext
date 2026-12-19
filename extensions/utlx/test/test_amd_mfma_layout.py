@@ -197,11 +197,11 @@ def test_zeros_with_layout():
 
 
 def test_swizzled_layout_is_a_shared_encoding():
-    """swizzled_layout is the TLX spelling of swizzled_shared_layout_encoding."""
+    """swizzled_layout takes CuTe Swizzle<B, M, S> bit counts plus an order."""
 
     @triton.jit
     def _k(Y, M: tl.constexpr, N: tl.constexpr):
-        layout: tl.constexpr = tlx.swizzled_layout(1, 1, 1, order=[1, 0])
+        layout: tl.constexpr = tlx.swizzled_layout(1, 1, 4, order=[1, 0])
         buf = tlx.local_alloc((M, N), tl.float32, 1, layout=layout)
         v = tl.zeros((M, N), tl.float32)
         tlx.local_store(tlx.local_view(buf, 0), v)
@@ -210,6 +210,24 @@ def test_swizzled_layout_is_a_shared_encoding():
 
     M = N = 32
     y = torch.full((M, N), 3.0, device=DEVICE, dtype=torch.float32)
+    _k[(1, )](y, M, N, num_warps=4)
+    torch.testing.assert_close(y, torch.zeros_like(y), atol=0, rtol=0)
+
+
+def test_swizzled_layout_positional_bits():
+    """The three-positional CuTe form Meta's TLX templates use (no order)."""
+
+    @triton.jit
+    def _k(Y, M: tl.constexpr, N: tl.constexpr):
+        layout: tl.constexpr = tlx.swizzled_layout(4, 3, 5)
+        buf = tlx.local_alloc((M, N), tl.float16, 2, layout=layout)
+        v = tl.zeros((M, N), tl.float16)
+        tlx.local_store(tlx.local_view(buf, 1), v)
+        offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
+        tl.store(Y + offs, tlx.local_load(tlx.local_view(buf, 1)))
+
+    M, N = 32, 256
+    y = torch.full((M, N), 3.0, device=DEVICE, dtype=torch.float16)
     _k[(1, )](y, M, N, num_warps=4)
     torch.testing.assert_close(y, torch.zeros_like(y), atol=0, rtol=0)
 
@@ -226,7 +244,7 @@ def test_swizzled_layout_is_a_shared_encoding():
 
 @triton.jit
 def _async_load_token(X, Y, M: tl.constexpr, N: tl.constexpr):
-    layout: tl.constexpr = tlx.swizzled_layout(1, 1, 1, order=[1, 0])
+    layout: tl.constexpr = tlx.swizzled_layout(1, 1, 4, order=[1, 0])
     buf = tlx.local_alloc((M, N), tl.float32, 1, layout=layout)
     offs = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
     token = tlx.async_load(X + offs, tlx.local_view(buf, 0))
@@ -271,3 +289,32 @@ def test_buffer_load_store():
     y = torch.empty_like(x)
     _buffer_roundtrip[(1, )](x, y, N, num_warps=4)
     torch.testing.assert_close(y, x * 2.0, atol=0, rtol=0)
+
+
+# ---------------------------------------------------------------------------
+# Module-level layout globals
+#
+# Kernels keep tlx.layout values in plain module globals. Triton rejects a
+# non-constexpr global unless its type's __module__ starts with
+# "triton.language", which fbtriton's layout classes satisfy by definition.
+# ---------------------------------------------------------------------------
+
+# [128, 4] slice, one 4-element row per lane; the two extra thread bits
+# broadcast over the 512-thread (8 x 64) workgroup.
+_ROW_PER_LANE_LAYOUT = tlx.layout(shape=((128, 4), (4, )),
+                                  stride=((4, 0), (1, )))
+
+
+@triton.jit
+def _layout_global_copy(X, Y):
+    offs = tlx.require_layout(
+        tl.arange(0, 128)[:, None] * 4 + tl.arange(0, 4)[None, :],
+        _ROW_PER_LANE_LAYOUT)
+    tl.store(Y + offs, tl.load(X + offs) + 1.0)
+
+
+def test_layout_module_global():
+    x = torch.randn(512, device=DEVICE, dtype=torch.float32)
+    y = torch.empty_like(x)
+    _layout_global_copy[(1, )](x, y, num_warps=8)
+    torch.testing.assert_close(y, x + 1.0, atol=0, rtol=0)

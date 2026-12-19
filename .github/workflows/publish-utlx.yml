@@ -2,10 +2,10 @@ name: Publish triton-utlx
 # Builds extensions/utlx into the `triton-utlx` wheel and publishes it to PyPI.
 #
 # libutlx.so is compiled against Triton's C++ headers and links against
-# libtriton.so, but the PyPI Triton wheels ship no headers. So this builds the
-# Triton release that extensions/utlx/pyproject.toml pins (`triton~=X.Y.Z`)
-# from source with TRITON_EXT_ENABLED=1, installs its headers into the source
-# tree, and builds the plugin against that. The result runs against the
+# libtriton.so, but PyPI Triton wheels before 3.9 ship no headers. So this
+# builds the Triton release that extensions/utlx/pyproject.toml pins
+# (`triton~=X.Y.Z`) from source with TRITON_EXT_ENABLED=1, with its headers in
+# the source tree, and builds the plugin against that. The result runs against the
 # stock PyPI Triton of that release, which exports every symbol it needs; the
 # smoke test below checks exactly that.
 #
@@ -20,11 +20,16 @@ name: Publish triton-utlx
 # `pypi` (and the same on test.pypi.org with environment `testpypi`).
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'extensions/utlx/**'
+      - '.github/workflows/**'
   workflow_dispatch:
     inputs:
       version:
         description: >-
-          Version to publish, e.g. 3.8.0.post3. Must be the pinned Triton
+          Version to publish, e.g. 3.9.0.post1. Must be the pinned Triton
           release or a .postN of it; PyPI never accepts a version twice.
         type: string
         required: true
@@ -34,18 +39,27 @@ on:
         options: [none, testpypi, pypi]
         default: none
 
+# Hold the lock from version selection through upload, including manual PyPI runs.
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.publish_to == 'pypi') && 'publish-triton-utlx-pypi' || format('publish-triton-utlx-{0}', github.run_id) }}
+  queue: max
+
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build triton-utlx ${{ inputs.version }}
+    name: Build triton-utlx ${{ inputs.version || '(automatic version)' }}
+    if: github.event_name == 'workflow_dispatch' || vars.UTLX_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-22.04
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 300
     defaults: {run: {shell: bash}}
     env:
       VERSION: ${{ inputs.version }}
+      PUBLISH_TO: ${{ github.event_name == 'push' && 'pypi' || inputs.publish_to }}
+    outputs:
+      publish_to: ${{ steps.versions.outputs.publish_to }}
 
     steps:
       - name: Checkout triton-ext
@@ -56,19 +70,19 @@ jobs:
         run: |
           PYPROJECT=extensions/utlx/pyproject.toml
           TRITON_VERSION=$(sed -nE 's/.*"triton~=([0-9.]+)".*/\1/p' "$PYPROJECT")
-          if [ -z "$TRITON_VERSION" ]; then
-            echo "::error::no \"triton~=X.Y.Z\" dependency in $PYPROJECT"
+          if [[ ! "$TRITON_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected one \"triton~=X.Y.Z\" dependency in $PYPROJECT"
             exit 1
           fi
-          # The wheel's triton~= pin only stays truthful if the version tracks
-          # the Triton release it was built against.
-          case "$VERSION" in
-            "$TRITON_VERSION" | "$TRITON_VERSION".post[0-9]*) ;;
-            *)
-              echo "::error::version $VERSION must be $TRITON_VERSION or $TRITON_VERSION.postN"
-              exit 1
-              ;;
-          esac
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            VERSION=$(/opt/python/cp311-cp311/bin/python extensions/utlx/scripts/next_pypi_version.py triton-utlx "$TRITON_VERSION")
+          fi
+          # Validate before writing VERSION to GITHUB_ENV and using it in sed.
+          if [[ "$VERSION" != "$TRITON_VERSION" &&
+                ( "$VERSION" != "$TRITON_VERSION".post* || ! ${VERSION#"$TRITON_VERSION".post} =~ ^[0-9]+$ ) ]]; then
+            echo "::error::version must be $TRITON_VERSION or $TRITON_VERSION.postN"
+            exit 1
+          fi
           # PYPI_README.md becomes the PyPI project description; keep its
           # heading from advertising a Triton line the wheel was not built for.
           README=extensions/utlx/PYPI_README.md
@@ -78,6 +92,8 @@ jobs:
             exit 1
           fi
           echo "triton_version=$TRITON_VERSION" >> "$GITHUB_OUTPUT"
+          echo "publish_to=$PUBLISH_TO" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Building triton-utlx $VERSION against Triton v$TRITON_VERSION"
           # Pin Triton's download cache (LLVM lives under it) to a known path.
           echo "TRITON_HOME=$GITHUB_WORKSPACE/.triton-home" >> "$GITHUB_ENV"
@@ -96,25 +112,36 @@ jobs:
 
       - name: Build Triton with extension headers
         # Setup downloads the LLVM build Triton pins (the almalinux one, given
-        # this image's glibc) into $TRITON_HOME/.triton/llvm. Setup does not
-        # install the headers, so install CMake's `headers` component and move
-        # it into the package dir, where triton-ext's CMake looks for them. The
-        # component copies python/ to include/python, so installing straight
-        # into python/triton would recurse into its own output.
+        # this image's glibc) into $TRITON_HOME/.triton/llvm. From 3.9, with
+        # TRITON_EXT_ENABLED, setup installs the headers into the package dir,
+        # where triton-ext's CMake looks for them (its wheel_headers
+        # component). Earlier setups do not, so install CMake's `headers`
+        # component and move it there instead. That component copies python/
+        # to include/python, so installing straight into python/triton would
+        # recurse into its own output.
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r triton/python/requirements.txt
           cd triton
           TRITON_EXT_ENABLED=1 MAX_JOBS=$(nproc) \
             python -m pip install -e . --no-build-isolation -v
-          cmake --install build/cmake.* --component headers --prefix /tmp/triton-headers > /dev/null
-          mv /tmp/triton-headers/include python/triton/include
+          if [ ! -d python/triton/include/triton ]; then
+            cmake --install build/cmake.* --component headers --prefix /tmp/triton-headers > /dev/null
+            mv /tmp/triton-headers/include python/triton/include
+          fi
           test -d python/triton/include/triton
 
       - name: Build the wheel
+        # With clang, as PyPI Triton and its LLVM are built. MLIR keys the
+        # TypeID of a template trait (Elementwise, IsTerminator, ...) by its
+        # compiler-spelled type name, which GCC and clang spell differently. A
+        # GCC-built plugin then disagrees with the PyPI libtriton about every
+        # such trait, e.g. op->hasTrait<OpTrait::Elementwise>() is false.
         run: |
+          dnf install -y clang
           python -m pip install "scikit-build-core>=0.10" "cmake>=3.20" ninja wheel
           sed -i -E "s/^version = \".*\"/version = \"$VERSION\"/" extensions/utlx/pyproject.toml
+          CC=clang CXX=clang++ \
           LLVM_INSTALL_DIR="$TRITON_HOME/.triton/llvm/llvm-almalinux-x64" \
           TRITON_WHEEL_DIR="$PWD/triton/python/triton" \
             python -m pip wheel ./extensions/utlx --no-build-isolation --no-deps -v -w dist
@@ -180,13 +207,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish to ${{ inputs.publish_to }}
+    name: Publish to ${{ needs.build.outputs.publish_to }}
     needs: build
-    if: inputs.publish_to != 'none'
+    if: needs.build.outputs.publish_to == 'pypi' || needs.build.outputs.publish_to == 'testpypi'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ inputs.publish_to }}
-      url: ${{ inputs.publish_to == 'pypi' && 'https://pypi.org/p/triton-utlx' || 'https://test.pypi.org/p/triton-utlx' }}
+      name: ${{ needs.build.outputs.publish_to }}
+      url: ${{ needs.build.outputs.publish_to == 'pypi' && 'https://pypi.org/p/triton-utlx' || 'https://test.pypi.org/p/triton-utlx' }}
     permissions:
       id-token: write  # PyPI Trusted Publishing (OIDC)
     steps:
@@ -200,4 +227,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
-          repository-url: ${{ inputs.publish_to == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          repository-url: ${{ needs.build.outputs.publish_to == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}

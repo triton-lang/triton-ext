@@ -22,10 +22,10 @@ namespace tlx {
 //-- RequireLayoutOp --
 
 OpFoldResult RequireLayoutOp::fold(FoldAdaptor adaptor) {
-  if (getType() == getSrc().getType()) {
-    // no-op
+  // A pinned require marks the value for uTLX's reduction-order passes even
+  // when its source already has the layout.
+  if (getType() == getSrc().getType() && !(*this)->hasAttr("utlx.pinned"))
     return getSrc();
-  }
   return {};
 }
 
@@ -192,6 +192,35 @@ LogicalResult SetBufferOverlapOp::verify() {
     }
   }
 
+  return success();
+}
+
+//-- WarpBarrierArriveOp --
+
+LogicalResult WarpBarrierArriveOp::verify() {
+  auto allocTy = getAlloc().getType();
+  if (allocTy.getRank() != 1 || allocTy.getShape()[0] != 1 ||
+      !allocTy.getElementType().isInteger(64))
+    return emitOpError("expects a single 64-bit mbarrier, got ") << allocTy;
+  if (getCount() < 1)
+    return emitOpError("count must be greater than or equal to 1");
+  return success();
+}
+
+LogicalResult WaveVoteOp::canonicalize(WaveVoteOp op,
+                                       PatternRewriter &rewriter) {
+  auto cvt = op.getPred().getDefiningOp<gpu::ConvertLayoutOp>();
+  if (!cvt)
+    return failure();
+  rewriter.modifyOpInPlace(op,
+                           [&] { op.getPredMutable().assign(cvt.getSrc()); });
+  return success();
+}
+
+LogicalResult WaveVoteOp::verify() {
+  if (getKind() != "any" && getKind() != "all")
+    return emitOpError("kind must be \"any\" or \"all\", got \"")
+           << getKind() << "\"";
   return success();
 }
 

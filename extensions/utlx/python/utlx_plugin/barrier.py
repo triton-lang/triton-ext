@@ -7,17 +7,34 @@ These ops call plugin custom ops registered by uTLXPlugin.cpp:
   - utlx_barrier_expect(mbarrier, expectBytes, pred)
   - utlx_named_barrier_wait(barrier, numThreads)
   - utlx_named_barrier_arrive(barrier, numThreads)
+  - utlx_workgroup_barrier()
 """
 
 import triton.language.core as tl
 
 from . import types as tlx
+from .mem_ops import _detect_amd
 from .utility import is_hip
 
 
 @tl.builtin
 def cluster_barrier(_semantic=None):
     _semantic.builder.create_cluster_barrier()
+
+
+@tl.builtin
+def workgroup_barrier(_semantic=None):
+    """AMD workgroup barrier that fences shared memory only.
+
+    It does not wait for outstanding global loads (on gfx1250
+    ``tl.debug_barrier()`` does), and scheduling barriers keep other
+    instructions from moving across it. Every thread in the workgroup must
+    reach it. It does not wait for outstanding TDM copies; use
+    ``tdm_async_wait`` for those.
+    """
+    if not _detect_amd(_semantic.builder):
+        raise ValueError("workgroup_barrier requires an AMD target")
+    _semantic.builder.utlx_workgroup_barrier([])
 
 
 @tl.builtin
@@ -124,13 +141,24 @@ def barrier_arrive(
     assert arrive_count_val == 1 or not is_hip(
     ), "AMD backend currently only supports arrive_count == 1"
 
+    # Capture is_warp_barrier before remote_view, which doesn't preserve it.
+    is_warp_bar = getattr(bar, "is_warp_barrier", False)
+
     if remote_cta_rank is not None:
         from .mem_ops import remote_view
         bar = remote_view(bar, remote_cta_rank, _semantic=_semantic)
 
     arrive_count_ir = _semantic.builder.get_int32(int(arrive_count_val))
 
-    _semantic.builder.utlx_barrier_arrive([bar.handle, arrive_count_ir])
+    if is_warp_bar and not is_hip():
+        # A warp barrier expects an arrival from every thread (see
+        # alloc_warp_barrier), so every thread arrives, as fbtriton's
+        # perThread arrive does. utlx_barrier_arrive would sync and arrive
+        # once, from thread 0, and the barrier would never complete a phase.
+        _semantic.builder.utlx_warp_barrier_arrive(
+            [bar.handle, arrive_count_ir])
+    else:
+        _semantic.builder.utlx_barrier_arrive([bar.handle, arrive_count_ir])
 
 
 @tl.builtin

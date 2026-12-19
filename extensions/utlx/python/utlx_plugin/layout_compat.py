@@ -126,6 +126,204 @@ def make_nv_mma_shared_encoding_attr(self, shape, order, elemType,
                                         len(shape))
 
 
+def _next_pow2(x):
+    """llvm::NextPowerOf2: the smallest power of two strictly above ``x``."""
+    return 1 << int(x).bit_length()
+
+
+def _is_pow2(x):
+    return x > 0 and (x & (x - 1)) == 0
+
+
+def _prod(values):
+    result = 1
+    for v in values:
+        result *= v
+    return result
+
+
+def _out_sizes(bases, rank):
+    """Out-dim sizes a LinearLayout infers from its bases."""
+    sizes = [1] * rank
+    for basis in bases:
+        for d, v in enumerate(basis):
+            sizes[d] = max(sizes[d], _next_pow2(v))
+    return sizes
+
+
+def _grow_to(bases, dims, shape):
+    """ensureLayoutNotSmallerThan for an offset-only layout.
+
+    ``dims`` is the layout's out-dim order, which decides which dimension's
+    extra offset bits come first.
+    """
+    rank = len(shape)
+    for d in dims:
+        size = _out_sizes(bases, rank)[d]
+        target = shape[d] if _is_pow2(shape[d]) else _next_pow2(shape[d])
+        while size < target:
+            basis = [0] * rank
+            basis[d] = size
+            bases.append(basis)
+            size *= 2
+    return bases
+
+
+def _shrink_to(bases, dims, shape):
+    """ensureLayoutNotLargerThan for an offset-only layout.
+
+    Offsets past ``shape`` along a dim broadcast instead: its largest
+    components are zeroed, one power of two at a time, until it fits.
+    """
+    for d in dims:
+        span = _out_sizes(bases, len(shape))[d]
+        for value in sorted({b[d] for b in bases if b[d]}, reverse=True):
+            if span <= shape[d]:
+                break
+            for basis in bases:
+                if basis[d] == value:
+                    basis[d] = 0
+            span //= 2
+    return bases
+
+
+def _fit_to(bases, dims, shape):
+    """combineCtaCgaWithShape for one CTA: grow, then clamp, to ``shape``."""
+    return _shrink_to(_grow_to(bases, dims, shape), dims, shape)
+
+
+def _unpermute_bases(bases, axes):
+    """Write physical coordinates back into their named tensor axes."""
+    out = []
+    for basis in bases:
+        new = [0] * len(axes)
+        for axis, value in zip(axes, basis):
+            new[axis] = value
+        out.append(new)
+    return out
+
+
+def _reshape(bases, src_shape, dst_shape):
+    """reshapeLayout: reinterpret row-major coordinates in a new shape."""
+    out = []
+    for basis in bases:
+        flat = 0
+        for d, v in enumerate(basis):
+            flat = flat * src_shape[d] + v
+        new = [0] * len(dst_shape)
+        for d in reversed(range(len(dst_shape))):
+            new[d] = flat % dst_shape[d]
+            flat //= dst_shape[d]
+        out.append(new)
+    return out
+
+
+def _nvmma_tiled_offset_bases(shape, elem_bitwidth, swizzle_byte_width,
+                              transposed, fp4_padded):
+    """``offset`` bases of an NVMMA layout over ``shape``, TMA tiled mode.
+
+    A port of ``nvmmaSharedToLinearLayout(shape, atom, TMAMode::Tiled)``
+    (LinearLayoutConversions.cpp) for the single-CTA layouts uTLX emits, so
+    shape is shapePerCTA and there are no block bases.
+
+    Upstream does expose this conversion, as ``GluonOpBuilder.to_linear_layout``,
+    but its result goes through ``layoutToGluon``, which caches the Gluon layout
+    classes in a C++ static it never releases. They keep ``ir.builder`` and
+    ``GluonOpBuilder`` alive past interpreter shutdown, and nanobind reports
+    them, every builder method and four ``ir.attribute`` default arguments as
+    leaked when the process exits.
+    """
+    rank = len(shape)
+    if not all(_is_pow2(d) for d in shape):
+        raise ValueError(
+            f"tile_to_shape needs a power-of-two tile shape, got {shape}")
+
+    # getTMABlockShape, tiled mode, packedSize=true.
+    tma = list(shape)
+    contig = 0 if transposed else rank - 1
+    if fp4_padded:
+        tma[contig] *= 2
+    tma = [min(d, 256) for d in tma]
+    if swizzle_byte_width:
+        contig_size = 8 * swizzle_byte_width // elem_bitwidth
+        if tma[contig] < contig_size:
+            raise ValueError(
+                f"tile shape {shape} is too small along dim {contig} for a "
+                f"{swizzle_byte_width}B swizzled NVMMA layout: need at least "
+                f"{contig_size} elements")
+        tma[contig] = contig_size
+    if fp4_padded:
+        tma[contig] //= 2
+    # Keep one order for both the TMA box and its repetitions. The
+    # transposed layout moves dim0 to the innermost position without changing
+    # the relative order of the other axes.
+    axes = [*range(1, rank), 0] if transposed else list(range(rank))
+    physical_shape = [tma[d] for d in axes]
+
+    if swizzle_byte_width == 0:
+        inner_first = list(reversed(axes))
+        bases = _grow_to([], inner_first, tma)
+        return _fit_to(bases, axes if transposed else inner_first, shape)
+
+    # getCoreMatrixLinearLayout: one 8-row core matrix, swizzled per row.
+    vec = 128 // elem_bitwidth
+    per_phase = 128 // swizzle_byte_width
+    max_phase = swizzle_byte_width // 16
+    tile_cols = 8 * max(16, swizzle_byte_width) // elem_bitwidth
+    core = []
+    col = 1
+    while col < tile_cols:
+        core.append([0, col // 16 * 8 + col % 8 if fp4_padded else col])
+        col *= 2
+    row = 1
+    while row < 8:
+        swizzle = vec * ((row // per_phase) % max_phase)
+        if fp4_padded:
+            swizzle = swizzle // 16 * 8 + swizzle % 8
+        core.append([row, swizzle])
+        row *= 2
+
+    # Flatten only the physical outer dimensions. Swizzle bits correspond to
+    # the innermost dimension, regardless of its logical axis number.
+    cols = physical_shape[-1]
+    collapsed = [_prod(physical_shape[:-1]), cols]
+    core_rows, core_cols = _out_sizes(core, 2)
+    packing = 2 if fp4_padded else 1
+    if cols * packing < core_cols or collapsed[0] < core_rows:
+        raise ValueError(f"tile shape {shape} is smaller than one {core_rows}x"
+                         f"{core_cols // packing} NVMMA core matrix")
+    bases = _grow_to(core, [0, 1], collapsed)
+    sizes = _out_sizes(bases, 2)
+    if sizes[0] * sizes[1] != _prod(physical_shape):
+        raise ValueError(f"cannot tile an NVMMA layout over shape {shape}")
+    bases = _reshape(bases, sizes, physical_shape)
+    return _fit_to(_unpermute_bases(bases, axes), axes, shape)
+
+
+def make_nv_mma_tiled_shared_linear_encoding_attr(self, atomShape, order,
+                                                  elemType, numCTAsPerCGA,
+                                                  numCTASplit, numCTAOrder,
+                                                  fp4Padded, swizzled,
+                                                  tileShape, alignment):
+    """An NVMMA atom tiled out to ``tileShape``, as a #ttg.shared_linear.
+
+    The fork converts the atom with ``nvmmaSharedToLinearLayout(...,
+    TMAMode::Tiled)``; ``_nvmma_tiled_offset_bases`` does the same here, and the
+    bases are wrapped with the requested alignment instead of the atom's own.
+    """
+    _cga_bases(numCTAsPerCGA, numCTASplit, numCTAOrder)
+    elem_bitwidth = _elem_bitwidth(elemType)
+    swizzle_byte_width, transposed = _nvmma_swizzle(atomShape, order,
+                                                    elem_bitwidth,
+                                                    bool(fp4Padded))
+    if not swizzled:
+        swizzle_byte_width = 0
+    bases = _nvmma_tiled_offset_bases([int(d) for d in tileShape],
+                                      elem_bitwidth, swizzle_byte_width,
+                                      transposed, bool(fp4Padded))
+    return self.get_shared_linear_layout(bases, [], int(alignment))
+
+
 def make_tensor_memory_encoding_attr(self, blockM, blockN, colStride,
                                      CTASplitM, CTASplitN):
     cga_bases = _cga_bases([CTASplitM, CTASplitN])
@@ -153,6 +351,11 @@ def make_linear_encoding_attr(self, reg_bases, lane_bases, warp_bases, shape):
                                               [int(d) for d in shape])
 
 
+def make_slice_encoding_attr(self, dim, parent):
+    """The fork's slice-layout factory: upstream spells it get_slice_layout."""
+    return self.get_slice_layout(int(dim), parent)
+
+
 #: Installed onto TLXOpBuilder. The remaining fork factories
 #: (make_dot_operand_encoding_attr, make_nv_mma_encoding_attr,
 #: make_dummy_register_layout_attr, make_dummy_tmem_layout_attr) are TLX-dialect
@@ -162,8 +365,11 @@ def make_linear_encoding_attr(self, reg_bases, lane_bases, warp_bases, shape):
 FACTORIES = {
     "make_swizzled_shared_encoding_attr": make_swizzled_shared_encoding_attr,
     "make_nv_mma_shared_encoding_attr": make_nv_mma_shared_encoding_attr,
+    "make_nv_mma_tiled_shared_linear_encoding_attr":
+    make_nv_mma_tiled_shared_linear_encoding_attr,
     "make_tensor_memory_encoding_attr": make_tensor_memory_encoding_attr,
     "make_tensor_memory_scales_encoding_attr":
     make_tensor_memory_scales_encoding_attr,
     "make_linear_encoding_attr": make_linear_encoding_attr,
+    "make_slice_encoding_attr": make_slice_encoding_attr,
 }

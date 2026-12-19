@@ -6,11 +6,16 @@
 /// is printed and the call is a no-op.
 
 #include "ops/NewOps.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Parser/Parser.h"
+#include "passes/Passes.h"
 #include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -212,22 +217,39 @@ void utlx::createAsyncTMAPrefetch(TritonOpBuilder &self,
                   "ttng.async_tma_prefetch", {}, allOperands);
 }
 
+/// utlx_match_tensor_desc_layout(desc, sharedView)
+/// Give a kernel-argument descriptor the NVMMA layout of the shared view a
+/// TMA copy is about to go through, so the copy verifies against it; see
+/// utlx::matchTensorDescToSharedLayout.
+static std::optional<int64_t> extractConstInt(mlir::Value v);
+
+void utlx::createMatchTensorDescLayout(TritonOpBuilder &self,
+                                       std::vector<mlir::Value> &operands) {
+  if (operands.size() < 3)
+    return;
+  auto viewType = mlir::dyn_cast<ttg::MemDescType>(operands[2].getType());
+  if (!viewType)
+    return;
+  bool allowDeviceRowDesc =
+      operands.size() > 3 && extractConstInt(operands[3]).value_or(0);
+  utlx::matchTensorDescToSharedLayout(operands[1], viewType.getEncoding(),
+                                      allowDeviceRowDesc);
+}
+
 /// utlx_named_barrier_arrive(bar, numThreads)
 void utlx::createNamedBarrierArrive(TritonOpBuilder &self,
                                     std::vector<mlir::Value> &operands) {
-  if (operands.size() < 2)
+  if (operands.size() < 3)
     return;
-  createRuntimeOp(self.getBuilder(), self.getLastLoc(),
-                  "ttng.named_barrier_arrive", {}, {operands[0], operands[1]});
+  self.create<tlx::NamedBarrierArriveOp>(operands[1], operands[2]);
 }
 
 /// utlx_named_barrier_wait(bar, numThreads)
 void utlx::createNamedBarrierWait(TritonOpBuilder &self,
                                   std::vector<mlir::Value> &operands) {
-  if (operands.size() < 2)
+  if (operands.size() < 3)
     return;
-  createRuntimeOp(self.getBuilder(), self.getLastLoc(),
-                  "ttng.named_barrier_wait", {}, {operands[0], operands[1]});
+  self.create<tlx::NamedBarrierWaitOp>(operands[1], operands[2]);
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +266,177 @@ void utlx::createReadBarrierPhase(TritonOpBuilder &self,
                              "amdg.read_barrier_phase", {i32Ty}, {operands[1]});
   if (op && op->getNumResults() > 0)
     operands[0] = op->getResult(0);
+}
+
+/// rocdl.sched.barrier with an empty mask: nothing is scheduled across it.
+static void createSchedBarrierNone(mlir::OpBuilder &builder,
+                                   mlir::Location loc) {
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  if (auto mask = mlir::parseAttribute("#rocdl<sched_group_mask none>",
+                                       builder.getContext()))
+    attrs.push_back(builder.getNamedAttr("mask", mask));
+  createRuntimeOp(builder, loc, "rocdl.sched.barrier", {}, {}, attrs);
+}
+
+/// utlx_workgroup_barrier(): TLX's workgroup_barrier. The local barrier orders
+/// shared memory; the scheduling barriers keep the scheduler from moving other
+/// instructions across it.
+void utlx::createWorkgroupBarrier(TritonOpBuilder &self,
+                                  std::vector<mlir::Value> &) {
+  auto &builder = self.getBuilder();
+  auto loc = self.getLastLoc();
+  createSchedBarrierNone(builder, loc);
+  self.create<ttg::BarrierOp>(ttg::AddrSpace::Local);
+  createSchedBarrierNone(builder, loc);
+}
+
+/// The amdg buffer ops take their optional operands as AttrSizedOperandSegments
+/// and a trusted `contiguity` vector-width attribute. `segments` gives each
+/// operand group's size in declaration order; `args` holds the present
+/// operands in that order.
+///
+/// Stock TritonAMDGPUCanonicalizePointers cannot rewrite these ops; the
+/// utlx-hide-buffer-op-bases / utlx-restore-buffer-op-bases passes around it
+/// take care of that.
+static mlir::Operation *
+createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
+               mlir::TypeRange resultTypes, mlir::ValueRange args,
+               llvm::ArrayRef<int32_t> segments, mlir::Value contiguityVal,
+               mlir::Attribute cachePolicy = {}) {
+  auto contiguity = extractConstInt(contiguityVal);
+  if (!contiguity || *contiguity < 1)
+    return nullptr;
+  // The register group the caller promised, before the transaction cap below:
+  // a cached store checks its layout against the whole group.
+  int64_t group = *contiguity;
+  // A buffer access moves at most 128 bits; a wider vector cannot be selected
+  // (as in ConvertToBufferOps, which takes min(128 / bits, contiguity)).
+  for (mlir::Value arg : args)
+    if (auto ptrTy = mlir::dyn_cast<mlir::triton::PointerType>(arg.getType())) {
+      mlir::Type elementTy = ptrTy.getPointeeType();
+      if (elementTy.isIntOrFloat() && elementTy.getIntOrFloatBitWidth() > 0)
+        contiguity = std::min<int64_t>(
+            *contiguity,
+            std::max(128u / elementTy.getIntOrFloatBitWidth(), 1u));
+      break;
+    }
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::NamedAttribute> attrs = {
+      builder.getNamedAttr("operandSegmentSizes",
+                           builder.getDenseI32ArrayAttr(segments)),
+      builder.getNamedAttr("contiguity",
+                           builder.getI32IntegerAttr(*contiguity)),
+  };
+  if (cachePolicy) {
+    attrs.push_back(builder.getNamedAttr("cachePolicy", cachePolicy));
+    attrs.push_back(builder.getNamedAttr("utlx.buffer_store_group",
+                                         builder.getI32IntegerAttr(group)));
+  }
+  // The contiguity holds for the offsets' layout only; record it for
+  // utlx-keep-buffer-op-layout. All tensor operands share that layout.
+  if (group > 1)
+    for (mlir::Value arg : args)
+      if (auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(arg.getType()))
+        if (tensorTy.getEncoding()) {
+          attrs.push_back(builder.getNamedAttr("utlx.buffer_layout",
+                                               tensorTy.getEncoding()));
+          break;
+        }
+  return createRuntimeOp(builder, self.getLastLoc(), opName, resultTypes, args,
+                         attrs);
+}
+
+/// utlx_buffer_load(result_slot, ptr, offsets, [mask, [other,]] contiguity)
+/// -> tensor with the shape and encoding of `offsets`.
+void utlx::createBufferLoad(TritonOpBuilder &self,
+                            std::vector<mlir::Value> &operands) {
+  if (operands.size() < 4 || operands.size() > 6)
+    return;
+  int32_t numOpt = operands.size() - 4;
+  mlir::Value ptr = operands[1], offsets = operands[2];
+  auto ptrTy = mlir::dyn_cast<mlir::triton::PointerType>(ptr.getType());
+  auto offsetsTy = mlir::dyn_cast<mlir::RankedTensorType>(offsets.getType());
+  if (!ptrTy || !offsetsTy)
+    return;
+  auto resultTy = mlir::RankedTensorType::get(
+      offsetsTy.getShape(), ptrTy.getPointeeType(), offsetsTy.getEncoding());
+  llvm::SmallVector<mlir::Value> args(operands.begin() + 1, operands.end() - 1);
+  // ptr, offsets, stride, mask, other
+  auto *op = createBufferOp(self, "amdg.buffer_load", {resultTy}, args,
+                            {1, 1, 0, numOpt > 0, numOpt > 1}, operands.back());
+  if (op)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_buffer_load_to_local(result_slot, dest, ptr, offsets,
+///                           [mask, [other,]] contiguity) -> async token
+void utlx::createBufferLoadToLocal(TritonOpBuilder &self,
+                                   std::vector<mlir::Value> &operands) {
+  if (operands.size() < 5 || operands.size() > 7)
+    return;
+  int32_t numOpt = operands.size() - 5;
+  llvm::SmallVector<mlir::Value> args(operands.begin() + 1, operands.end() - 1);
+  auto token = self.getBuilder().getType<ttg::AsyncTokenType>();
+  // dest, ptr, offsets, mask, other, stride
+  auto *op =
+      createBufferOp(self, "amdg.buffer_load_to_local", {token}, args,
+                     {1, 1, 1, numOpt > 0, numOpt > 1, 0}, operands.back());
+  if (op)
+    operands[0] = op->getResult(0);
+}
+
+/// Apply the layout of a directly pinned stored value to implicit offsets.
+/// A plain layout carrier or pin=False is not proof that the value is pinned.
+void utlx::createPinnedStoreOffsets(TritonOpBuilder &self,
+                                    std::vector<mlir::Value> &operands) {
+  if (operands.size() != 4)
+    return;
+  mlir::Value offsets = operands[1], value = operands[2];
+  auto pin = value.getDefiningOp<tlx::RequireLayoutOp>();
+  auto ty = mlir::dyn_cast<mlir::RankedTensorType>(value.getType());
+  auto offsetTy = mlir::dyn_cast<mlir::RankedTensorType>(offsets.getType());
+  auto width = extractConstInt(operands[3]);
+  if (!pin || !pin->hasAttr("utlx.pinned") || !ty || !offsetTy ||
+      offsetTy.getShape() != ty.getShape() || !width || *width <= 1 ||
+      !mlir::isa_and_nonnull<ttg::DistributedEncodingTrait>(ty.getEncoding()))
+    return;
+  auto order = ttg::getOrder(ty);
+  if (order.empty() || *width > ttg::getContigPerThread(ty)[order.front()])
+    return;
+  operands[0] = self.create<tlx::RequireLayoutOp>(
+      offsetTy.cloneWithEncoding(ty.getEncoding()), offsets);
+}
+
+/// utlx_buffer_store([cache_modifier,] value, ptr, offsets, [mask,] contiguity)
+void utlx::createBufferStore(TritonOpBuilder &self,
+                             std::vector<mlir::Value> &operands) {
+  if (operands.size() < 5 || operands.size() > 7)
+    return;
+  // The stored value is always a tensor; a leading scalar is a cache enum.
+  bool hasCache = operands[1].getType().isInteger(32);
+  size_t firstArg = hasCache ? 2 : 1;
+  size_t numArgs = operands.size() - firstArg - 1;
+  if (numArgs < 3 || numArgs > 4)
+    return;
+  mlir::Attribute cachePolicy;
+#ifdef UTLX_TRITON_GE_3_9
+  if (hasCache) {
+    namespace tt = mlir::triton;
+    auto code = extractConstInt(operands[1]);
+    if (!code)
+      return;
+    cachePolicy = tt::CachePolicyAttr::get(
+        self.getBuilder().getContext(), static_cast<tt::CacheModifier>(*code),
+        tt::EvictionPolicy::NORMAL);
+  }
+#else
+  if (hasCache)
+    return;
+#endif
+  llvm::ArrayRef<mlir::Value> args(operands);
+  // value, ptr, offsets, stride, mask
+  createBufferOp(self, "amdg.buffer_store", {}, args.slice(firstArg, numArgs),
+                 {1, 1, 1, 0, numArgs == 4}, operands.back(), cachePolicy);
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +570,24 @@ void utlx::createRequireNvMmaSharedLayout(TritonOpBuilder &self,
 
   auto *context = self.getBuilder().getContext();
   auto cgaLayout = ttg::CGAEncodingAttr::get1CTALayout(context, rank);
+
+  // A view that already carries an NVMMA encoding, e.g. one given explicitly
+  // to tlx.local_reinterpret, describes how the bytes really sit in shared
+  // memory, and the MMA reads any swizzle width. Nothing runs after this on
+  // NVIDIA that could retag the view to the default encoding, so a
+  // require_layout to it would survive to LLVM. Keep the view as it is.
+  bool transposed = rank > 1 && order[0] == 0;
+  if (auto srcEnc =
+          mlir::dyn_cast<ttg::NVMMASharedEncodingAttr>(srcType.getEncoding());
+      srcEnc &&
+      srcEnc.getElementBitWidth() ==
+          srcType.getElementType().getIntOrFloatBitWidth() &&
+      srcEnc.getFp4Padded() == fp4Padded &&
+      srcEnc.getTransposed() == transposed &&
+      (srcEnc.getSwizzlingByteWidth() != 0) == swizzled) {
+    operands[0] = src;
+    return;
+  }
 
   mlir::Attribute encoding;
   if (swizzled) {
@@ -730,11 +941,13 @@ void utlx::createGlobalScratchAlloc(TritonOpBuilder &self,
 /// attribute because plugin ops can only pass mlir::Values.
 void utlx::createMakeAmdMfmaLayout(TritonOpBuilder &self,
                                    std::vector<mlir::Value> &operands) {
-  if (operands.size() < 8)
+  // version, instrShape[3], transposed, then one warpsPerCTA entry per dim
+  // (2 for a matrix, 3 with a leading batch dim).
+  if (operands.size() < 8 || operands.size() > 9)
     return;
 
-  llvm::SmallVector<unsigned, 7> args;
-  for (size_t i = 1; i < 8; ++i) {
+  llvm::SmallVector<unsigned, 8> args;
+  for (size_t i = 1; i < operands.size(); ++i) {
     auto v = extractConstInt(operands[i]);
     if (!v)
       return;
@@ -744,18 +957,22 @@ void utlx::createMakeAmdMfmaLayout(TritonOpBuilder &self,
   unsigned version = args[0];
   llvm::SmallVector<unsigned, 3> instrShape = {args[1], args[2], args[3]};
   bool isTransposed = args[4] != 0;
-  llvm::SmallVector<unsigned, 2> warpsPerCTA = {args[5], args[6]};
+  llvm::SmallVector<unsigned, 3> warpsPerCTA(args.begin() + 5, args.end());
+  unsigned rank = warpsPerCTA.size();
 
   auto *context = self.getBuilder().getContext();
-  auto CGALayout = ttg::CGAEncodingAttr::get1CTALayout(context, 2);
+  auto CGALayout = ttg::CGAEncodingAttr::get1CTALayout(context, rank);
   auto encoding = ttg::AMDMfmaEncodingAttr::get(
       context, version, warpsPerCTA, instrShape, isTransposed, CGALayout);
 
-  // Nominal carrier shape: one full MFMA tile per warp across the CTA. Only
-  // the encoding is ever read back off this type.
-  llvm::SmallVector<int64_t, 2> shape = {
-      static_cast<int64_t>(instrShape[0] * warpsPerCTA[0]),
-      static_cast<int64_t>(instrShape[1] * warpsPerCTA[1])};
+  // Nominal carrier shape: one full MFMA tile per warp across the CTA (one
+  // batch entry per warp on a leading batch dim). Only the encoding is ever
+  // read back off this type.
+  llvm::SmallVector<int64_t, 3> shape;
+  if (rank == 3)
+    shape.push_back(warpsPerCTA[0]);
+  shape.push_back(static_cast<int64_t>(instrShape[0] * warpsPerCTA[rank - 2]));
+  shape.push_back(static_cast<int64_t>(instrShape[1] * warpsPerCTA[rank - 1]));
   auto elemTy = self.getBuilder().getF32Type();
 
   auto tensorType = mlir::RankedTensorType::get(shape, elemTy, encoding);
@@ -808,9 +1025,10 @@ void utlx::createMakeDummyRegisterLayout(TritonOpBuilder &self,
   operands[0] = self.create<tlx::RequireLayoutOp>(tensorType, nullVal);
 }
 
-/// utlx_require_with_layout_carrier(result_slot, src, layout_carrier)
+/// utlx_require_with_layout_carrier(result_slot, src, layout_carrier, [pin])
 /// Applies the layout encoding from layout_carrier's type to src via
-/// RequireLayoutOp.
+/// RequireLayoutOp. A nonzero `pin` marks a register layout `utlx.pinned`
+/// (see utlx-record-pinned-layouts).
 void utlx::createRequireWithLayoutCarrier(TritonOpBuilder &self,
                                           std::vector<mlir::Value> &operands) {
   if (operands.size() < 3)
@@ -837,7 +1055,11 @@ void utlx::createRequireWithLayoutCarrier(TritonOpBuilder &self,
   if (auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(src.getType())) {
     auto newType = mlir::RankedTensorType::get(
         tensorTy.getShape(), tensorTy.getElementType(), encoding);
-    operands[0] = self.create<tlx::RequireLayoutOp>(newType, src);
+    auto require = self.create<tlx::RequireLayoutOp>(newType, src);
+    if (operands.size() > 3)
+      if (auto pin = extractConstInt(operands[3]); pin && *pin)
+        require->setAttr("utlx.pinned", self.getBuilder().getUnitAttr());
+    operands[0] = require;
   } else if (auto memTy = mlir::dyn_cast<ttg::MemDescType>(src.getType())) {
     auto newType =
         ttg::MemDescType::get(memTy.getShape(), memTy.getElementType(),
@@ -1041,4 +1263,634 @@ void utlx::createLocalSlice(TritonOpBuilder &self,
       srcTy.getMemorySpace(), srcTy.getMutableMemory(), srcTy.getAllocShape());
   operands[0] = self.create<ttg::MemDescSubsliceOp>(newType, src,
                                                     llvm::ArrayRef(offsets));
+}
+
+// ---------------------------------------------------------------------------
+// utlx_reconcile_region_types
+// ---------------------------------------------------------------------------
+// require_layout gives a value an encoded tensor type while frontend code
+// generation is still in progress. A variable that is plain on one control
+// flow edge and encoded on another, e.g. an accumulator initialised with
+// tl.zeros and reassigned from a require_layout'd value inside a loop, then
+// yields a type that differs from the scf.for iter arg or the scf.if result
+// in encoding alone. Fork TLX's frontend tolerates this; upstream's emits IR
+// that fails verification. The same happens at tt.call and tt.return, whose
+// signatures are built from the frontend types, which do not track encodings
+// picked up from operands (tl.dot with an encoded acc, arithmetic on one).
+// Once the function is finalised, this walks it and casts each such operand to
+// the expected type: release_layout when the expected type is plain,
+// require_layout when it is encoded.
+
+static mlir::Value castEncoding(mlir::OpBuilder &b, mlir::Value v,
+                                mlir::Type expected) {
+  auto srcTy = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+  auto dstTy = mlir::dyn_cast<mlir::RankedTensorType>(expected);
+  if (!srcTy || !dstTy || srcTy == dstTy ||
+      srcTy.getShape() != dstTy.getShape() ||
+      srcTy.getElementType() != dstTy.getElementType())
+    return {};
+  if (!dstTy.getEncoding())
+    return tlx::ReleaseLayoutOp::create(b, v.getLoc(), dstTy, v);
+  return tlx::RequireLayoutOp::create(b, v.getLoc(), dstTy, v);
+}
+
+static void reconcileOperands(mlir::Operation *terminator,
+                              mlir::TypeRange expected) {
+  mlir::OpBuilder b(terminator);
+  unsigned first = terminator->getNumOperands() - expected.size();
+  for (auto [i, type] : llvm::enumerate(expected)) {
+    mlir::OpOperand &operand = terminator->getOpOperand(first + i);
+    if (mlir::Value cast = castEncoding(b, operand.get(), type))
+      operand.set(cast);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AMD TDM ops (CDNA5 Tensor Data Mover)
+// ---------------------------------------------------------------------------
+//
+// Portable wrappers for the amdg.* data-movement ops that upstream Triton's
+// Gluon frontend exposes as triton.experimental.gluon.language.amd.cdna5.tdm
+// (python/src/gluon_ir.cc in triton-lang/triton). They follow the same
+// convention as the other runtime ops in this file (see createRuntimeOp and,
+// as the closest template, createAsyncTMAPrefetch / createReadBarrierPhase):
+// the MLIR op is created by registered name, so this file needs no AMD
+// dialect headers and the plugin still builds and loads on a Triton without
+// the ops; a missing op emits the usual "is not registered" error and leaves
+// the result slot null for _compat.checked_handle to report from Python.
+//
+// Plugin ops only take mlir::Values, so the ops' attributes travel as
+// trailing i32 constants (the createFence encoding):
+//   cache:  -1 omit (fused/load/store only; the op default is NONE)
+//           0 none, 1 .ca, 2 .cg, 3 .wb, 4 .cs, 5 .wt, 6 .cv
+//   scope:  -1 omit, 0 cta, 1 gpu, 2 sys
+//   policy: -1 omit, 0 regular, 1 none, 2 high, 3 last_use
+//           (the temporal hint of #amdg.cache_policy_gfx12<...>; that attr
+//           belongs to the AMD dialect, so it is parsed from its assembly
+//           form and silently omitted if the dialect is not loaded)
+// An optional mbarrier operand is present only when the caller passes one;
+// the wrappers tell from the operand count, as createAsyncLoad does for its
+// optional mask/other.
+
+static void addTDMCacheAttr(mlir::OpBuilder &builder, int64_t code,
+                            llvm::SmallVector<mlir::NamedAttribute> &attrs) {
+  if (code < 0)
+    return;
+  using mlir::triton::CacheModifier;
+  CacheModifier modifier = CacheModifier::NONE;
+  switch (code) {
+  case 0:
+    modifier = CacheModifier::NONE;
+    break;
+  case 1:
+    modifier = CacheModifier::CA;
+    break;
+  case 2:
+    modifier = CacheModifier::CG;
+    break;
+  case 3:
+    modifier = CacheModifier::WB;
+    break;
+  case 4:
+    modifier = CacheModifier::CS;
+    break;
+  case 5:
+    modifier = CacheModifier::WT;
+    break;
+  case 6:
+    modifier = CacheModifier::CV;
+    break;
+  default:
+    return;
+  }
+  attrs.push_back(builder.getNamedAttr(
+      "cache",
+      mlir::triton::CacheModifierAttr::get(builder.getContext(), modifier)));
+}
+
+static void addTDMScopeAttr(mlir::OpBuilder &builder, int64_t code,
+                            llvm::SmallVector<mlir::NamedAttribute> &attrs) {
+  if (code < 0)
+    return;
+  using mlir::triton::MemSyncScope;
+  MemSyncScope scope = MemSyncScope::GPU;
+  switch (code) {
+  case 0:
+    scope = MemSyncScope::CTA;
+    break;
+  case 1:
+    scope = MemSyncScope::GPU;
+    break;
+  case 2:
+    scope = MemSyncScope::SYSTEM;
+    break;
+  default:
+    return;
+  }
+  attrs.push_back(builder.getNamedAttr(
+      "scope",
+      mlir::triton::MemSyncScopeAttr::get(builder.getContext(), scope)));
+}
+
+static void
+addTDMCachePolicyAttr(mlir::OpBuilder &builder, int64_t code,
+                      llvm::SmallVector<mlir::NamedAttribute> &attrs) {
+  if (code < 0)
+    return;
+  llvm::StringRef temporal;
+  switch (code) {
+  case 0:
+    temporal = "regular";
+    break;
+  case 1:
+    temporal = "none";
+    break;
+  case 2:
+    temporal = "high";
+    break;
+  case 3:
+    temporal = "last_use";
+    break;
+  default:
+    return;
+  }
+  auto policy = mlir::parseAttribute(
+      ("#amdg.cache_policy_gfx12<temporal = " + temporal + ">").str(),
+      builder.getContext());
+  if (policy)
+    attrs.push_back(builder.getNamedAttr("cachePolicy", policy));
+}
+
+static mlir::Type tdmTokenType(mlir::OpBuilder &builder) {
+  return builder.getType<ttg::AsyncTokenType>();
+}
+
+/// utlx_async_tdm_copy_global_to_local(result_slot, desc, dest, [barrier,]
+///                                     cache, scope, policy, warp_used_hint)
+/// warp_used_hint is -1 when all warps participate. Returns an async token.
+void utlx::createAsyncTDMCopyGlobalToLocal(TritonOpBuilder &self,
+                                           std::vector<mlir::Value> &operands) {
+  if (operands.size() != 7 && operands.size() != 8)
+    return;
+  bool hasBarrier = operands.size() == 8;
+  size_t tail = hasBarrier ? 4 : 3;
+  auto cache = extractConstInt(operands[tail]);
+  auto scope = extractConstInt(operands[tail + 1]);
+  auto policy = extractConstInt(operands[tail + 2]);
+  auto hint = extractConstInt(operands[tail + 3]);
+  if (!cache || !scope || !policy || !hint)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args = {operands[1], operands[2]};
+  if (hasBarrier)
+    args.push_back(operands[3]);
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  addTDMCacheAttr(builder, *cache, attrs);
+  addTDMScopeAttr(builder, *scope, attrs);
+  addTDMCachePolicyAttr(builder, *policy, attrs);
+  if (*hint >= 0)
+    attrs.push_back(builder.getNamedAttr(
+        "warp_used_hint",
+        builder.getI32IntegerAttr(static_cast<int32_t>(*hint))));
+
+  auto *op = createRuntimeOp(builder, self.getLastLoc(),
+                             "amdg.async_tdm_copy_global_to_local",
+                             {tdmTokenType(builder)}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_async_tdm_fused_copy_global_to_local(result_slot, num_members,
+///     desc..., dest..., warp_used_hint..., cache, scope, policy)
+/// One fused load for 2-4 members; returns an async token.
+void utlx::createAsyncTDMFusedCopyGlobalToLocal(
+    TritonOpBuilder &self, std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto numVal = extractConstInt(operands[1]);
+  if (!numVal || *numVal < 2 || *numVal > 4)
+    return;
+  size_t num = static_cast<size_t>(*numVal);
+  if (operands.size() != 2 + 3 * num + 3)
+    return;
+  size_t tail = 2 + 3 * num;
+  auto cache = extractConstInt(operands[tail]);
+  auto scope = extractConstInt(operands[tail + 1]);
+  auto policy = extractConstInt(operands[tail + 2]);
+  if (!cache || !scope || !policy)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args;
+  llvm::SmallVector<int32_t> hints;
+  for (size_t i = 0; i < num; ++i)
+    args.push_back(operands[2 + i]);
+  for (size_t i = 0; i < num; ++i)
+    args.push_back(operands[2 + num + i]);
+  for (size_t i = 0; i < num; ++i) {
+    auto hint = extractConstInt(operands[2 + 2 * num + i]);
+    if (!hint || *hint < 0)
+      return;
+    hints.push_back(static_cast<int32_t>(*hint));
+  }
+
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  attrs.push_back(builder.getNamedAttr("warp_used_hints",
+                                       builder.getDenseI32ArrayAttr(hints)));
+  // SameVariadicOperandSize reads the group sizes from this attribute; the
+  // generic creation path does not populate it (see createAsyncLoad).
+  attrs.push_back(builder.getNamedAttr(
+      "operandSegmentSizes",
+      builder.getDenseI32ArrayAttr(
+          {static_cast<int32_t>(num), static_cast<int32_t>(num)})));
+  addTDMCacheAttr(builder, *cache, attrs);
+  addTDMScopeAttr(builder, *scope, attrs);
+  addTDMCachePolicyAttr(builder, *policy, attrs);
+
+  auto *op = createRuntimeOp(builder, self.getLastLoc(),
+                             "amdg.async_tdm_fused_copy_global_to_local",
+                             {tdmTokenType(builder)}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_async_tdm_copy_local_to_global(result_slot, desc, src, [barrier,]
+///                                     cache, scope, policy)
+/// Returns an async token.
+void utlx::createAsyncTDMCopyLocalToGlobal(TritonOpBuilder &self,
+                                           std::vector<mlir::Value> &operands) {
+  if (operands.size() != 6 && operands.size() != 7)
+    return;
+  bool hasBarrier = operands.size() == 7;
+  size_t tail = hasBarrier ? 4 : 3;
+  auto cache = extractConstInt(operands[tail]);
+  auto scope = extractConstInt(operands[tail + 1]);
+  auto policy = extractConstInt(operands[tail + 2]);
+  if (!cache || !scope || !policy)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args = {operands[1], operands[2]};
+  if (hasBarrier)
+    args.push_back(operands[3]);
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  addTDMCacheAttr(builder, *cache, attrs);
+  addTDMScopeAttr(builder, *scope, attrs);
+  addTDMCachePolicyAttr(builder, *policy, attrs);
+
+  auto *op = createRuntimeOp(builder, self.getLastLoc(),
+                             "amdg.async_tdm_copy_local_to_global",
+                             {tdmTokenType(builder)}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_async_tdm_gather(result_slot, desc, row_indices, dst, [barrier,]
+///                       scope, policy)
+/// Returns an async token.
+void utlx::createAsyncTDMGather(TritonOpBuilder &self,
+                                std::vector<mlir::Value> &operands) {
+  if (operands.size() != 6 && operands.size() != 7)
+    return;
+  bool hasBarrier = operands.size() == 7;
+  size_t tail = hasBarrier ? 5 : 4;
+  auto scope = extractConstInt(operands[tail]);
+  auto policy = extractConstInt(operands[tail + 1]);
+  if (!scope || !policy)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args = {operands[1], operands[2], operands[3]};
+  if (hasBarrier)
+    args.push_back(operands[4]);
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  addTDMScopeAttr(builder, *scope, attrs);
+  addTDMCachePolicyAttr(builder, *policy, attrs);
+
+  auto *op =
+      createRuntimeOp(builder, self.getLastLoc(), "amdg.async_tdm_gather",
+                      {tdmTokenType(builder)}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_async_tdm_scatter(result_slot, desc, row_indices, src, [barrier,]
+///                        scope, policy)
+/// Returns an async token.
+void utlx::createAsyncTDMScatter(TritonOpBuilder &self,
+                                 std::vector<mlir::Value> &operands) {
+  if (operands.size() != 6 && operands.size() != 7)
+    return;
+  bool hasBarrier = operands.size() == 7;
+  size_t tail = hasBarrier ? 5 : 4;
+  auto scope = extractConstInt(operands[tail]);
+  auto policy = extractConstInt(operands[tail + 1]);
+  if (!scope || !policy)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args = {operands[1], operands[2], operands[3]};
+  if (hasBarrier)
+    args.push_back(operands[4]);
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  addTDMScopeAttr(builder, *scope, attrs);
+  addTDMCachePolicyAttr(builder, *policy, attrs);
+
+  auto *op =
+      createRuntimeOp(builder, self.getLastLoc(), "amdg.async_tdm_scatter",
+                      {tdmTokenType(builder)}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_tdm_prefetch(result_slot, desc, offset..., pred, speculative)
+/// Prefetch the descriptor's tile from global memory into L2. Void.
+void utlx::createTDMPrefetch(TritonOpBuilder &self,
+                             std::vector<mlir::Value> &operands) {
+  if (operands.size() < 4)
+    return;
+  auto speculative = extractConstInt(operands.back());
+  if (!speculative)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args = {operands[1]};
+  for (size_t i = 2; i < operands.size() - 1; ++i)
+    args.push_back(operands[i]);
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  attrs.push_back(builder.getNamedAttr("speculative",
+                                       builder.getBoolAttr(*speculative != 0)));
+
+  createRuntimeOp(builder, self.getLastLoc(), "amdg.tdm_prefetch", {}, args,
+                  attrs);
+}
+
+/// utlx_async_tdm_wait(result_slot, num_outstanding, token...)
+/// Returns the wait's async token.
+void utlx::createAsyncTDMWait(TritonOpBuilder &self,
+                              std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto numVal = extractConstInt(operands[1]);
+  if (!numVal || *numVal < 0)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args(operands.begin() + 2, operands.end());
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  attrs.push_back(builder.getNamedAttr(
+      "num", builder.getI32IntegerAttr(static_cast<int32_t>(*numVal))));
+
+  auto *op = createRuntimeOp(builder, self.getLastLoc(), "amdg.async_tdm_wait",
+                             {tdmTokenType(builder)}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_update_tensor_descriptor(result_slot, desc, num_add_offsets,
+///     add_offset..., num_set_bounds, set_bound..., has_pred, [pred,]
+///     clamp_bounds)
+/// Returns the updated descriptor (same type as desc).
+void utlx::createUpdateTensorDescriptor(TritonOpBuilder &self,
+                                        std::vector<mlir::Value> &operands) {
+  if (operands.size() < 6)
+    return;
+  auto numAddVal = extractConstInt(operands[2]);
+  if (!numAddVal || *numAddVal < 0)
+    return;
+  size_t numAdd = static_cast<size_t>(*numAddVal);
+  if (operands.size() < 3 + numAdd + 3)
+    return;
+  auto numSetVal = extractConstInt(operands[3 + numAdd]);
+  if (!numSetVal || *numSetVal < 0)
+    return;
+  size_t numSet = static_cast<size_t>(*numSetVal);
+  size_t hasPredIdx = 3 + numAdd + 1 + numSet;
+  if (operands.size() < hasPredIdx + 2)
+    return;
+  auto hasPredVal = extractConstInt(operands[hasPredIdx]);
+  if (!hasPredVal)
+    return;
+  bool hasPred = *hasPredVal != 0;
+  size_t clampIdx = hasPredIdx + 1 + (hasPred ? 1 : 0);
+  if (operands.size() != clampIdx + 1)
+    return;
+  auto clampVal = extractConstInt(operands[clampIdx]);
+  if (!clampVal)
+    return;
+
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::Value> args = {operands[1]};
+  for (size_t i = 0; i < numAdd; ++i)
+    args.push_back(operands[3 + i]);
+  for (size_t i = 0; i < numSet; ++i)
+    args.push_back(operands[3 + numAdd + 1 + i]);
+  if (hasPred)
+    args.push_back(operands[hasPredIdx + 1]);
+
+  llvm::SmallVector<mlir::NamedAttribute> attrs;
+  // AttrSizedOperandSegments: (desc, add_offsets, set_bounds, pred). The
+  // generic creation path does not populate it (see createAsyncLoad).
+  attrs.push_back(builder.getNamedAttr(
+      "operandSegmentSizes",
+      builder.getDenseI32ArrayAttr({1, static_cast<int32_t>(numAdd),
+                                    static_cast<int32_t>(numSet),
+                                    hasPred ? 1 : 0})));
+  if (*clampVal != 0)
+    attrs.push_back(
+        builder.getNamedAttr("clamp_bounds", builder.getUnitAttr()));
+
+  auto *op = createRuntimeOp(builder, self.getLastLoc(),
+                             "amdg.update_tensor_descriptor",
+                             {operands[1].getType()}, args, attrs);
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
+}
+
+void utlx::createReconcileRegionTypes(TritonOpBuilder &self,
+                                      std::vector<mlir::Value> &operands) {
+  mlir::Block *block = self.getBuilder().getInsertionBlock();
+  mlir::Operation *fn = block ? block->getParentOp() : nullptr;
+  if (fn && !mlir::isa<mlir::triton::FuncOp>(fn))
+    fn = fn->getParentOfType<mlir::triton::FuncOp>();
+  if (!fn)
+    return;
+  auto funcOp = mlir::cast<mlir::triton::FuncOp>(fn);
+  // The frontend rebuilds the signature from its own argument types once the
+  // returns are known, dropping a descriptor layout that
+  // utlx_match_tensor_desc_layout gave an entry block argument. The block
+  // argument is what the body was built against; follow it.
+  mlir::TypeRange argTypes = funcOp.front().getArgumentTypes();
+  if (argTypes != funcOp.getFunctionType().getInputs())
+    funcOp.setFunctionType(mlir::FunctionType::get(
+        funcOp.getContext(), argTypes, funcOp.getResultTypes()));
+  mlir::FunctionType fnType = funcOp.getFunctionType();
+  fn->walk([&](mlir::Operation *op) {
+    mlir::Operation *parent = op->getParentOp();
+    if (auto yield = mlir::dyn_cast<mlir::scf::YieldOp>(op)) {
+      if (auto forOp = mlir::dyn_cast<mlir::scf::ForOp>(parent))
+        reconcileOperands(
+            yield, mlir::ValueRange(forOp.getRegionIterArgs()).getTypes());
+      else if (auto whileOp = mlir::dyn_cast<mlir::scf::WhileOp>(parent))
+        reconcileOperands(
+            yield, mlir::ValueRange(whileOp.getBeforeArguments()).getTypes());
+      else if (mlir::isa<mlir::scf::IfOp, mlir::scf::ExecuteRegionOp>(parent))
+        reconcileOperands(yield, parent->getResultTypes());
+    } else if (auto cond = mlir::dyn_cast<mlir::scf::ConditionOp>(op)) {
+      // getArgs() excludes the condition, which reconcileOperands skips.
+      auto whileOp = mlir::cast<mlir::scf::WhileOp>(parent);
+      reconcileOperands(
+          cond, mlir::ValueRange(whileOp.getAfterArguments()).getTypes());
+    } else if (auto ret = mlir::dyn_cast<mlir::triton::ReturnOp>(op)) {
+      reconcileOperands(ret, fnType.getResults());
+    } else if (auto call = mlir::dyn_cast<mlir::triton::CallOp>(op)) {
+      // Callees are generated, and finalised, before their first call.
+      if (auto callee =
+              mlir::SymbolTable::lookupNearestSymbolFrom<mlir::triton::FuncOp>(
+                  call, call.getCalleeAttr()))
+        reconcileOperands(call, callee.getFunctionType().getInputs());
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// AMD wave-level control and scheduling hints
+// ---------------------------------------------------------------------------
+
+/// utlx_rematerialized_range(placement, start, end, identity) -> tensor<i32>.
+void utlx::createRematerializedRange(TritonOpBuilder &self,
+                                     std::vector<mlir::Value> &operands) {
+  if (operands.size() != 5)
+    return;
+  auto start = extractConstInt(operands[2]);
+  auto end = extractConstInt(operands[3]);
+  auto identity = extractConstInt(operands[4]);
+  if (!start || !end || !identity || *end <= *start)
+    return;
+  auto &builder = self.getBuilder();
+  auto type =
+      mlir::RankedTensorType::get({*end - *start}, builder.getI32Type());
+  operands[0] = self.create<tlx::RematerializedRangeOp>(
+      type, operands[1], builder.getI32IntegerAttr(*start),
+      builder.getI32IntegerAttr(*end), builder.getI32IntegerAttr(*identity));
+}
+
+/// utlx_wave_vote(pred, kind) -> i1: tlx.wave_vote; kind 0 = any, 1 = all.
+/// Lowered after TritonGPU-to-LLVM conversion by utlx_lower_wave_vote.
+void utlx::createWaveVote(TritonOpBuilder &self,
+                          std::vector<mlir::Value> &operands) {
+  if (operands.size() < 3)
+    return;
+  auto kind = extractConstInt(operands[2]);
+  if (!kind || (*kind != 0 && *kind != 1))
+    return;
+  auto &builder = self.getBuilder();
+  operands[0] = self.create<tlx::WaveVoteOp>(
+      builder.getI1Type(), operands[1],
+      builder.getStringAttr(*kind == 0 ? "any" : "all"));
+}
+
+/// The rocdl SchedGroupMask attribute for an integer mask (LLVM AMDGPU
+/// scheduling-class bits 0..11).
+static mlir::Attribute schedGroupMask(mlir::MLIRContext *ctx, int64_t mask) {
+  static const char *names[] = {"non_mem_non_sideeffect",
+                                "valu",
+                                "salu",
+                                "mfma_wmma",
+                                "all_vmem",
+                                "vmem_read",
+                                "vmem_write",
+                                "all_ds",
+                                "ds_read",
+                                "ds_write",
+                                "transcendental",
+                                "ldsdma"};
+  std::string text = "#rocdl<sched_group_mask ";
+  if (mask == 0) {
+    text += "none";
+  } else {
+    bool first = true;
+    for (int bit = 0; bit < 12; ++bit) {
+      if (!(mask & (int64_t{1} << bit)))
+        continue;
+      if (!first)
+        text += "|";
+      text += names[bit];
+      first = false;
+    }
+  }
+  text += ">";
+  return mlir::parseAttribute(text, ctx);
+}
+
+/// utlx_amd_sched_barrier(mask): rocdl.sched.barrier, fbtriton's
+/// tlx.amd_sched_barrier. No instruction of a class outside `mask` is
+/// scheduled across it (mask 0: none at all).
+void utlx::createAMDSchedBarrier(TritonOpBuilder &self,
+                                 std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto mask = extractConstInt(operands[1]);
+  if (!mask)
+    return;
+  auto &builder = self.getBuilder();
+  auto attr = schedGroupMask(builder.getContext(), *mask);
+  if (!attr)
+    return;
+  createRuntimeOp(builder, self.getLastLoc(), "rocdl.sched.barrier", {}, {},
+                  {builder.getNamedAttr("mask", attr)});
+}
+
+/// utlx_amd_sched_group_barrier(mask, size, sync_id):
+/// rocdl.sched.group.barrier.
+void utlx::createAMDSchedGroupBarrier(TritonOpBuilder &self,
+                                      std::vector<mlir::Value> &operands) {
+  if (operands.size() < 4)
+    return;
+  auto mask = extractConstInt(operands[1]);
+  auto size = extractConstInt(operands[2]);
+  auto syncId = extractConstInt(operands[3]);
+  if (!mask || !size || !syncId)
+    return;
+  auto &builder = self.getBuilder();
+  auto attr = schedGroupMask(builder.getContext(), *mask);
+  if (!attr)
+    return;
+  createRuntimeOp(
+      builder, self.getLastLoc(), "rocdl.sched.group.barrier", {}, {},
+      {builder.getNamedAttr("mask", attr),
+       builder.getNamedAttr("size", builder.getI32IntegerAttr(*size)),
+       builder.getNamedAttr("groupId", builder.getI32IntegerAttr(*syncId))});
+}
+
+/// utlx_amd_iglp_opt(variant): rocdl.iglp.opt.
+void utlx::createAMDIglpOpt(TritonOpBuilder &self,
+                            std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto variant = extractConstInt(operands[1]);
+  if (!variant)
+    return;
+  auto &builder = self.getBuilder();
+  createRuntimeOp(
+      builder, self.getLastLoc(), "rocdl.iglp.opt", {}, {},
+      {builder.getNamedAttr("variant", builder.getI32IntegerAttr(*variant))});
+}
+
+/// utlx_amd_readfirstlane(value) -> value: rocdl.readfirstlane on a scalar
+/// i32 / i64 / f32, fbtriton's amdg.assume_uniform. Makes a value the kernel
+/// knows is wave-uniform (a page id loaded per lane, say) an SGPR value.
+void utlx::createAMDReadFirstLane(TritonOpBuilder &self,
+                                  std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  mlir::Value value = operands[1];
+  mlir::Type ty = value.getType();
+  if (!ty.isInteger(32) && !ty.isInteger(64) && !ty.isF32())
+    return;
+  auto *op = createRuntimeOp(self.getBuilder(), self.getLastLoc(),
+                             "rocdl.readfirstlane", {ty}, {value});
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
 }

@@ -7,11 +7,33 @@ __all__ = [
     # async_tasks
     "async_tasks",
     "async_task",
+    # warp_pipeline
+    "warp_pipeline_stage",
+    # amd_ops (Meta-fork AMD ops on upstream Triton)
+    "buffer_load_to_local",
+    "buffer_atomic_add",
+    "assert_same_layout",
+    "extract_slice",
+    "rematerialized_range",
+    "amd_register_resident",
+    "amd_register_class_anchor",
+    "assume_uniform",
+    "amd_scheduled_mfma",
+    "amd_mfma_commit",
+    "amd_sched_barrier",
+    "amd_sched_group_barrier",
+    "amd_iglp_opt",
+    "num_warps",
+    "warp_any",
+    "warp_all",
+    "warp_predicate",
     # types
     "layout",
     "layout_encoding",
     "shared_layout_encoding",
     "swizzled_shared_layout_encoding",
+    "padded_shared_layout_encoding",
+    "shared_linear_layout_encoding",
     "tensor_memory_layout_encoding",
     "tensor_memory_scales_layout_encoding",
     "nv_mma_shared_layout_encoding",
@@ -48,20 +70,36 @@ __all__ = [
     "local_store",
     "local_trans",
     "local_reinterpret",
+    "local_reshape",
+    "local_gather",
+    "local_scatter",
     "allocate_tensor_descriptor",
     "async_descriptor_load",
+    "async_descriptor_gather",
+    "async_descriptor_scatter",
     "async_descriptor_prefetch_tensor",
     "async_descriptor_store",
     "async_descriptor_store_wait",
     "fence",
     "fence_async_shared",
     "make_tensor_descriptor",
+    "prefetch",
     "reinterpret_tensor_descriptor",
     "remote_shmem_store",
     "async_remote_shmem_store",
     "tmem_copy",
+    # mem_ops: AMD TDM (CDNA5 Tensor Data Mover)
+    "tdm_update_tensor_descriptor",
+    "tdm_async_load",
+    "tdm_async_load_fused",
+    "tdm_async_store",
+    "tdm_async_gather",
+    "tdm_async_scatter",
+    "tdm_prefetch",
+    "tdm_async_wait",
     # barriers
     "cluster_barrier",
+    "workgroup_barrier",
     "alloc_barriers",
     "alloc_warp_barrier",
     "barrier_expect_bytes",
@@ -73,6 +111,7 @@ __all__ = [
     "async_dot",
     "async_dot_scaled",
     "async_dot_wait",
+    "dot_scaled",
     "tcgen05_commit",
     # utility
     "cluster_cta_rank",
@@ -123,6 +162,7 @@ from .barrier import (
     cluster_barrier,
     named_barrier_arrive,
     named_barrier_wait,
+    workgroup_barrier,
 )
 from .dynamic_launch import (
     _alloc_clc_responses,
@@ -134,8 +174,11 @@ from .dynamic_launch import (
 )
 from .mem_ops import (
     allocate_tensor_descriptor,
+    prefetch,
     async_store,
     async_descriptor_load,
+    async_descriptor_gather,
+    async_descriptor_scatter,
     async_descriptor_prefetch_tensor,
     async_descriptor_store,
     async_descriptor_store_wait,
@@ -145,8 +188,11 @@ from .mem_ops import (
     fence,
     fence_async_shared,
     local_alloc,
+    local_gather,
     local_load,
     local_reinterpret,
+    local_reshape,
+    local_scatter,
     local_slice,
     local_store,
     local_trans,
@@ -159,11 +205,20 @@ from .mem_ops import (
     storage_alias_spec,
     subslice,
     tmem_copy,
+    tdm_update_tensor_descriptor,
+    tdm_async_load,
+    tdm_async_load_fused,
+    tdm_async_store,
+    tdm_async_gather,
+    tdm_async_scatter,
+    tdm_prefetch,
+    tdm_async_wait,
 )
 from .layout_ops import (amd_mfma_layout, buffer_load, buffer_store,
                          dot_operand_layout, release_layout, require_layout,
                          slice_layout, swizzled_layout, zeros)
-from .mma_ops import async_dot, async_dot_scaled, async_dot_wait, tcgen05_commit
+from .mma_ops import (async_dot, async_dot_scaled, async_dot_wait, dot_scaled,
+                      tcgen05_commit)
 from .types import (
     async_token,
     buffered_tensor,
@@ -186,6 +241,8 @@ from .types import (
     shared_layout_encoding,
     storage_kind,
     swizzled_shared_layout_encoding,
+    padded_shared_layout_encoding,
+    shared_linear_layout_encoding,
     tensor_descriptor_ptr,
     tensor_descriptor_ptr_type,
     tensor_memory_layout_encoding,
@@ -213,6 +270,19 @@ import triton.language.extra as _extra
 _sys.modules['triton.language.extra.tlx'] = _sys.modules[__name__]
 _extra.tlx = _sys.modules[__name__]
 
+# Kernels keep layouts in module globals (`_L = tlx.layout(...)`), and Triton's
+# code generator admits a non-constexpr global only if its `__module__` starts
+# with "triton.language". Meta's fork defines these classes under
+# triton.language.extra.tlx.types; give uTLX's the name this package is
+# published under, where each one resolves by its bare name.
+for _name, _cls in list(vars().items()):
+    if (isinstance(_cls, type) and issubclass(
+            _cls, (layout_encoding, tensor_memory_scales_layout_encoding,
+                   swizzled_layout)) and _cls.__qualname__ == _name
+            and _cls.__module__.startswith(__name__ + ".")):
+        _cls.__module__ = 'triton.language.extra.tlx'
+del _name, _cls
+
 # Multi-CTA (a 2-CTA cluster sharing one MMA) needs tlx.remote_view, which
 # lowers to ttng.map_to_remote_buffer -- see the refusal in mem_ops. Meta's TLX
 # does not publish this flag, so a consumer should read it as True when absent.
@@ -236,6 +306,7 @@ def _install_tensor_descriptor_layout_patch():
     encoding optimize-descriptor-encoding would have chosen anyway.
     """
     from triton.language import core as _core
+    from .mem_ops import _detect_amd
 
     base = _core.tensor_descriptor_base_type
     if getattr(base, '_utlx_descriptor_layout_patched', False):
@@ -243,8 +314,10 @@ def _install_tensor_descriptor_layout_patch():
     _orig_flatten_ir_types = base._flatten_ir_types
 
     def _flatten_ir_types(self, builder, out):
-        # Only on the plugin's builder, and only for the 2-D+ tiles NVMMA
-        # describes; anything else keeps the unencoded type.
+        # AMD TDM layouts are assigned from LDS consumers by the AMD passes.
+        # Only NVIDIA 2-D+ tiles need the NVMMA encoding up front.
+        if _detect_amd(builder):
+            return _orig_flatten_ir_types(self, builder, out)
         make_layout_ty = getattr(builder, 'get_tensor_descriptor_layout_type',
                                  None)
         block_ty = self.block_type
@@ -279,6 +352,7 @@ def _install_make_tensor_descriptor_layout_patch():
     """
     from triton.language import core as _core
     from triton.language.semantic import TritonSemantic
+    from .mem_ops import _detect_amd
 
     if getattr(TritonSemantic, '_utlx_descriptor_layout_patched', False):
         return
@@ -291,6 +365,9 @@ def _install_make_tensor_descriptor_layout_patch():
                                block_shape,
                                padding_option="zero"):
         builder = self.builder
+        if _detect_amd(builder):
+            return _orig_make(self, base, shape, strides, block_shape,
+                              padding_option)
         make_layout_ty = getattr(builder, 'get_tensor_descriptor_layout_type',
                                  None)
         block = list(_core._unwrap_shape(block_shape))
@@ -333,6 +410,14 @@ _install_make_tensor_descriptor_layout_patch()
 
 from .mxfp8_utils import _to_mxfp8_block  # noqa: E402
 from .warp_ops import vote_ballot_sync, warp_redux  # noqa: E402
+from .warp_pipeline import warp_pipeline_stage  # noqa: E402
+from .amd_ops import (  # noqa: E402
+    buffer_load_to_local, buffer_atomic_add, assert_same_layout, extract_slice,
+    rematerialized_range, amd_register_resident, amd_register_class_anchor,
+    assume_uniform, amd_scheduled_mfma, amd_mfma_commit, amd_sched_barrier,
+    amd_sched_group_barrier, amd_iglp_opt, num_warps, warp_any, warp_all,
+    warp_predicate,
+)
 
 from . import custom_stages  # noqa: E402
 from .compiler.semantic import install_semantic  # noqa: E402
@@ -453,6 +538,198 @@ def _patch_verify_loop_carried_variable():
 _patch_verify_loop_carried_variable()
 
 
+def _patch_reconcile_region_types():
+    """Reconcile scf yields that differ from their region only in encoding.
+
+    ``require_layout`` makes a value's IR type encoded during code generation,
+    so a variable can be plain on one control-flow edge and encoded on the
+    other -- e.g. ``acc = tl.zeros(...)`` before a loop that reassigns
+    ``acc`` from a ``require_layout``'d result. Meta's fork accepts this;
+    upstream emits an ``scf.for``/``scf.if`` whose yield types mismatch and
+    fails verification. ``tt.call`` and ``tt.return`` have the same problem:
+    their signatures come from frontend types, which miss encodings a value
+    inherits from its operands (``tl.dot`` with an encoded acc). Once a
+    function's returns are finalised, the plugin casts each such operand to
+    the type its region, callee or function expects.
+    """
+    import triton.compiler.code_generator as _cg
+
+    if getattr(_cg.CodeGenerator, "_utlx_reconcile_region_types", False):
+        return
+
+    _orig_handle_returns = _cg.CodeGenerator.handle_returns
+
+    def handle_returns(self):
+        _orig_handle_returns(self)
+        # Insertion point is back inside the function, after the final return.
+        reconcile = getattr(self.builder, "utlx_reconcile_region_types", None)
+        if reconcile is not None:
+            reconcile([])
+
+    _cg.CodeGenerator.handle_returns = handle_returns
+    _cg.CodeGenerator._utlx_reconcile_region_types = True
+
+
+_patch_reconcile_region_types()
+
+
+def _patch_extern_elementwise():
+    """Keep an explicit layout across ``tl.extern_elementwise``.
+
+    The builtin types its result as ``broadcast_arg.type.with_element_ty``,
+    which rebuilds a plain ``block_type``. With encoded operands that emits a
+    ``tt.extern_elementwise`` whose result is unencoded, which fails
+    ``SameOperandsAndResultEncoding`` during layout conversion (libdevice
+    calls such as HIP's ``fast_dividef`` on a ``require_layout``'d value).
+    Like ``cast``, round-trip: release the operands, call, re-apply the layout.
+    """
+    import triton.language.core as tl_core
+
+    from .compiler.semantic import _has_layout, _promote_value
+    from .layout_ops import _require
+
+    orig = tl_core.extern_elementwise
+    if getattr(orig, "_utlx", False):
+        return
+
+    @tl_core.builtin
+    def extern_elementwise(lib_name,
+                           lib_path,
+                           args,
+                           arg_type_symbol_dict,
+                           is_pure,
+                           _semantic=None):
+        args = [_promote_value(a) for a in args]
+        carrier = next((a for a in args if _has_layout(a)), None)
+        drop = getattr(_semantic, "_drop_layout", None)
+        if carrier is not None and drop is not None:
+            args = [drop(a) for a in args]
+        out = orig(lib_name,
+                   lib_path,
+                   args,
+                   arg_type_symbol_dict,
+                   is_pure,
+                   _semantic=_semantic)
+        if (carrier is not None and drop is not None and out.type.is_block()
+                and list(out.shape) == list(carrier.shape)):
+            out = _require(_semantic, out, carrier)
+        return out
+
+    extern_elementwise._utlx = True
+    tl_core.extern_elementwise = extern_elementwise
+    import triton.language as tl_lang
+    if getattr(tl_lang, "extern_elementwise", None) is orig:
+        tl_lang.extern_elementwise = extern_elementwise
+
+
+_patch_extern_elementwise()
+
+
+def _patch_inline_asm_elementwise():
+    """Keep an explicit layout across ``tl.inline_asm_elementwise``.
+
+    Same failure as ``extern_elementwise``: the results are typed with
+    ``broadcast_arg.type.with_element_ty``, and an operand pinned with
+    ``require_layout`` next to one that is not (fbtriton's gfx950 MXFP8 flash
+    attention converts bf16 P with a pinned scale) gives a
+    ``tt.elementwise_inline_asm`` that fails ``SameOperandsAndResultEncoding``.
+    Round-trip the same way: release the operands, emit, re-apply the layout
+    to every result.
+    """
+    import triton.language.core as tl_core
+
+    from .compiler.semantic import _has_layout, _promote_value
+    from .layout_ops import _require
+
+    orig = tl_core.inline_asm_elementwise
+    if getattr(orig, "_utlx", False):
+        return
+
+    @tl_core.builtin
+    def inline_asm_elementwise(asm,
+                               constraints,
+                               args,
+                               dtype,
+                               is_pure,
+                               pack,
+                               _semantic=None):
+        args = [_promote_value(a) for a in args]
+        carrier = next((a for a in args if _has_layout(a)), None)
+        drop = getattr(_semantic, "_drop_layout", None)
+        if carrier is not None and drop is not None:
+            args = [drop(a) for a in args]
+        out = orig(asm,
+                   constraints,
+                   args,
+                   dtype,
+                   is_pure,
+                   pack,
+                   _semantic=_semantic)
+        if carrier is None or drop is None:
+            return out
+
+        def pin(t):
+            if t.type.is_block() and list(t.shape) == list(carrier.shape):
+                return _require(_semantic, t, carrier)
+            return t
+
+        return tuple(pin(t)
+                     for t in out) if isinstance(out, tuple) else pin(out)
+
+    inline_asm_elementwise._utlx = True
+    tl_core.inline_asm_elementwise = inline_asm_elementwise
+    import triton.language as tl_lang
+    if getattr(tl_lang, "inline_asm_elementwise", None) is orig:
+        tl_lang.inline_asm_elementwise = inline_asm_elementwise
+
+
+_patch_inline_asm_elementwise()
+
+# Loop options Meta's fork adds to ``tl.range`` for NVIDIA automatic warp
+# specialization and its modulo scheduler. They are scheduling hints with no
+# meaning on upstream Triton, so they are accepted and dropped.
+_FORK_ONLY_RANGE_OPTIONS = frozenset({
+    "data_partition_factor",
+    "multi_cta",
+    "list_schedule_pick",
+    "mem_plan_pick",
+    "merge_epilogue",
+    "merge_epilogue_to_computation",
+    "merge_correction",
+    "separate_epilogue_store",
+    "tmem_alloc_algo",
+    "smem_alloc_algo",
+    "smem_budget",
+    "smem_circular_reuse",
+})
+
+
+def _patch_range_options():
+    """Let ``tl.range`` accept the fork's extra loop options.
+
+    TLX op kernels (e.g. the HSTU reference) pass them, and upstream's
+    ``range.__init__`` raises on the unknown keywords. Patch ``__init__`` in
+    place: the code generator recognises the iterator by identity
+    (``IteratorClass is language.range``), so a subclass would not work.
+    """
+    from triton.language import core as _core
+
+    if getattr(_core.range, "_utlx_fork_options", False):
+        return
+    _orig_init = _core.range.__init__
+
+    def __init__(self, *args, **kwargs):
+        for name in _FORK_ONLY_RANGE_OPTIONS.intersection(kwargs):
+            del kwargs[name]
+        _orig_init(self, *args, **kwargs)
+
+    _core.range.__init__ = __init__
+    _core.range._utlx_fork_options = True
+
+
+_patch_range_options()
+
+
 def _make_tlx_op_builder():
     """Build a hybrid op-builder class for tlx (non-gluon) kernels.
 
@@ -568,7 +845,9 @@ _patch_gluon_builder()
 PLUGIN_DIR = _compat.PLUGIN_DIR
 PLUGIN_LIBRARY = _compat.PLUGIN_LIBRARY
 _compat.register_plugin(PLUGIN_LIBRARY)
+_compat.install_runtime_flags()
 _compat.install_semantic_helpers()
+_compat.install_codegen_helpers()
 
 # Accept TLX's ctas_per_cga launch option, converting it to the num_ctas
 # spelling upstream understands. Patches only Triton's Config and launch path,
@@ -577,3 +856,9 @@ _compat.install_semantic_helpers()
 from . import _ctas_per_cga as _utlx_ctas_per_cga  # noqa: E402
 
 _utlx_ctas_per_cga.install()
+
+# Accept the fork's extra AMD compile options (LLVM codegen flags and the
+# sched-group-barrier scheduler knobs) -- see _hip_options.
+from . import _hip_options as _utlx_hip_options  # noqa: E402
+
+_utlx_hip_options.install()

@@ -1,0 +1,73 @@
+name: Publish a uTLX draft PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full landed facebookexperimental/triton commit SHA
+        required: true
+        type: string
+      base_sha:
+        description: Full triton-ext main SHA the reviewed patch was based on
+        required: true
+        type: string
+      patch_b64:
+        description: One reviewed git format-patch email, encoded as one base64 line
+        required: true
+        type: string
+      test_summary:
+        description: Tests run and results (public; disclose skipped checks)
+        required: true
+        type: string
+      dry_run:
+        description: Validate only; do not push a branch or open a PR
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: publish-utlx-draft
+  cancel-in-progress: false
+
+env:
+  UTLX_BASE_SHA: ${{ inputs.base_sha }}
+  TLX_SOURCE_SHA: ${{ inputs.source_sha }}
+  UTLX_PATCH_B64: ${{ inputs.patch_b64 }}
+  UTLX_TEST_SUMMARY: ${{ inputs.test_summary }}
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  validate:
+    if: github.repository == 'triton-lang/triton-ext' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.validate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify the patch without executing it
+        id: validate
+        run: python3 ci/publish_utlx_draft.py check
+
+  publish:
+    if: ${{ !inputs.dry_run }}
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Push a new branch and open a draft PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UTLX_VALIDATED_TREE: ${{ needs.validate.outputs.tree }}
+        run: python3 ci/publish_utlx_draft.py publish

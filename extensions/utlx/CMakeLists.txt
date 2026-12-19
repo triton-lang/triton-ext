@@ -87,9 +87,27 @@ add_library(${TRITON_EXT_NAME} SHARED
     tlx/dialect/lib/Analysis/LayoutPropagation.cpp
     # Runtime op creation
     ops/NewOps.cpp
+    # Layout passes
+    passes/DotOperandLocalLoad.cpp
+    passes/KeepLoadLayout.cpp
+    passes/LinearReductions.cpp
+    passes/ContractToFma.cpp
+    passes/PinnedLayouts.cpp
+    passes/RematDotOperandSlices.cpp
     # Ported passes - NVIDIA
     passes/nvidia/PruneUnusedBarriers.cpp
-    passes/nvidia/PingPong.cpp)
+    passes/nvidia/PingPong.cpp
+    passes/nvidia/LowerWarpBarrierArrive.cpp
+    passes/nvidia/OptimizeDescriptorEncoding.cpp
+    # Ported passes - AMD
+    passes/amd/OptimizeDescriptorEncoding.cpp
+    passes/amd/FallbackAsyncCopy.cpp
+    passes/amd/UnalignedVectorLoad.cpp
+    passes/amd/BufferOps.cpp
+    passes/amd/LowerRematerializedRange.cpp
+    passes/amd/ScaledDotRegisterClass.cpp
+    passes/amd/LowerWaveVote.cpp
+    passes/amd/ContractFloatOps.cpp)
 add_dependencies(${TRITON_EXT_NAME} uTLXTableGen)
 
 target_compile_definitions(${TRITON_EXT_NAME} PRIVATE
@@ -168,6 +186,68 @@ if(EXISTS "${_utlx_ttng_ops_td}")
     endif()
 endif()
 
+# Likewise, Triton main removed CatOp (triton-lang/triton#11293); release/3.8,
+# upstream's and ROCm's, still emits tt.cat for tl.cat(..., can_reorder=True).
+set(_utlx_tt_ops_td
+    "${TRITON_WHEEL_INCLUDE_DIR}/triton/Dialect/Triton/IR/TritonOps.td")
+if(EXISTS "${_utlx_tt_ops_td}")
+    file(READ "${_utlx_tt_ops_td}" _utlx_tt_ops_td_content)
+    string(FIND "${_utlx_tt_ops_td_content}" "def TT_CatOp" _utlx_cat_op_pos)
+    if(NOT _utlx_cat_op_pos EQUAL -1)
+        message(STATUS "uTLX: TT_CatOp found — enabling UTLX_TRITON_HAS_CAT_OP")
+        target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_CAT_OP)
+    endif()
+    # Triton 3.9 added tt.atomic_load / tt.atomic_poll / tt.atomic_store
+    # (triton-lang/triton#11591); release/3.8 has none of them.
+    string(FIND "${_utlx_tt_ops_td_content}" "def TT_AtomicStoreOp"
+           _utlx_atomic_store_op_pos)
+    if(NOT _utlx_atomic_store_op_pos EQUAL -1)
+        message(STATUS "uTLX: TT_AtomicStoreOp found — enabling UTLX_TRITON_HAS_ATOMIC_LOAD_STORE")
+        target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_ATOMIC_LOAD_STORE)
+    endif()
+endif()
+
+# ttg.local_gather / ttg.local_scatter back tlx.local_gather / local_scatter;
+# without them those two ops are not registered and decline at runtime.
+set(_utlx_ttg_ops_td
+    "${TRITON_WHEEL_INCLUDE_DIR}/triton/Dialect/TritonGPU/IR/TritonGPUOps.td")
+if(EXISTS "${_utlx_ttg_ops_td}")
+    file(READ "${_utlx_ttg_ops_td}" _utlx_ttg_ops_td_content)
+    string(FIND "${_utlx_ttg_ops_td_content}" "def TTG_LocalScatterOp"
+           _utlx_local_scatter_op_pos)
+    if(NOT _utlx_local_scatter_op_pos EQUAL -1)
+        message(STATUS "uTLX: TTG_LocalScatterOp found — enabling UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER")
+        target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_HAS_LOCAL_GATHER_SCATTER)
+    endif()
+endif()
+
+# Triton 3.9 replaced the cache/evict enums of LoadOp and
+# AsyncCopyGlobalToLocalOp with one cachePolicy attr. Triton main reports 3.9
+# too, so unlike the changes above this one can be gated on TRITON_VERSION.
+# UTLX_TRITON_GE_3_9 is set for Triton 3.9 and newer.
+set(_utlx_triton_version_h "${TRITON_WHEEL_INCLUDE_DIR}/triton/Version.h")
+file(STRINGS "${_utlx_triton_version_h}" _utlx_triton_version_line
+     REGEX "#define TRITON_VERSION ")
+if(NOT _utlx_triton_version_line MATCHES "\"([0-9]+\\.[0-9]+)")
+    message(FATAL_ERROR "uTLX: no TRITON_VERSION in ${_utlx_triton_version_h}")
+endif()
+if(CMAKE_MATCH_1 VERSION_GREATER_EQUAL 3.9)
+    message(STATUS "uTLX: Triton ${CMAKE_MATCH_1} — enabling UTLX_TRITON_GE_3_9")
+    target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_GE_3_9)
+endif()
+
+# The triton-utlx-rocm package builds against triton-rocm rather than Triton
+# main; UTLX_TRITON_ROCM guards the source changes that needs. Direct CMake
+# builds can pass -DUTLX_TRITON_ROCM=ON.
+option(UTLX_TRITON_ROCM "Build against triton-rocm (triton-utlx-rocm)" OFF)
+if(SKBUILD_PROJECT_NAME STREQUAL "triton_utlx_rocm")
+    set(UTLX_TRITON_ROCM ON)
+endif()
+if(UTLX_TRITON_ROCM)
+    message(STATUS "uTLX: building against triton-rocm — enabling UTLX_TRITON_ROCM")
+    target_compile_definitions(${TRITON_EXT_NAME} PRIVATE UTLX_TRITON_ROCM)
+endif()
+
 # Shared compile flags + link-only-against-libtriton (single source of truth).
 target_link_libraries(${TRITON_EXT_NAME} PRIVATE triton_ext::plugin)
 # uTLX additionally disables C++ exceptions.
@@ -185,4 +265,8 @@ install(TARGETS ${TRITON_EXT_NAME} LIBRARY DESTINATION utlx_plugin)
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/python/utlx_plugin.pth"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/_utlx_autoregister.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/python/_utlx_fbtriton.py"
     DESTINATION .)
+# The pytest plugin goes there too, so importing it does not import utlx_plugin
+# (and with it Triton) in every pytest run.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/python/_utlx_pytest.py" DESTINATION .)
