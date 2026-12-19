@@ -271,23 +271,31 @@ static bool clampShiftsWholeTile(Value start, Operation *allowedStore) {
   for (Value x : {mul.getLhs(), mul.getRhs()})
     if (!matchPattern(x, m_Constant()) && !x.hasOneUse())
       return false;
+  const auto leaks = [](Operation *op) {
+    return isa<triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+               triton::AtomicStoreOp, triton::PrintOp, triton::AssertOp,
+               triton::CallOp>(op);
+  };
   llvm::SmallVector<Value, 8> work{start};
   llvm::DenseSet<Operation *> seen;
   while (!work.empty()) {
     Value cur = work.pop_back_val();
     for (Operation *u : cur.getUsers()) {
-      if (!seen.insert(u).second)
+      // A yielded value comes back as the loop's arguments and results.
+      if (u->hasTrait<OpTrait::IsTerminator>())
+        u = u->getParentOp();
+      if (!seen.insert(u).second || u == allowedStore)
         continue;
-      if (u == allowedStore)
-        continue;
-      if (isa<triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
-              triton::AtomicStoreOp, triton::PrintOp, triton::AssertOp,
-              triton::CallOp>(u))
+      const bool writes =
+          u->walk([&](Operation *in) {
+             return leaks(in) ? WalkResult::interrupt() : WalkResult::advance();
+           }).wasInterrupted();
+      if (writes)
         return false;
-      if (u->getNumRegions() > 0)
-        return false;
-      for (Value res : u->getResults())
-        work.push_back(res);
+      for (Region &region : u->getRegions())
+        for (Block &block : region)
+          llvm::append_range(work, block.getArguments());
+      llvm::append_range(work, u->getResults());
     }
   }
   return true;
