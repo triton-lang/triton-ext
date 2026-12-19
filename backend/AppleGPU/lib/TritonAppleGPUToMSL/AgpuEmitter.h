@@ -14,6 +14,7 @@
 #include "agpu/bind/LayoutBind.h"
 #include "agpu/bind/SymbolTable.h"
 #include "agpu/emit/Emit.h"
+#include "agpu/emit/EmitElection.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -78,6 +79,7 @@ private:
   void registerArithHandlers(); // elementwise, compare
   void registerValueHandlers(); // grid, splat, constant
   void registerRangeHandler();
+  void registerRebindHandler(); // expand_dims, broadcast, convert_layout
   void registerAddPtrHandler();
   void registerMemoryHandler(); // load, store
 
@@ -272,7 +274,7 @@ private:
 
   // Sums every step of a chained addptr (row + col, etc).
   PtrOffset offsetSum(agpu::ValueId basePtr, int64_t reg,
-                      const agpu::msl::Str &added);
+                      const PtrOffset &added);
 
   void inheritOffset(agpu::ValueId from, int64_t fromReg, agpu::ValueId to,
                      int64_t toReg);
@@ -286,7 +288,7 @@ private:
   agpu::msl::Expr *maskAt(const agpu::OpView &o, std::size_t maskIndex,
                           int64_t reg);
 
-  bool addressesAreRedundant(Value ptr);
+  agpu::AddressSpread spreadOf(Value ptr);
 
   agpu::Decision emitLoad(const agpu::OpView &o, std::size_t maskIndex);
   agpu::Decision emitStore(const agpu::OpView &o, std::size_t maskIndex);
@@ -295,6 +297,7 @@ private:
   agpu::Decision emitSplatOp(const agpu::OpView &o);
   agpu::Decision emitConstantOp(const agpu::OpView &o);
   agpu::Decision emitMakeRangeOp(const agpu::OpView &o);
+  agpu::Decision emitRebindOp(const agpu::OpView &o);
 
   agpu::Decision emitElementwiseOp(const agpu::OpView &o);
   agpu::Decision emitCompareOp(const agpu::OpView &o);

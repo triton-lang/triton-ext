@@ -40,15 +40,15 @@ am::Expr *AgpuEmitter::addressAt(agpu::ValueId ptr, int64_t reg) {
   return nullptr;
 }
 
-bool AgpuEmitter::addressesAreRedundant(Value ptr) {
+agpu::AddressSpread AgpuEmitter::spreadOf(Value ptr) {
   auto ptrTy =
       ptr ? dyn_cast<RankedTensorType>(ptr.getType()) : RankedTensorType();
   if (!ptrTy)
-    return true;
+    return agpu::AddressSpread{0, 0, /*scalar=*/true};
   const LinearLayout ll = gpu::toLinearLayout(ptrTy);
   MLIRContext *ctx = ptrTy.getContext();
-  return freeBitsOf(ll, ctx, lldim::Lane) != 0 ||
-         freeBitsOf(ll, ctx, lldim::Warp) != 0;
+  return agpu::AddressSpread{freeBitsOf(ll, ctx, lldim::Lane),
+                             freeBitsOf(ll, ctx, lldim::Warp)};
 }
 
 am::Expr *AgpuEmitter::maskAt(const agpu::OpView &o, std::size_t maskIndex,
@@ -127,6 +127,7 @@ void AgpuEmitter::registerHandlers() {
   registerArithHandlers();
   registerValueHandlers();
   registerRangeHandler();
+  registerRebindHandler();
   registerAddPtrHandler();
   registerMemoryHandler();
 }
@@ -199,6 +200,8 @@ agpu::Decision AgpuEmitter::walkOp(Operation *op) {
     view.ints.push_back((int64_t)pid.getAxisAsInt());
   if (auto np = dyn_cast<triton::GetNumProgramsOp>(op))
     view.ints.push_back((int64_t)np.getAxisAsInt());
+  if (auto ed = dyn_cast<triton::ExpandDimsOp>(op))
+    view.ints.push_back((int64_t)ed.getAxis());
   std::vector<ConstantValue> konst;
   if (auto k = dyn_cast<arith::ConstantOp>(op))
     konst = constantsOf(k);

@@ -35,7 +35,9 @@ add_mlir_library(TritonAppleGPUBackend
     ${TO_MSL}/AgpuEmitter.cpp
     ${TO_MSL}/AgpuHandlersArith.cpp
     ${TO_MSL}/AgpuHandlersMemory.cpp
+    ${TO_MSL}/AgpuHandlersRebind.cpp
     ${TO_MSL}/AgpuHandlersValue.cpp
+    ${TO_MSL}/AgpuLayout.cpp
 
     agpu/src/Printer.cpp
 

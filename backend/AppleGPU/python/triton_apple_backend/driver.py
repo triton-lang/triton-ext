@@ -5,11 +5,13 @@
 Pointer arguments are MPS tensors, dispatched zero-copy on torch's own stream.
 """
 
+import math as _math
 import os as _os
 import re as _re
 import sys as _sys
 import struct as _struct
-from triton.backends.driver import DriverBase, decompose_descriptor, expand_signature
+from triton.backends.driver import (DriverBase, TensorDescABI,
+                                    decompose_descriptor, expand_signature)
 from triton.runtime.errors import OutOfResources
 from triton.tools.tensor_descriptor import TensorDescriptor
 from triton_apple_backend.hw_constants import TARGET as _TARGET
@@ -42,7 +44,7 @@ class _TorchRuntime:
         return self.torch.device("mps", 0)
 
     def empty_cache(self):
-        return self.torch.empty(256 * 1024 * 1024 // 4,
+        return self.torch.empty(64 * 1024 * 1024 // 4,
                                 dtype=self.torch.int32,
                                 device='mps')
 
@@ -97,9 +99,17 @@ def _compute_scalar_layout(scalar_types):
     return current, offsets
 
 
+def _pack_float(fmt, val):
+    """Overflows to infinity, as a C cast does; struct raises instead."""
+    try:
+        return _struct.pack("<" + fmt, val)
+    except OverflowError:
+        return _struct.pack("<" + fmt, _math.copysign(_math.inf, val))
+
+
 def _f32_to_bf16(val):
     """Round to nearest even, as torch and CUDA do."""
-    bits = _struct.unpack('<I', _struct.pack('<f', val))[0]
+    bits = _struct.unpack('<I', _pack_float('f', val))[0]
     if (bits & 0x7FFFFFFF) > 0x7F800000:
         # Truncating a NaN whose payload is all below bit 16 leaves infinity.
         return (bits >> 16) | 0x0040
@@ -114,6 +124,10 @@ def _pack_scalars(scalar_types, scalar_values, total_size, offsets):
             val = 1 if val else 0
         elif ty == "bf16":
             _struct.pack_into("<H", buf, offset, _f32_to_bf16(float(val)))
+            continue
+        elif ty in ("fp16", "fp32", "fp64"):
+            packed = _pack_float(fmt, float(val))
+            buf[offset:offset + len(packed)] = packed
             continue
         # The GPU reads this buffer little-endian whatever the host is.
         _struct.pack_into("<" + fmt, buf, offset, val)
@@ -184,13 +198,13 @@ class MetalLauncher:
             i for i, (k, ty) in enumerate(self.signature.items())
             if ty == 'constexpr')
 
-        # Apple GPUs have no hardware TMA, so tensordesc_meta is always None.
-        # Descriptors decompose to (ptr, *shape, *strides, padding, tf32,
-        # *shape, *strides).
+        # Apple GPUs have no hardware TMA, so descriptors decompose to
+        # (ptr, *shape, *strides, padding, tf32, *shape, *strides).
         non_constexpr_sig = [
             ty for ty in self.signature.values() if ty != 'constexpr'
         ]
-        expanded = expand_signature(non_constexpr_sig, None, None)
+        expanded = expand_signature(non_constexpr_sig,
+                                    TensorDescABI.DECOMPOSED)
 
         # Scalars pack into one device buffer, so IR param order is
         # [pointers, packed_scalar_buf, system_values]. Tuple args flatten

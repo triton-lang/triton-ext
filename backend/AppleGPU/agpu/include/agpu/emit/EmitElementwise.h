@@ -11,8 +11,8 @@
 
 namespace agpu {
 
-// Operand promotion and result type both come from `typesFor`: `divui` on an
-// i32 reads both operands as uint and declares its result uint.
+// Operand promotion comes from `typesFor`: `divui` on an i32 reads both
+// operands as uint.
 inline msl::Expr *ewExpr(msl::Context &c, EwOp op, ElemType elem, msl::Expr *a,
                          msl::Expr *b) {
   // MSL has no 1-bit arithmetic, so on i1 three operators differ from their

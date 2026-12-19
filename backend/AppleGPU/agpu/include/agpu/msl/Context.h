@@ -66,6 +66,13 @@ public:
 
   Expr *add(Expr *a, Expr *b) { return binary(BinOp::Add, a, b); }
 
+  // A null condition means "always", as in `guarded`.
+  Expr *allOf(Expr *a, Expr *b) {
+    if (!a || !b)
+      return a ? a : b;
+    return binary(BinOp::LAnd, a, b);
+  }
+
   Expr *chain(BinOp op, const std::vector<Expr *> &parts) {
     if (parts.empty())
       return lit(0);

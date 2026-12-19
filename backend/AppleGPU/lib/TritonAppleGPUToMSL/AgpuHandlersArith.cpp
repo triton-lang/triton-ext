@@ -46,9 +46,11 @@ agpu::Decision AgpuEmitter::emitElementwiseOp(const agpu::OpView &o) {
 
   const agpu::ElemType operand =
       elemOf(o.operands[0]) ? *elemOf(o.operands[0]) : ready.elem;
-  const agpu::EwTypes t = agpu::typesFor(ew, operand);
+  // Keep the operand's signedness so later signed ops stay signed.
+  agpu::ElemType result = agpu::typesFor(ew, operand).result;
+  result.isUnsigned = operand.isUnsigned;
 
-  return emitPerRegister(o, ready.regs, t.result, 'e', [&](int64_t r) {
+  return emitPerRegister(o, ready.regs, result, 'e', [&](int64_t r) {
     RegValue v;
     v.value = agpu::ewExpr(mc, ew, operand, mc.var(a.at(r)), mc.var(b.at(r)));
     return v;
