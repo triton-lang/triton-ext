@@ -78,7 +78,7 @@ inline constexpr int64_t kAccBytes = 4;
 // `planTileActions` takes this as its bit-width argument.
 inline constexpr int64_t kAccBits = kAccBytes * 8;
 
-// Single source of truth for Apple simdgroup 8x8 `thread_elements()` lane map:
+// Which cells of a simdgroup 8x8 a lane's `thread_elements()` are:
 //   row(lane)    = ((lane >> 1) & 3) | (((lane >> 4) & 1) << 2)
 //   col(lane, i) = ((lane & 1) << 1) | (((lane >> 3) & 1) << 2) | i
 inline constexpr int64_t kFragElemsPerLane = 2;

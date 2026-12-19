@@ -48,8 +48,7 @@ static std::optional<agpu::TileView> paddedView(gpu::PaddedSharedEncodingAttr p,
   return v;
 }
 
-// Precomputed offset -> coordinate table for a MemDescType's LinearLayout,
-// avoiding rebuilding `toLinearLayout(mt)` inside swizzle search loops.
+// The coordinate at every offset of a MemDescType.
 struct MemDescCoordTable {
   std::vector<agpu::TileView::Coord> coords;
 

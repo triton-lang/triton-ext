@@ -21,8 +21,7 @@ namespace agpu {
 
 // ── what the IR tells us ──────────────────────────────────────────────────
 
-// Explicit operand source & C drain classifications (single source of truth
-// instead of inspecting scattered booleans).
+// Where each operand is read from, and where C goes.
 enum class ASource { Staged, InPlace, Direct, Regs };
 enum class BSource { Staged, InPlace };
 enum class CDrain { Pool, Direct, Rename };

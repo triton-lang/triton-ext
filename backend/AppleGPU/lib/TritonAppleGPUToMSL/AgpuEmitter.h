@@ -169,8 +169,6 @@ struct BodyState {
 
   std::map<agpu::ValueId, agpu::MemDesc> memDescOf;
 
-  // Single cached DotPlan per tt.dot within this body build (invalidated
-  // automatically on rollK rebuild when BodyState is reconstructed).
   llvm::DenseMap<Operation *, agpu::Plan> dotPlanCache;
 
   // Metal admits a threadgroup declaration only in a kernel.
@@ -186,8 +184,6 @@ public:
 
   LogicalResult emit();
 
-  // Centralized synchronization check driving assert halting and barrier
-  // reasoning.
   static bool opMaySynchronize(Operation *o);
 
 private:

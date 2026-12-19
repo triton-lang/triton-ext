@@ -85,8 +85,7 @@ struct ReduceThroughConvert : public OpRewritePattern<tt::ReduceOp> {
 
   LogicalResult matchAndRewrite(tt::ReduceOp red,
                                 PatternRewriter &rewriter) const override {
-    // Support both 1D->scalar reductions and 2D row/col reductions (converting
-    // the smaller 1D result instead of the 2D input).
+    // A 2D reduction converts its smaller 1D result instead of the input.
     const bool hasTensorResult = llvm::any_of(red.getResults(), [](Value r) {
       return isa<RankedTensorType>(r.getType());
     });

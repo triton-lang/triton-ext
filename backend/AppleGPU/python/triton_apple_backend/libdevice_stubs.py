@@ -58,6 +58,15 @@ def _metal1(x, NAME: tl.constexpr):
 
 
 @triton.jit
+def _metal1_int(x, NAME: tl.constexpr):
+    return tl.inline_asm_elementwise(NAME,
+                                     "=r,r", [x],
+                                     dtype=tl.int32,
+                                     is_pure=True,
+                                     pack=1)
+
+
+@triton.jit
 def _metal2(x, y, NAME: tl.constexpr):
     res = tl.inline_asm_elementwise(
         NAME,
@@ -104,7 +113,7 @@ def _pow_mag(ax, y):
     # |ax|**y via compensated product (Metal has no f64). ax**y =
     # 2**(y*log2(ax)); t = y*log2(ax) kept as a (hi, lo) double-single pair,
     # then 2**t = 2**ki1 * 2**ki2 * 2**frac so ki == 128 does not overflow
-    # before multiplying by 2**frac (e.g. 2**127.9 is finite!).
+    # before the multiply by 2**frac.
     lg = tl.log2(ax)
     hi = y * lg
     e = _fma(y, lg, -hi)
@@ -337,11 +346,7 @@ def _trunc(x):
 
 @triton.jit
 def _signbit(x):
-    return tl.inline_asm_elementwise("agpu.math.signbit",
-                                     "=r,r", [tl.cast(x, tl.float32)],
-                                     dtype=tl.int32,
-                                     is_pure=True,
-                                     pack=1)
+    return _metal1_int(tl.cast(x, tl.float32), "agpu.math.signbit")
 
 
 @triton.jit
@@ -365,7 +370,7 @@ def _finitef(x):
 
 @triton.jit
 def _div_rz(x, y):
-    # IEEE-754 float division rounded toward zero (NOT integer truncation!).
+    # Float division rounded toward zero, not integer truncation.
     xf = tl.cast(x, tl.float32)
     yf = tl.cast(y, tl.float32)
     q = tl.math.div_rn(xf, yf)
@@ -612,8 +617,7 @@ def _y1(x):
 
 @triton.jit
 def _nextafter(x, y):
-    # Bit-space comparison and stepping so Apple GPU FTZ never conflates
-    # subnormals with 0.0f.
+    # On the bits, since the ALU reads a subnormal as zero.
     xf = tl.cast(x, tl.float32)
     yf = tl.cast(y, tl.float32)
     xb = xf.to(tl.uint32, bitcast=True)
@@ -661,8 +665,8 @@ def _ilogb(x):
 
 @triton.jit
 def _ldexp(x, n):
-    # Apply exponent shift in three clamped stages of [-126, 127] so full
-    # normal+subnormal range works, and handle extreme |n| > 278 cleanly.
+    # Three stages within [-126, 127] reach every shift between a subnormal and
+    # the largest float.
     xf = tl.cast(x, tl.float32)
     ni = tl.cast(n, tl.int32)
     k = tl.minimum(tl.maximum(ni, -378), 378)
@@ -683,20 +687,12 @@ def _ldexp(x, n):
 
 @triton.jit
 def _popc(x):
-    return tl.inline_asm_elementwise("agpu.math.popc",
-                                     "=r,r", [x],
-                                     dtype=tl.int32,
-                                     is_pure=True,
-                                     pack=1)
+    return _metal1_int(x, "agpu.math.popc")
 
 
 @triton.jit
 def _clz(x):
-    return tl.inline_asm_elementwise("agpu.math.clz",
-                                     "=r,r", [x],
-                                     dtype=tl.int32,
-                                     is_pure=True,
-                                     pack=1)
+    return _metal1_int(x, "agpu.math.clz")
 
 
 COMPOSITES = {

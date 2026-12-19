@@ -1,6 +1,7 @@
 // Re-lays an MMA epilogue store into a blocked layout whose #mma -> #blocked
 // convert is a within-warp shuffle.
 
+#include "../TritonAppleGPUToMSL/AgpuLayout.h"
 #include "Dialect/TritonAppleGPU/IR/Dialect.h"
 #include "TritonAppleGPUTransforms/Passes.h"
 #include "agpu/core/Units.h"
@@ -24,73 +25,14 @@ namespace mlir::triton::applegpu {
 
 namespace {
 
-static bool dimIsZeroOn(const LinearLayout &ll, StringAttr inDim,
-                        StringAttr outDim) {
-  if (!ll.hasInDim(inDim) || !ll.hasOutDim(outDim))
-    return true;
-  const int n = ll.getInDimSizeLog2(inDim);
-  for (int b = 0; b < n; ++b)
-    if (ll.getBasis(inDim, b, outDim) != 0)
-      return false;
-  return true;
-}
-
-// Matches `AgpuLayout::composedShuffle`'s exact in-warp shuffle condition:
-// zero lane->reg transposition, no cross-warp/block movement, and warp bits
-// preserved modulo free source warp bits.
 static bool cvtNeedsSharedMemoryForTypes(RankedTensorType srcTy,
                                          RankedTensorType dstTy) {
   if (cvtReordersRegisters(srcTy, dstTy))
     return false;
-  LinearLayout srcLL = ttg::toLinearLayout(srcTy);
-  LinearLayout dstLL = ttg::toLinearLayout(dstTy);
-  const auto resOuts = llvm::to_vector(dstLL.getOutDimNames());
-  const auto srcOuts = llvm::to_vector(srcLL.getOutDimNames());
-  if (srcOuts.size() != resOuts.size())
-    return true;
-  LinearLayout srcAligned = srcLL.transposeOuts(resOuts);
-  if (!srcAligned.isSurjective())
-    return true;
-  for (StringAttr outD : resOuts)
-    if (dstLL.getOutDimSize(outD) > srcAligned.getOutDimSize(outD))
-      return true;
-
-  MLIRContext *ctx = srcTy.getContext();
-  const StringAttr kReg = StringAttr::get(ctx, lldim::Register);
-  const StringAttr kLane = StringAttr::get(ctx, lldim::Lane);
-  const StringAttr kWarp = StringAttr::get(ctx, lldim::Warp);
-  const StringAttr kBlock = StringAttr::get(ctx, lldim::Block);
-
-  const LinearLayout cvt = dstLL.invertAndCompose(srcAligned);
-  if (!dimIsZeroOn(cvt, kReg, kWarp) || !dimIsZeroOn(cvt, kReg, kBlock) ||
-      !dimIsZeroOn(cvt, kLane, kWarp) || !dimIsZeroOn(cvt, kLane, kBlock) ||
-      !dimIsZeroOn(cvt, kLane, kReg) || !dimIsZeroOn(cvt, kWarp, kReg) ||
-      !dimIsZeroOn(cvt, kWarp, kLane) || !dimIsZeroOn(cvt, kWarp, kBlock))
-    return true;
-
-  // Check warp identity modulo free source warp bits.
-  unsigned srcFreeWarp = 0;
-  if (srcAligned.hasInDim(kWarp)) {
-    const int n = srcAligned.getInDimSizeLog2(kWarp);
-    for (int b = 0; b < n; ++b) {
-      bool allZero = true;
-      for (StringAttr outD : srcAligned.getOutDimNames())
-        if (srcAligned.getBasis(kWarp, b, outD) != 0)
-          allZero = false;
-      if (allZero)
-        srcFreeWarp |= (1u << b);
-    }
-  }
-  if (cvt.hasInDim(kWarp) && cvt.hasOutDim(kWarp)) {
-    const int n = cvt.getInDimSizeLog2(kWarp);
-    for (int b = 0; b < n; ++b) {
-      const int32_t mapped = cvt.getBasis(kWarp, b, kWarp);
-      if ((mapped & ~static_cast<int32_t>(srcFreeWarp)) != (1 << b) &&
-          (srcFreeWarp & (1u << b)) == 0)
-        return true;
-    }
-  }
-  return false;
+  const bridge::LayoutCache layouts(srcTy.getContext());
+  bool replicated = false;
+  return !bridge::composedShuffle(layouts, srcTy, dstTy, {}, replicated)
+              .usable();
 }
 
 static bool isRelayableLayoutParametricOp(Operation *op) {
@@ -213,8 +155,8 @@ class StoreShuffleLayoutPass
       newOperands.push_back(re);
     }
 
-    // Insert at the original op's site to preserve LICM hoisting rather than
-    // sinking loop-invariant address math into the store's block.
+    // At the original's site, so math hoisted out of the store's loop stays
+    // out.
     OpBuilder::InsertionGuard g(b);
     b.setInsertionPoint(def);
     auto newResTy =
@@ -314,7 +256,7 @@ class StoreShuffleLayoutPass
         continue;
 
       OpBuilder b(store);
-      DenseMap<std::pair<Value, Attribute>, Value> memo;
+      RelayMemo memo;
 
       Value newPtr = relay(store.getPtr(), wEnc, b, memo);
       if (!newPtr)

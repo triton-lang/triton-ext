@@ -296,8 +296,7 @@ inline msl::Str panelAccName(const PanelTile &t, const PanelNames &nm,
   return nm.acc + join + std::to_string(acc);
 }
 
-// Distinct accumulator count a panel tile declares across all warp blocks.
-// Shared by emitPanelAccumDecls and predictPanelDotSize so they never drift.
+// How many accumulators a panel tile declares across all warp blocks.
 inline int panelAccCount(const WarpProgram &prog, const WarpGrid &grid) {
   int accCount = 0;
   for (int64_t w = 0; w < prog.blockCount(grid.numWarps); ++w)
@@ -306,7 +305,7 @@ inline int panelAccCount(const WarpProgram &prog, const WarpGrid &grid) {
   return accCount;
 }
 
-// Unified rolled/unrolled K-loop emitter shared by EmitDirect and EmitPanel.
+// The K steps of one tile, rolled into a loop or written out.
 template <class StepFn>
 inline void emitMmaKLoop(msl::Context &c, msl::Block &body,
                          const std::vector<WarpSlot> &slots, int64_t kSteps,

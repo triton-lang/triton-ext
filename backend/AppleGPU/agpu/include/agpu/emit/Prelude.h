@@ -376,8 +376,8 @@ inline std::string buildFp8Unpacker(const char *name, int mantBits, int bias,
   return os.str();
 }
 
-// Ring-buffer appender shared by `tt.print` and `tt.assert`. Offsets come
-// straight from `PrintPlan.h` / `AssertPlan.h` so host & device stay in sync.
+// Ring-buffer appender shared by `tt.print` and `tt.assert`, at the offsets of
+// `PrintPlan.h` and `AssertPlan.h`.
 inline std::string buildRecordAppender(const char *name, int headWord,
                                        int maxRecords, int headerWords,
                                        int recordWords,

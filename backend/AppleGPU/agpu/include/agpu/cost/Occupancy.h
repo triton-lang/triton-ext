@@ -14,9 +14,7 @@
 
 namespace agpu::cost {
 
-// What a core hands out across concurrently resident threadgroups on Apple7/8
-// (M1/M2). Measured on M1 Pro: a 20480-byte pool keeps three resident, 20736
-// bytes two.
+// What an Apple7/8 (M1/M2) core hands out across its resident threadgroups.
 inline constexpr int64_t kTGCoreBudgetBytes = 61440;
 
 // The register file, in 32-bit registers per core, and the most one thread may
@@ -28,11 +26,9 @@ inline constexpr int64_t kMaxRegsPerThread = 128;
 inline constexpr int64_t kRegisterGranule = 4;
 inline constexpr int64_t kThreadStep = 64;
 
-// Hardware occupancy parameters per Apple GPU family. Apple7/8 (M1/M2) use a
-// fixed per-core threadgroup memory partition (60 KiB) and static register
-// file (53248 words). Apple9+ (M3/M4/M5) use Dynamic Caching, unifying
-// threadgroup memory, register file, and L1/cache allocation dynamically so
-// there is no hard 60 KiB threadgroup residency cliff.
+// What limits occupancy on each GPU family. Apple7/8 split a core into fixed
+// threadgroup memory and registers; Apple9+ (M3 and later) share one cache
+// between the two.
 struct DeviceProfile {
   int appleFamily = 7;
   int64_t tgCoreBudgetBytes = kTGCoreBudgetBytes;
@@ -55,9 +51,7 @@ struct DeviceProfile {
   static constexpr DeviceProfile apple9(int64_t tgBudget = kTGCoreBudgetBytes) {
     DeviceProfile p;
     p.appleFamily = 9;
-    // Dynamic Caching pools TG memory with L1/registers per core. Keep the
-    // measured 60 KiB default until M3/M4/M5 occupancy curves are benchmarked;
-    // callers can pass an explicit budget for A/B experiments.
+    // The Apple7/8 budget, not fitted to Apple9.
     p.tgCoreBudgetBytes = tgBudget;
     p.dynamicCaching = true;
     p.hasMetal32 = true;

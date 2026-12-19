@@ -61,10 +61,8 @@ agpu::ShufflePlan AgpuEmitter::shuffleFor(RankedTensorType srcTy,
   if (tileElemCount(srcTy) != tileElemCount(resTy))
     return agpu::ShufflePlan();
 
-  // Composed LinearLayout::invertAndCompose fast path: resolves
-  // non-replicated in-warp shuffles in O(log N) basis checks without warp-by-
-  // warp enumeration. Falls back to element-table matching only for replicated
-  // sources or rank-changing reshapes where multiple lanes hold the same value.
+  // Element tables are only needed for a replicated source or a reshape that
+  // changes rank, where several lanes hold the same value.
   bool needsReplicatedFallback = false;
   if (const agpu::ShufflePlan composed = composedShuffle(
           layouts_, srcTy, resTy, order, needsReplicatedFallback);
@@ -426,16 +424,13 @@ agpu::Decision AgpuEmitter::emitRebindOp(const agpu::OpView &o) {
   if (auto ex = res.getDefiningOp<triton::ExpandDimsOp>())
     expandAxis = (int)ex.getAxis();
 
-  // Composed LinearLayout::invertAndCompose rebind: resolves pure
-  // in-register rebinds across all lanes & warps without lane-0 enumeration.
   std::vector<int> fromReg;
   bool mapped = false;
   if (!isReshape)
     mapped = composedRebind(layouts_, srcTy, resTy, expandAxis, fromReg);
 
   if (!mapped) {
-    // Fallback for reshape (element-index flattening) and exotic replicated
-    // layouts where a lane-0 map + cross-thread verification is needed.
+    // Reshapes and some replicated layouts: map lane 0, then verify the rest.
     std::vector<agpu::RegCoord> srcCoords;
     srcCoords.reserve((std::size_t)srcRegs);
     for (int64_t r = 0; r < srcRegs; ++r) {
@@ -620,8 +615,7 @@ agpu::Decision AgpuEmitter::emitJoinSplitOp(const agpu::OpView &o) {
     agpu::ValueNames names = agpu::interleaveNames(plan, *lhs, *rhs);
     if (names.empty())
       return declined(o.name, "a source register was never bound");
-    // Normalize if either operand in a join was widened to f32 while the other
-    // was not; otherwise propagate declaredFor cleanly.
+    // One side of a join may have been widened to f32 and the other not.
     if (isJoin && declaredOf(o.operands[0]) != declaredOf(o.operands[1])) {
       for (std::size_t r = 0; r < plan.from.size(); ++r) {
         const agpu::ValueId srcId =

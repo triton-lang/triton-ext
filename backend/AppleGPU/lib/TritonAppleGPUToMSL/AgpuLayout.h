@@ -41,7 +41,6 @@ inline agpu::BasisRow basisRow(const LinearLayout &ll, MLIRContext *ctx,
   return basisRow(ll, StringAttr::get(ctx, inDim), outDim);
 }
 
-// Cached input-dimension StringAttrs so inner loops avoid repeated lookups.
 struct DimAttrs {
   StringAttr reg, lane, warp, block;
   explicit DimAttrs(MLIRContext *ctx)
@@ -51,8 +50,7 @@ struct DimAttrs {
         block(StringAttr::get(ctx, lldim::Block)) {}
 };
 
-// Cached LinearLayout + DimAttrs facade: avoids rebuilding
-// gpu::toLinearLayout(rt) and StringAttr lookups inside per-register/op loops.
+// gpu::toLinearLayout is too slow to call per register.
 class LayoutCache {
 public:
   explicit LayoutCache(MLIRContext *ctx) : dims_(ctx) {}
@@ -345,19 +343,15 @@ bool rebindAgreesAcrossThreads(RankedTensorType srcTy, RankedTensorType resTy,
                                llvm::ArrayRef<int> fromReg, bool isReshape,
                                int expandAxis = -1);
 
-// Composed layout rebind via LinearLayout::invertAndCompose: resolves
-// a pure in-register mapping across all lanes and warps in O(log N) basis
-// checks without lane-0 enumeration. Returns false when the conversion moves
-// across threads or needs a fallback check.
+// Fills `fromReg` with the source register behind each result register. False
+// when the conversion moves values across threads, or cannot tell.
 bool composedRebind(const LayoutCache &cache, RankedTensorType srcTy,
                     RankedTensorType resTy, int expandAxis,
                     std::vector<int> &fromReg);
 
-// Composed in-warp shuffle plan via LinearLayout::invertAndCompose:
-// verifies warp agreement across all warps and constructs per-register lane
-// maps directly from the composed GF(2) basis. Sets `*needsReplicatedFallback`
-// when `srcTy` is non-invertible (replicated) so the caller can try the
-// element-table fallback.
+// The shuffle that converts `srcTy` to `resTy` inside each warp, unusable when
+// there is none. `needsReplicatedFallback` is set when that is only because
+// several lanes of `srcTy` hold the same value.
 agpu::ShufflePlan composedShuffle(const LayoutCache &cache,
                                   RankedTensorType srcTy,
                                   RankedTensorType resTy,

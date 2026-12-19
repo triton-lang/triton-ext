@@ -1,6 +1,5 @@
-// Helpers.def - single source of truth for prelude helpers: enumerator name,
-// MSL symbol name, and transitive helper dependencies. Emission order follows
-// this file, so every dependency must precede its caller.
+// Helpers.def - the prelude helpers: enumerator, MSL symbol and dependencies.
+// Emission follows this order, so a dependency must precede its caller.
 
 #ifndef HELPER
 #define HELPER(Name, Symbol, Deps)

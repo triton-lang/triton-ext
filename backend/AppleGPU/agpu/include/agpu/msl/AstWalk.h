@@ -154,8 +154,7 @@ void visitBlock(const Block &b, StmtFn onStmt, ExprFn onExpr) {
     visitStmts(s, onStmt, onExpr);
 }
 
-// Mutable expression-slot traversal, generated from Nodes.def so AST passes
-// can replace child expressions in place without per-node switch boilerplate.
+// Visits child expressions by slot, so a pass can replace them in place.
 #define EXPR_NODE(Name, Class)                                                 \
   template <class F>                                                           \
   inline void exprSlotsOf([[maybe_unused]] Class *n, [[maybe_unused]] F &fn) {

@@ -61,8 +61,6 @@ std::vector<ConstantValue> constantsOf(arith::ConstantOp k) {
 
 agpu::Decision AgpuEmitter::dispatchOp(Operation *op,
                                        const agpu::OpView &view) {
-  // Typed MLIR op dispatch: O(1) TypeSwitch + constexpr table probes,
-  // avoiding runtime DispatchTable registration and linear predicate scans.
   const agpu::Decision typed =
       llvm::TypeSwitch<Operation *, agpu::Decision>(op)
           .Case<arith::CmpIOp>([&](auto) { return emitCompareOp(view); })

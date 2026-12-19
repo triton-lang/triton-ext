@@ -36,7 +36,6 @@ inline msl::BinOp epilogueOperator(EpilogueBinOp op) {
   return msl::BinOp::Add;
 }
 
-// Typed epilogue step renderer: no string table lookups during emission.
 inline msl::Expr *epilogueExpr(msl::Context &c, EpilogueOp op, msl::Expr *rhs,
                                msl::Expr *acc, ElemType elem = f32(),
                                MathPolicy policy = MathPolicy::Strict) {

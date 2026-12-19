@@ -248,11 +248,8 @@ PoolNeed AgpuEmitter::poolNeedOf(Operation *op) {
   return need;
 }
 
-// Clamping a window's start moves the whole tile only when nothing else
-// carries the row it came from: `start` must be `x * c` with the multiply
-// the only use of `x`, the epilogue must not read any device window (which
-// would race/double-accumulate on overlapping in-place RMW such as C += A@B),
-// and `start` must not feed any side-effecting op outside this dot's store.
+// A clamped tile overlaps its neighbour, so an epilogue that reads the window
+// it stores to (C += A @ B) would add to the overlap twice.
 static bool epilogueHasWindowRead(const DotShape &shape) {
   for (const DrainStepFact &s : shape.cSteps) {
     if (s.kind == DrainStepFact::Operand::Window)
@@ -264,6 +261,9 @@ static bool epilogueHasWindowRead(const DotShape &shape) {
   return false;
 }
 
+// Clamping a window's start moves the whole tile only when nothing else carries
+// the row it came from: `start` must be `x * c` with the multiply the only use
+// of `x`, and must not reach a write other than this dot's store.
 static bool clampShiftsWholeTile(Value start, Operation *allowedStore) {
   auto mul = start ? start.getDefiningOp<arith::MulIOp>() : arith::MulIOp{};
   if (!mul)
@@ -271,10 +271,16 @@ static bool clampShiftsWholeTile(Value start, Operation *allowedStore) {
   for (Value x : {mul.getLhs(), mul.getRhs()})
     if (!matchPattern(x, m_Constant()) && !x.hasOneUse())
       return false;
-  const auto leaks = [](Operation *op) {
-    return isa<triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
-               triton::AtomicStoreOp, triton::PrintOp, triton::AssertOp,
-               triton::CallOp>(op);
+  const auto writes = [](Operation *op) {
+    return op
+        ->walk([](Operation *in) {
+          return isa<triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+                     triton::AtomicStoreOp, triton::PrintOp, triton::AssertOp,
+                     triton::CallOp>(in)
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        })
+        .wasInterrupted();
   };
   llvm::SmallVector<Value, 8> work{start};
   llvm::DenseSet<Operation *> seen;
@@ -286,11 +292,7 @@ static bool clampShiftsWholeTile(Value start, Operation *allowedStore) {
         u = u->getParentOp();
       if (!seen.insert(u).second || u == allowedStore)
         continue;
-      const bool writes =
-          u->walk([&](Operation *in) {
-             return leaks(in) ? WalkResult::interrupt() : WalkResult::advance();
-           }).wasInterrupted();
-      if (writes)
+      if (writes(u))
         return false;
       for (Region &region : u->getRegions())
         for (Block &block : region)

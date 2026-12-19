@@ -238,8 +238,7 @@ inline Str writtenName(const Stmt *s, bool &escapes) {
   }
 }
 
-// Unified expression effect summary shared by GuardFuse, GuardSink,
-// ValueNumber, and EmitPrune so AST side-effect/aliasing rules stay in sync.
+// What evaluating an expression reads and changes.
 struct ExprEffect {
   PtrSet<Str> reads;
   bool hasCall = false;

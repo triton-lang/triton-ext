@@ -161,8 +161,6 @@ inline bool isEpilogueOp(std::string_view op) {
   return isEpilogueBinary(op) || isEpilogueUnary(op, /*fusableOnly=*/false);
 }
 
-// Typed epilogue operation so plans and emitters carry an enum rather than
-// rescanning string op names on every fragment/lane.
 struct EpilogueOp {
   enum class Kind { Invalid, Binary, Unary };
   Kind kind = Kind::Invalid;

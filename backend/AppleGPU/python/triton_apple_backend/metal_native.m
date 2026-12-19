@@ -15,8 +15,7 @@ using namespace agpu::bridge;
 static id<MTLDevice> g_device = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLCommandBuffer> g_last = nil;
-// GPU-side event ordering consecutive coalesced command buffers on g_queue
-// (Metal may otherwise overlap back-to-back command buffers; issue #192).
+// Orders the batches: Metal may overlap command buffers of one queue.
 static id<MTLEvent> g_event = nil;
 static uint64_t g_eventVal = 0;
 
@@ -31,9 +30,8 @@ struct Inflight {
 };
 static std::deque<Inflight> g_inflight;
 
-// Coalesced batch state (GIL held): consecutive kernel launches share one
-// MTLCommandBuffer + MTLComputeCommandEncoder, flushing every 16 dispatches
-// or on synchronize/CPU-read to eliminate per-launch CB overhead.
+// The open batch (GIL held): launches share one command buffer and encoder,
+// sent every 16 dispatches, on synchronize and before a CPU read.
 static id<MTLCommandBuffer> g_openCB = nil;
 static id<MTLComputeCommandEncoder> g_openEnc = nil;
 static Inflight g_openInflight;
@@ -460,8 +458,6 @@ static bool encodeDispatch(MetalKernelObject *self, const LaunchGeometry &geom,
                         "Metal failed to create command buffer");
         return false;
       }
-      // Serialize this command buffer after the previous committed batch so
-      // back-to-back launches cannot overlap across batch boundaries (#192).
       if (g_eventVal > 0)
         [g_openCB encodeWaitForEvent:g_event value:g_eventVal];
       g_openEnc = [g_openCB computeCommandEncoder];
