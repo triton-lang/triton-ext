@@ -434,19 +434,17 @@ int main() {
     CHECK(!other.any());
   }
 
-  CASE("a key is the magnitude, negated branchlessly under the sign bit");
+  CASE("a key is the magnitude, negated under the sign bit");
   {
     const std::string f = helperSource(Helper::F32Key);
     CHECK_HAS(f, "as_type<uint>(x)");
     CHECK_HAS(f, "0x7fffffff");
-    CHECK_HAS(f, "u >> 31u");
-    CHECK_HAS(f, "(m ^ s) - s");
+    CHECK_HAS(f, "(u & 0x80000000u) != 0u ? -m : m");
 
     const std::string b = helperSource(Helper::Bf16Key);
     CHECK_HAS(b, "as_type<ushort>(x)");
     CHECK_HAS(b, "0x7fff");
-    CHECK_HAS(b, "u >> 15u");
-    CHECK_HAS(b, "(m ^ s) - s");
+    CHECK_HAS(b, "(u & 0x8000u) != 0u ? -m : m");
 
     const std::string mn = helperSource(Helper::F32MaxNan);
     CHECK_HAS(mn, "__agpu_f32_max_nan");

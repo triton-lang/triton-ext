@@ -492,7 +492,14 @@ static PyObject *py_gpu_address(PyObject *, PyObject *const *args,
   });
 }
 
+static PyObject *py_current_stream_id(PyObject *, PyObject *Py_UNUSED(args)) {
+  return guarded([&]() -> PyObject * {
+    return PyLong_FromLongLong(at::mps::getCurrentMPSStream()->unwrap().id());
+  });
+}
+
 static PyMethodDef module_methods[] = {
+    {"current_stream_id", py_current_stream_id, METH_NOARGS, NULL},
     {"load_metallib", AGPU_FASTCALL_CAST(py_load_metallib), METH_FASTCALL,
      NULL},
     {"is_available", py_is_available, METH_NOARGS, NULL},

@@ -98,8 +98,7 @@ class _TorchRuntime:
         return _query_gpu_core_count()
 
     def current_stream_id(self):
-        cur = getattr(self.torch.mps, 'current_stream', None)
-        return int(cur().stream_id) if cur is not None else 0
+        return self.metal.current_stream_id()
 
     def synchronize(self):
         self.torch.mps.synchronize()

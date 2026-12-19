@@ -475,13 +475,12 @@ inline std::string buildSoftMul(const char *name, const char *ty,
 
 inline std::string buildFloatKey(const char *name, const char *inTy,
                                  const char *bitsTy, const char *magMask,
-                                 int signShift) {
+                                 const char *signMask) {
   std::ostringstream os;
   os << "inline int " << name << "(" << inTy << " x) {\n"
      << "  uint u = (uint)as_type<" << bitsTy << ">(x);\n"
      << "  int m = (int)(u & " << magMask << ");\n"
-     << "  int s = -(int)(u >> " << signShift << "u);\n"
-     << "  return (m ^ s) - s;\n"
+     << "  return (u & " << signMask << ") != 0u ? -m : m;\n"
      << "}";
   return os.str();
 }
@@ -947,10 +946,11 @@ inline std::string buildHelperSource(Helper h) {
     return buildSoftMul(hn::SoftMulBf16, "bfloat", 7);
 
   case Helper::F32Key:
-    return buildFloatKey(hn::F32Key, "float", "uint", "0x7fffffffu", 31);
+    return buildFloatKey(hn::F32Key, "float", "uint", "0x7fffffffu",
+                         "0x80000000u");
 
   case Helper::Bf16Key:
-    return buildFloatKey(hn::Bf16Key, "bfloat", "ushort", "0x7fffu", 15);
+    return buildFloatKey(hn::Bf16Key, "bfloat", "ushort", "0x7fffu", "0x8000u");
 
   case Helper::F32Unkey:
     return R"msl(inline float __agpu_f32_unkey(int k) {
