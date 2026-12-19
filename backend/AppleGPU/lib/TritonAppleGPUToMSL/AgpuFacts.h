@@ -117,7 +117,7 @@ struct DrainStepFact {
   // gelu's chain of epilogue ops). Empty: the operand IS the accumulator.
   agpu::msl::SmallVec<DrainBranchLinkFact, 4> branch;
   int branchBase = 0;
-  bool roundBefore = false;
+  bool branchRounded = false;
   std::optional<agpu::ElemType> roundBeforeTo;
   agpu::ElemType stepElem = agpu::f32();
   // Optional epilogue op name override (e.g. "arith.maxnumf" for select/cmpf

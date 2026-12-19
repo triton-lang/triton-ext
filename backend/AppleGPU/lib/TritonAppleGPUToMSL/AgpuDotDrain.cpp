@@ -275,7 +275,6 @@ agpu::Decision AgpuEmitter::resolveDrainSteps(const DotOperands &ops,
     step.op = sf.opOverride.empty() ? sf.op->getName().getStringRef().str()
                                     : sf.opOverride;
     step.resolvedOp = agpu::epilogueOpOf(step.op);
-    step.roundBefore = sf.roundBefore;
     step.roundBeforeTo = sf.roundBeforeTo;
     step.stepElem = sf.stepElem;
     if (sf.roundBeforeTo && *sf.roundBeforeTo == agpu::bf16())
@@ -284,6 +283,7 @@ agpu::Decision AgpuEmitter::resolveDrainSteps(const DotOperands &ops,
     if (sf.kind == DrainStepFact::Operand::AccChain) {
       step.operand.kind = agpu::DrainOperand::Kind::AccChain;
       step.branchBase = sf.branchBase;
+      step.branchRounded = sf.branchRounded;
       for (const DrainBranchLinkFact &lf : sf.branch) {
         agpu::DrainBranchLink link;
         link.op = lf.op->getName().getStringRef().str();

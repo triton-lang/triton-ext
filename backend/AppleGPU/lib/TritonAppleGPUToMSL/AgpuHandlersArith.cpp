@@ -206,21 +206,14 @@ AgpuEmitter::emitConvertCast(const agpu::OpView &o, const Ready &ready,
     return agpu::Decision::emitted();
   }
 
-  // arith.extsi from i1 sign-extends true to all-ones (-1), not +1.
-  // In MSL, `(int)(bool)true` produces +1.
-  if (from.kind == agpu::ElemType::Kind::Int && from.bits == 1 &&
-      !from.isUnsigned && to.kind == agpu::ElemType::Kind::Int && to.bits > 1) {
-    const am::Type toTy = agpu::mslTypeOf(to);
-    am::Expr *minusOne = to.bits < 32 ? (am::Expr *)mc.cast(toTy, mc.lit(-1))
-                                      : (am::Expr *)mc.lit(-1, toTy);
-    am::Expr *zero = to.bits < 32 ? (am::Expr *)mc.cast(toTy, mc.lit(0))
-                                  : (am::Expr *)mc.lit(0, toTy);
+  // A signed true is -1, where MSL's `(int)true` is 1.
+  if (from == agpu::i1())
     return emitPerRegister(o, ready.regs, to, 'x', [&](int64_t r) {
       RegValue v;
-      v.value = mc.ternary(mc.var(a.at(r)), minusOne, zero);
+      v.value = mc.cast(agpu::mslTypeOf(to),
+                        mc.ternary(mc.var(a.at(r)), mc.lit(-1), mc.lit(0)));
       return v;
     });
-  }
 
   agpu_.helpers.require(p);
 

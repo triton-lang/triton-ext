@@ -182,10 +182,11 @@ public:
     if (fn == MathFn2::Divide && policy == MathPolicy::Strict &&
         divideNeedsHelper(elem))
       add(Helper::DivF);
-    if (fn == MathFn2::Min || fn == MathFn2::Max)
-      requireMinMax(fn == MathFn2::Max, compareByFor(elem, policy),
-                    propagateNan);
-    else if (mathWidensToFloat(elem) && elem == bf16())
+    const bool minMax = fn == MathFn2::Min || fn == MathFn2::Max;
+    const CompareBy by = compareByFor(elem, policy);
+    if (minMax)
+      requireMinMax(fn == MathFn2::Max, by, propagateNan);
+    if (elem == bf16() && (!minMax || by == CompareBy::Value))
       add(Helper::RtneBfloat);
   }
 

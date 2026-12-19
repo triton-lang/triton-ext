@@ -85,7 +85,7 @@ DotOperands AgpuEmitter::dotOperandsOf(const agpu::OpView &o) {
     auto ty = dyn_cast<RankedTensorType>(d.shape.cCarried.getType());
     if (ty && (int)coordSourceOf(ty).dims.size() == ty.getRank() &&
         registerCoordAt(ty, 0) &&
-        (!addsC || layoutsInterchangeable(d.shape.cTy, ty))) {
+        (!addsC || layouts_.interchangeable(d.shape.cTy, ty))) {
       d.cOut = idOf(d.shape.cCarried);
       d.cOutTy = ty;
     }
@@ -163,7 +163,7 @@ Value AgpuEmitter::readbackLandingOf(const DotShape &shape, bool fused) {
   // an interchangeable layout.
   const bool addsC = fused ? !zeroSplat(fusedInitOf(shape.cCarried))
                            : !isZeroTensor(idOf(shape.cInput));
-  if (addsC && !layoutsInterchangeable(shape.cTy, ty))
+  if (addsC && !layouts_.interchangeable(shape.cTy, ty))
     return {};
   return landing;
 }
@@ -174,7 +174,7 @@ RankedTensorType AgpuEmitter::renameLandingTypeOf(const DotShape &shape,
   if (!landing)
     return shape.cTy;
   const auto landTy = cast<RankedTensorType>(landing.getType());
-  if (layoutsInterchangeable(shape.cTy, landTy))
+  if (layouts_.interchangeable(shape.cTy, landTy))
     return landTy;
   return shuffleFor(shape.cTy, landTy).usable() ? shape.cTy : landTy;
 }

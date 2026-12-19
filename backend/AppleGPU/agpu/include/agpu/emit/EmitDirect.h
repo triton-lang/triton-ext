@@ -18,6 +18,7 @@
 #include "agpu/plan/ReadbackPlan.h"
 #include "agpu/plan/WarpSlots.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <utility>
@@ -327,7 +328,7 @@ public:
     msl::Expr *cur = value;
     ElemType curElem = f32();
     int stepIdx = 0;
-    std::vector<msl::Expr *> ran{value};
+    std::vector<msl::Expr *> ran{value}, entered;
     auto narrowTo = [&](ElemType dst, msl::Expr *e) -> msl::Expr * {
       if (dst == bf16())
         return c_.call(msl::builtin::helper::RtneBfloat, {e});
@@ -352,14 +353,9 @@ public:
       return epilogueExpr(c_, op, rhs, lhs, ty, t_.mathPolicy);
     };
     for (const DrainStep &st : steps_) {
-      if (st.roundBeforeTo) {
-        if (curElem != *st.roundBeforeTo) {
-          cur = narrowTo(*st.roundBeforeTo, cur);
-          curElem = *st.roundBeforeTo;
-        }
-      } else if (st.roundBefore) {
-        cur = narrowTo(t_.elem, cur);
-        curElem = t_.elem;
+      if (st.roundBeforeTo && curElem != *st.roundBeforeTo) {
+        cur = narrowTo(*st.roundBeforeTo, cur);
+        curElem = *st.roundBeforeTo;
       }
       if (st.stepElem && curElem != *st.stepElem) {
         cur = (*st.stepElem == f32())
@@ -367,10 +363,11 @@ public:
                   : narrowTo(*st.stepElem, cur);
         curElem = *st.stepElem;
       }
+      entered.push_back(cur);
       msl::Expr *rhs = nullptr;
       if (st.operand.kind == DrainOperand::Kind::AccChain) {
-        const int at = st.branchBase < stepIdx ? st.branchBase : stepIdx;
-        msl::Expr *b = ran[(std::size_t)(at < 0 ? 0 : at)];
+        const auto at = (std::size_t)std::clamp(st.branchBase, 0, stepIdx);
+        msl::Expr *b = st.branchRounded ? entered[at] : ran[at];
         if (st.branch.empty() && b == cur) {
           cur = bindOnce(cur, curElem, std::to_string(stepIdx) + "s");
           b = cur;

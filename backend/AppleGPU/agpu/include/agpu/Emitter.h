@@ -41,11 +41,14 @@ public:
 
   msl::Context &context() { return ctx_; }
 
-  // Lets a caller ask what a shape will cost before emitting it, accounting
-  // for live threadgroup allocations (local_alloc, resident operands, scratch)
-  // that coexist with the dot's pool carve.
+  // The part of the live bytes that dot operands kept across a loop take.
+  Bytes residentLive;
+
+  // Lets a caller ask what a shape will cost before emitting it. Residents are
+  // left out of the live bytes: they were chosen to fit around these plans, so
+  // a dot must plan the same before and after they are added.
   Plan planFor(const DotFacts &f) const {
-    const Bytes live = pool.plan().live;
+    const Bytes live = pool.plan().live - residentLive;
     const Bytes avail = budget_ > live ? budget_ - live : Bytes(0);
     return planDot(f, avail, deviceProfile);
   }

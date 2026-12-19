@@ -69,6 +69,7 @@ bool DrainProof::spine(Operation *firstUser) {
                             (vOnRhs && (pred == arith::CmpFPredicate::OGT ||
                                         pred == arith::CmpFPredicate::OGE));
         Value zeroVal;
+        const char *reluOp = "arith.maxnumf";
         if (gtZero && selOp.getTrueValue() == v &&
             splatConstantOf(cmpZero, z1) && z1 == 0.0 &&
             splatConstantOf(selOp.getFalseValue(), z2) && z2 == 0.0) {
@@ -77,6 +78,7 @@ bool DrainProof::spine(Operation *firstUser) {
                    splatConstantOf(cmpZero, z1) && z1 == 0.0 &&
                    splatConstantOf(selOp.getTrueValue(), z2) && z2 == 0.0) {
           zeroVal = selOp.getTrueValue();
+          reluOp = "arith.maximumf"; // a NaN fails `v < 0` and is kept
         }
         if (zeroVal) {
           auto sty = dyn_cast<RankedTensorType>(selOp.getType());
@@ -88,7 +90,7 @@ bool DrainProof::spine(Operation *firstUser) {
                 : sty.getElementType().isF16() ? agpu::f16()
                                                : agpu::f32();
             folded_.push_back({selOp.getOperation(), zeroVal, pendingRoundTo_,
-                               stepElem, "arith.maxnumf", false});
+                               stepElem, reluOp, false});
             pendingRoundTo_.reset();
             out_.chainOps.push_back(cmpOp.getOperation());
             out_.chainOps.push_back(selOp.getOperation());
@@ -120,6 +122,7 @@ bool DrainProof::spine(Operation *firstUser) {
         return fail("a folded value has more than one use");
       fanOut_ = v;
       fanOutStep_ = (int)folded_.size();
+      fanOutRounded_ = pendingRoundTo_.has_value();
     }
     if ((store_ = dyn_cast<triton::StoreOp>(user)))
       break;
@@ -284,7 +287,7 @@ std::string DrainProof::classifyOperand(Value operand, Target &target) {
 // absorbed. `links` come out root-first. False sets `creason`.
 bool DrainProof::accChain(Value operand,
                           agpu::msl::SmallVec<BranchLinkRaw, 4> &links,
-                          int &base, std::string &creason) {
+                          int &base, bool &rounded, std::string &creason) {
   const auto cfail = [&](std::string reason) {
     creason = std::move(reason);
     return false;
@@ -341,6 +344,7 @@ bool DrainProof::accChain(Value operand,
     x = next;
   }
   base = x == root_ ? 0 : fanOutStep_;
+  rounded = x != root_ && fanOutRounded_;
   std::reverse(links.begin(), links.end());
   out_.chainOps.insert(out_.chainOps.end(), branchChainOps.begin(),
                        branchChainOps.end());
@@ -352,13 +356,13 @@ bool DrainProof::foldSteps() {
   for (const FoldedOp &f : folded_) {
     DrainStepFact step;
     step.op = f.op;
-    step.roundBefore = f.roundBeforeTo.has_value();
     step.roundBeforeTo = f.roundBeforeTo;
     step.stepElem = f.stepElem;
     step.opOverride = f.opOverride;
     if (f.selfCombine) {
       step.kind = DrainStepFact::Operand::AccChain;
       step.branchBase = stepIdx;
+      step.branchRounded = true;
       out_.steps.push_back(step);
       ++stepIdx;
       continue;
@@ -377,7 +381,8 @@ bool DrainProof::foldSteps() {
         return fail(creason);
       agpu::msl::SmallVec<BranchLinkRaw, 4> raw;
       std::string breason;
-      if (!accChain(f.operand, raw, step.branchBase, breason))
+      if (!accChain(f.operand, raw, step.branchBase, step.branchRounded,
+                    breason))
         return fail(std::move(breason));
       step.kind = DrainStepFact::Operand::AccChain;
       for (const BranchLinkRaw &lk : raw) {

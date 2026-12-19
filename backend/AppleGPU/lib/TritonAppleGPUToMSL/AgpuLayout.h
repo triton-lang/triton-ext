@@ -16,6 +16,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 
+#include <memory>
 #include <optional>
 #include <set>
 #include <vector>
@@ -60,9 +61,10 @@ public:
 
   const LinearLayout &get(RankedTensorType rt) const {
     const void *key = rt.getAsOpaquePointer();
-    if (auto it = cache_.find(key); it != cache_.end())
-      return it->second;
-    return cache_.try_emplace(key, gpu::toLinearLayout(rt)).first->second;
+    std::unique_ptr<LinearLayout> &slot = cache_[key];
+    if (!slot)
+      slot = std::make_unique<LinearLayout>(gpu::toLinearLayout(rt));
+    return *slot;
   }
 
   int64_t registerCount(RankedTensorType rt) const {
@@ -70,13 +72,16 @@ public:
     return ll.hasInDim(dims_.reg) ? ll.getInDimSize(dims_.reg) : 1;
   }
 
+  // Whether two layouts put the same element in the same register of the same
+  // thread, so a value under one can be renamed to the other.
   bool interchangeable(RankedTensorType a, RankedTensorType b) const {
     return a.getShape() == b.getShape() && get(a) == get(b);
   }
 
 private:
   DimAttrs dims_;
-  mutable llvm::DenseMap<const void *, LinearLayout> cache_;
+  // Callers hold two references at once, so a layout never moves.
+  mutable llvm::DenseMap<const void *, std::unique_ptr<LinearLayout>> cache_;
 };
 
 inline agpu::LayoutSource layoutSourceOf(const LinearLayout &ll,
@@ -195,14 +200,6 @@ inline std::optional<int64_t> flatElemAt(RankedTensorType rt, int reg) {
     return std::nullopt;
 
   return flatIndex(rt.getShape(), *coord);
-}
-
-// Whether two layouts put the same element in the same register of the same
-// thread, so a value under one can be renamed to the other.
-inline bool layoutsInterchangeable(RankedTensorType a, RankedTensorType b) {
-  if (a.getShape() != b.getShape())
-    return false;
-  return gpu::toLinearLayout(a) == gpu::toLinearLayout(b);
 }
 
 // The source element feeding a result register, across a shape change that

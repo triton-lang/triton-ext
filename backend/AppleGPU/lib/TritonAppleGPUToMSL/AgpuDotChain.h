@@ -165,7 +165,7 @@ private:
   static int hopsToStore(Operation *user);
 
   bool accChain(Value operand, agpu::msl::SmallVec<BranchLinkRaw, 4> &links,
-                int &base, std::string &creason);
+                int &base, bool &rounded, std::string &creason);
 
   bool operandPeel(Operation *def) const;
   Value lookThroughPeels(Value x) const;
@@ -185,6 +185,7 @@ private:
   // at which it was reached.
   Value fanOut_;
   int fanOutStep_ = 0;
+  bool fanOutRounded_ = false;
   // A truncf rounds the running value to its target element (f16 or bf16).
   // A rounding not yet consumed by a step is pending; the consuming step
   // records it so the drain replays it in place before any subsequent extf.

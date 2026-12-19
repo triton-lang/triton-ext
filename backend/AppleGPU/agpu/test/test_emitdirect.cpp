@@ -543,7 +543,7 @@ int main() {
     bias.operand.kind = DrainOperand::Kind::Row;
     bias.operand.base = "bptr";
     bias.operand.elem = f16();
-    bias.roundBefore = true;
+    bias.roundBeforeTo = f16();
     emitAccumDeviceStores(c, body, slots, t, {bias}, nm);
     const std::string out = render(body);
     CHECK_HAS(out, "half fr0 = bptr[");

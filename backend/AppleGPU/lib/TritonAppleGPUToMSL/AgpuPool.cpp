@@ -414,6 +414,7 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
     const int64_t curLive = agpu_.pool.plan().live.count();
     agpu_.pool.setLive(
         agpu::Bytes(std::max<int64_t>(0, curLive - prevIt->second)));
+    agpu_.residentLive = agpu_.residentLive - agpu::Bytes(prevIt->second);
     prevIt->second = 0;
   }
   directInvariantA_.clear();
@@ -631,6 +632,7 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
     }
     residents_.push_back(r);
   }
+  agpu_.residentLive = agpu_.residentLive + agpu::Bytes(addedLive);
   funcResidentLive_[func.getOperation()] = addedLive;
   funcPeakPool_.erase(func.getOperation());
 }

@@ -68,7 +68,7 @@ struct DrainOperand {
   bool transposed = false;
 
   // What `base` points at, for the memoised read. Must match the un-memoised
-  // arm's type or `DrainStep::roundBefore` rounds the two differently.
+  // arm's type or `DrainStep::roundBeforeTo` rounds the two differently.
   ElemType elem = f32();
 };
 
@@ -95,15 +95,13 @@ struct DrainStep {
   DrainOperand operand;
   // `Kind::AccChain`: the step's right operand, folded from the running
   // value after `branchBase` steps (0: the accumulator element). Empty means
-  // the operand is that value itself.
+  // the operand is that value itself. `branchRounded`: taken after that step's
+  // `roundBeforeTo`.
   std::vector<DrainBranchLink> branch;
   int branchBase = 0;
-  // Whether the kernel rounded the running value to the tensor's element
-  // before this op consumed it. The drain replays that rounding.
-  bool roundBefore = false;
-  // Explicit intermediate rounding target (e.g. f16 before widening back to
-  // f32) and the element type this step computes in. When `roundBeforeTo` is
-  // set it takes precedence over `roundBefore`.
+  bool branchRounded = false;
+  // What the kernel rounded the running value to before this op consumed it,
+  // and the element type this step computes in.
   std::optional<ElemType> roundBeforeTo;
   std::optional<ElemType> stepElem;
   EpilogueOp resolvedOp = {};
