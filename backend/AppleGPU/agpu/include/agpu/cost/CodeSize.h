@@ -46,6 +46,12 @@ inline constexpr bool foldsWarpsBySlot(int64_t warps, bool keyed) {
   return warps <= (keyed ? kKeyedSlotFoldMaxWarps : kSlotFoldMaxWarps);
 }
 
+// A lone result gives every lane its own slot: the scratch stays small and the
+// lanes do not all read the same address.
+inline constexpr bool publishesEveryLane(int64_t warps, int64_t results) {
+  return results == 1 && warps <= kSlotFoldMaxWarps;
+}
+
 inline constexpr int64_t kRollBatchOpFloor = 400;
 
 // Rolling may add at most 1/this more thread steps.

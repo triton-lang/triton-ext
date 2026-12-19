@@ -167,5 +167,22 @@ int main() {
     CHECK_EQ(p.scratch.slotsPerOperand, 128);
   }
 
+  CASE("one result on few warps gives every lane a slot, otherwise lane 0");
+  {
+    const auto slots = [](int results, int64_t warps) {
+      ReductionFacts f;
+      f.axis = 1;
+      for (int r = 0; r < results; ++r)
+        f.regCoords.push_back(CoordKey({r, 0}));
+      f.laneBases = {1, 2, 4, 8, 16};
+      f.warpBases = {32, 64, 128, 256};
+      f.numWarps = warps;
+      return planReduction(f).scratch.slotsPerOperand;
+    };
+    CHECK_EQ(slots(1, 8), 8 * 32);
+    CHECK_EQ(slots(2, 8), 2 * 8);
+    CHECK_EQ(slots(1, 16), 16);
+  }
+
   return ::agpu_test::report("ReductionPlan");
 }

@@ -65,7 +65,8 @@ struct ReduceStep {
 struct ScratchLayout {
   // numWarps * (uniformLanes ? 1 : warpSize): every warp publishes, including
   // ones outside this reduction's subset. When all 32 lanes already folded to
-  // the same value (`uniformLanes`), only lane 0 publishes (32x less scratch).
+  // the same value, lane 0 may publish alone (`uniformLanes`, 32x less
+  // scratch).
   int64_t slotsPerOperand = 0;
   int64_t warpSize = kWarpSize;
 
@@ -305,7 +306,9 @@ inline ReductionPlan planReduction(const ReductionFacts &f) {
   // numWarps slots per group: every warp publishes, including ones this
   // reduction does not span.
   if (p.crossWarp()) {
-    const bool uni = p.lanesUniform(kWarpSize);
+    const bool uni =
+        p.lanesUniform(kWarpSize) &&
+        !cost::publishesEveryLane(f.numWarps, (int64_t)p.groups.size());
     const int64_t perWarp = uni ? 1 : kWarpSize;
     const int64_t groupSlots = f.numWarps * perWarp;
     p.scratch = ScratchLayout{(int64_t)p.groups.size() * groupSlots, kWarpSize,
