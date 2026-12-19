@@ -11,6 +11,7 @@
 
 namespace agpu::core {
 
+template <class T, unsigned N = 8> using SmallVector = std::vector<T>;
 template <class T, unsigned N = 8> using SmallVec = std::vector<T>;
 
 // Membership only: nothing iterates a `PtrSet`, so it need not be ordered.
@@ -24,6 +25,8 @@ template <class T> using PtrSet = std::unordered_set<T>;
 } // namespace agpu::core
 
 namespace agpu::msl {
+
+using core::SmallVector;
 
 template <class T, unsigned N = 8> using SmallVec = core::SmallVec<T, N>;
 

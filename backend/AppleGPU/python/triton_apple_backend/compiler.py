@@ -4,56 +4,139 @@ MTLComputeCommandEncoder.
 """
 
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 import hashlib
 import os
 import re
 import subprocess
 import tempfile
 
-from triton.backends.compiler import BaseBackend, GPUTarget
+from triton import knobs
+from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes
+from triton_apple_backend.device_assert import extract_assert_layout_text
+from triton_apple_backend.device_print import extract_print_layout_text
 from triton_apple_backend.hw_constants import SG_FRAG_DIM as _SG_FRAG_DIM
 from triton_apple_backend.hw_constants import TARGET as _TARGET
 from triton_apple_backend.hw_constants import target_arch as _target_arch
 from triton_apple_backend import PLUGIN_LIBRARY
 from triton_apple_backend.hw_constants import WARP_SIZE as _WARP_SIZE
+from triton_apple_backend.hw_constants import MAX_PIPELINE_STAGES as _MAX_PIPELINE_STAGES
 
 _plugin = passes.plugin
 
-_MSL_PREAMBLE_END = 'using namespace metal;\n'
+# Set by the emit-msl pass; also spelled in agpu/plan/LaunchPlan.h.
+_GRID_RESIDENCY_ATTR = 'applegpu.grid_coresident'
+_EXPOSES_ADDRESSES_ATTR = 'applegpu.exposes_addresses'
+_READS_ADDRESSES_ATTR = 'applegpu.reads_addresses'
+
+# Also spelled in agpu/plan/PoolPlan.h.
+_POOL_NEEDED_ATTR = 'applegpu.pool_needed_bytes'
+_POOL_LIMIT_ATTR = 'applegpu.pool_limit_bytes'
+_POOL_BYTES_ATTR = 'applegpu.pool_bytes'
+_FP_FUSION_ATTR = 'applegpu.enable_fp_fusion'
+_REFLECT_FTZ_ATTR = 'applegpu.reflect_ftz'
+_FAST_MATH_ATTR = 'applegpu.fast_math'
+_GPU_FAMILY_ATTR = 'applegpu.gpu_family'
 
 
-def _disable_fp_contraction(msl):
-    """Insert the fp-contract pragma for enable_fp_fusion=False. Metal
-    contracts `a*b+c` into an FMA by default and MTLCompileOptions has no knob
-    for it.
-    """
-    pragma = '#pragma METAL fp contract(off)\n'
-    if pragma in msl:
-        return msl
-    at = msl.find(_MSL_PREAMBLE_END)
-    if at < 0:
-        raise RuntimeError(
-            "cannot honour enable_fp_fusion=False: no MSL preamble to anchor "
-            "the fp-contract pragma to")
-    at += len(_MSL_PREAMBLE_END)
-    return msl[:at] + pragma + msl[at:]
+@lru_cache(maxsize=1)
+def apple_gpu_family():
+    """Return Apple GPU family (7=M1, 8=M2, 9=M3/M4, 10=M5). Overrideable via
+    TRITON_APPLE_GPU_FAMILY for cross-family testing."""
+    env = os.environ.get('TRITON_APPLE_GPU_FAMILY')
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            pass
+    for mod_name in ('metal_torch', 'metal_native'):
+        try:
+            mod = __import__(f'triton_apple_backend.{mod_name}',
+                             fromlist=['gpu_family'])
+            fn = getattr(mod, 'gpu_family', None)
+            if fn is not None:
+                fam = int(fn())
+                if fam > 0:
+                    return fam
+        except Exception:
+            continue
+    return 7
+
+
+def metal_language_version():
+    """Metal language standard for `metal` CLI compilation. Defaults to
+    metal3.2; TRITON_APPLE_METAL_VERSION=metal4.0 enables Metal 4 on Apple9+."""
+    req = os.environ.get('TRITON_APPLE_METAL_VERSION', '').strip()
+    if req:
+        if req == 'metal4.0' and apple_gpu_family() < 9:
+            return 'metal3.2'
+        return req
+    return 'metal3.2'
+
+
+@lru_cache(maxsize=1)
+def _metal_compiler_version():
+    try:
+        res = subprocess.run(
+            ['xcrun', '-sdk', 'macosx', 'metal', '--version'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return (res.stdout + res.stderr).strip()
+    except OSError:
+        return ''
+
+
+def _pmaybe_enable_debug(pm):
+    if os.environ.get('TRITON_MSL_DEBUG'):
+        pm.enable_debug()
+
+
+def _fp_fusion_enabled(requested):
+    """Triton's resolution of enable_fp_fusion. A Triton without the
+    force-disable knob has only the default to fall back on."""
+    language = knobs.language
+    if hasattr(language, "fp_fusion_enabled"):
+        return language.fp_fusion_enabled(requested)
+    return language.default_fp_fusion if requested is None else requested
+
+
+@lru_cache(maxsize=1)
+def _metal_compiler_cmd():
+    """Resolve the `metal` binary once per process to avoid repeated xcrun overhead."""
+    try:
+        got = subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metal'],
+                             capture_output=True,
+                             text=True)
+        path = got.stdout.strip()
+        if got.returncode == 0 and path and os.path.isfile(path):
+            return [path]
+    except OSError:
+        pass
+    return ['xcrun', '-sdk', 'macosx', 'metal']
 
 
 def _metallib_from_source(msl):
     with tempfile.TemporaryDirectory() as d:
-        src = os.path.join(d, 'k.metal')
-        air = os.path.join(d, 'k.air')
         lib = os.path.join(d, 'k.metallib')
-        with open(src, 'w') as f:
-            f.write(msl)
-        for argv in ([
-                'xcrun', 'metal', '-c', '-fmetal-math-mode=safe',
-                '-fmetal-math-fp32-functions=fast', src, '-o', air
-        ], ['xcrun', 'metallib', air, '-o', lib]):
-            got = subprocess.run(argv, capture_output=True, text=True)
-            if got.returncode != 0:
-                raise RuntimeError(f"{argv[1]} failed: {got.stderr.strip()}")
+        # Pipe MSL directly into a single `metal` invocation (no .metal or .air
+        # temp files).
+        cmd = [
+            *_metal_compiler_cmd(),
+            f'-std={metal_language_version()}',
+            '-fmetal-math-mode=safe',
+            '-fmetal-math-fp32-functions=fast',
+            '-x',
+            'metal',
+            '-',
+            '-o',
+            lib,
+        ]
+        got = subprocess.run(cmd, input=msl, capture_output=True, text=True)
+        if got.returncode != 0:
+            raise RuntimeError(f"metal failed: {got.stderr.strip()}")
         with open(lib, 'rb') as f:
             return f.read()
 
@@ -67,20 +150,23 @@ def _inert(default):
 @dataclass(frozen=True)
 class MetalOptions:
     num_warps: int = 4
-    num_stages: int = 2
+    num_stages: int = 1
     num_ctas: int = 1
     arch: str = "apple_m"
     backend_name: str = _TARGET
     # SIMD width is 32 on every Apple GPU family; the emitter hardcodes it.
     warp_size: int = _inert(_WARP_SIZE)
 
-    # Triton requires these fields; the emitter does not read them here.
+    # Must equal kSgFragDim in agpu/core/Units.h.
     simdgroup_m: int = _inert(_SG_FRAG_DIM)
     simdgroup_n: int = _inert(_SG_FRAG_DIM)
     simdgroup_k: int = _inert(_SG_FRAG_DIM)
 
     debug: bool = False
-    enable_fp_fusion: bool = True
+    enable_fp_fusion: bool = False
+    enable_reflect_ftz: bool = True
+    apple_fast_math: bool = field(default_factory=lambda: os.environ.get(
+        'TRITON_APPLE_FAST_MATH') == '1')
     launch_cooperative_grid: bool = _inert(False)
     instrumentation_mode: str = "none"
     fpsan_homomorphic_casts: bool = _inert(False)
@@ -130,6 +216,12 @@ class MetalBackend(BaseBackend):
             k: opts[k]
             for k in MetalOptions.__dataclass_fields__ if k in opts
         }
+        # A deeper request compiles to the capped kernel, so it shares that
+        # kernel's cache entry instead of compiling it again.
+        if "num_stages" in args:
+            args["num_stages"] = min(args["num_stages"], _MAX_PIPELINE_STAGES)
+        args["enable_fp_fusion"] = _fp_fusion_enabled(
+            args.get("enable_fp_fusion"))
         return MetalOptions(**args)
 
     def pack_metadata(self, metadata):
@@ -137,13 +229,16 @@ class MetalBackend(BaseBackend):
 
     def get_codegen_implementation(self, options):
 
+        # M and N pad up to whole 8x8 fragments; K is walked in fragment
+        # steps and is not padded.
         def min_dot_size(lhs_type, rhs_type):
-            return (8, 8, 8)
+            return (1, 1, 8)
 
         return {"min_dot_size": min_dot_size}
 
     def get_module_map(self):
-        return {}
+        from triton_apple_backend import libdevice_stubs
+        return {"triton.language.extra.libdevice": libdevice_stubs}
 
     def get_target_name(self, options) -> str:
         return _target_arch(options.arch)
@@ -151,22 +246,53 @@ class MetalBackend(BaseBackend):
     def load_dialects(self, ctx):
         ir.load_dialects(ctx)
 
+    # Environment gates that change emitted code/binaries and so must enter
+    # the cache key. `agpu/test/test_gates.cpp` reads this tuple as text and
+    # fails if any diagnostic gate in `core/Gates.h` appears here.
+    CODEGEN_ENV = ('TRITON_MSL_NO_COMPILE', )
+
     def hash(self):
         h = hashlib.sha256()
+        for name in self.CODEGEN_ENV:
+            # Gates are read with `getenv(...) != nullptr`, so `NAME=` (set,
+            # empty) must hash differently from unset.
+            present = name in os.environ
+            h.update(f"{name}={present}:{os.environ.get(name, '')}".encode())
+        h.update(_metal_compiler_version().encode())
+        h.update(f"gpu_family={apple_gpu_family()}:"
+                 f"metal_ver={metal_language_version()}".encode())
         if PLUGIN_LIBRARY is not None:
             st = PLUGIN_LIBRARY.stat()
             h.update(
                 f"{PLUGIN_LIBRARY}:{st.st_size}:{st.st_mtime_ns}".encode())
-        h.update(__file__.encode())
-        try:
-            h.update(str(os.stat(__file__).st_mtime_ns).encode())
-        except OSError:
-            pass
+        # The whole package, since a libdevice stub is inlined into the kernel
+        # and a cached entry would otherwise outlive the source it came from.
+        for name in sorted(os.listdir(os.path.dirname(__file__))):
+            if not name.endswith('.py'):
+                continue
+            path = os.path.join(os.path.dirname(__file__), name)
+            h.update(name.encode())
+            try:
+                h.update(str(os.stat(path).st_mtime_ns).encode())
+            except OSError:
+                pass
         return f"msl-v0.1-{h.hexdigest()[:16]}"
 
+    @staticmethod
+    def _stamp_module_attrs(mod, options):
+        b = ir.builder(mod.context)
+        mod.set_attr(_GPU_FAMILY_ATTR, b.get_int32_attr(apple_gpu_family()))
+        if options.enable_reflect_ftz:
+            mod.set_attr(_REFLECT_FTZ_ATTR, b.get_unit_attr())
+        if options.apple_fast_math:
+            mod.set_attr(_FAST_MATH_ATTR, b.get_unit_attr())
+        mod.set_attr(_FP_FUSION_ATTR,
+                     b.get_int32_attr(1 if options.enable_fp_fusion else 0))
+
     def make_ttir(self, mod, metadata, options):
+        self._stamp_module_attrs(mod, options)
         pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        _pmaybe_enable_debug(pm)
         passes.common.add_inliner(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
@@ -176,30 +302,48 @@ class MetalBackend(BaseBackend):
         passes.common.add_licm(pm)
         passes.common.add_symbol_dce(pm)
         passes.ttir.add_loop_unroll(pm)
+        _plugin.add_mask_select_arm_loads(pm)
+        passes.common.add_cse(pm)
         pm.run(mod, 'make_ttir')
+        self._stamp_module_attrs(mod, options)
         return mod
 
     def make_ttgir(self, mod, metadata, options):
+        self._stamp_module_attrs(mod, options)
         pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        _pmaybe_enable_debug(pm)
 
+        _plugin.add_roll_batch_axis(pm, [str(options.num_warps)])
         passes.ttir.add_convert_to_ttgpuir(pm, _target_arch(options.arch),
                                            options.num_warps,
                                            options.warp_size, options.num_ctas)
 
         passes.ttgpuir.add_coalesce(pm)
+        _plugin.add_atomic_lane_layout(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
+        _plugin.add_accelerate_matmul(pm)
 
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_optimize_dot_operands(pm, True)
+        passes.common.add_cse(pm)
+        passes.common.add_symbol_dce(pm)
+
+        # Must run after the final remove_layout_conversions or it gets
+        # reverted.
+        _plugin.add_store_shuffle_layout(pm)
+        _plugin.add_reduce_through_layout_change(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
 
         passes.ttgpuir.add_fuse_nested_loops(pm)
         passes.common.add_canonicalizer(pm)
 
-        # No software pipelining: the ttgpuir pipeliner needs an async copy to
-        # overlap and staging here lowers to a synchronous threadgroup copy.
+        # Upstream's pipeliner needs an asynchronous copy, which Metal has not;
+        # this one runs loads ahead into registers instead.
+        _plugin.add_prefetch_loads(pm, [str(options.num_stages)])
+        passes.common.add_canonicalizer(pm)
+        passes.common.add_cse(pm)
         pm.run(mod, 'make_ttgir')
         metadata["shared"] = mod.get_int_attr("ttg.shared") or 0
         return mod
@@ -216,48 +360,130 @@ class MetalBackend(BaseBackend):
                                         if not line.startswith('#loc'))
         with tempfile.NamedTemporaryFile(suffix='.metal', delete=False) as f:
             msl_path = f.name
+        self._stamp_module_attrs(mod, options)
         pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
+        _pmaybe_enable_debug(pm)
         _plugin.add_emit_msl(pm, [msl_path])
         try:
-            pm.run(mod, 'make_msl')
-        except Exception:
-            os.unlink(msl_path)
-            raise
-        with open(msl_path, 'r') as f:
-            msl = f.read()
-        os.unlink(msl_path)
-        if not options.enable_fp_fusion:
-            msl = _disable_fp_contraction(msl)
-        m = re.search(r'kernel void (\w+)\(', msl)
-        if not m:
-            raise RuntimeError("no 'kernel void' entry found in emitted MSL")
+            try:
+                pm.run(mod, 'make_msl')
+            except Exception as e:
+                # The autotuner catches OutOfResources to prune a config that
+                # wants more threadgroup memory than the hardware has.
+                needed = mod.get_int_attr(_POOL_NEEDED_ATTR)
+                limit = mod.get_int_attr(_POOL_LIMIT_ATTR)
+                if needed and limit:
+                    from triton.runtime.errors import OutOfResources
+                    raise OutOfResources(needed, limit,
+                                         "MSL threadgroup memory") from e
+                raise
+            with open(msl_path, 'r') as f:
+                msl = f.read()
+        finally:
+            try:
+                os.unlink(msl_path)
+            except OSError:
+                pass
+        if os.environ.get('TRITON_MSL_DEBUG'):
+            print("=== emitted MSL ===")
+            print(msl)
+        entry = mod.get_entry_func_name()
+        if entry:
+            # Matches agpu::kernelSymbol in agpu/core/Names.h.
+            kernel_name = entry if entry.startswith(
+                'triton_') else f'triton_{entry}'
+        else:
+            m = re.search(r'kernel void (\w+)\(', msl)
+            if not m:
+                raise RuntimeError(
+                    "no 'kernel void' entry found in emitted MSL")
+            kernel_name = m.group(1)
         if dump:
             if os.path.isdir(dump):
-                # Keyed on the input (ttgir + options), so two emitters' runs
-                # of one kernel get the same name.
+                # Keyed on the input (ttgir + options) for deterministic dump names.
                 key = hashlib.sha1((str(_ttgir_for_dump) +
                                     options.hash()).encode()).hexdigest()[:8]
-                dump = os.path.join(dump, f'{m.group(1)}.{key}')
+                dump = os.path.join(dump, f'{kernel_name}.{key}')
             else:
                 dump = os.path.splitext(dump)[0]
             for suffix, text in (('.metal', msl), ('.ttgir', _ttgir_for_dump)):
                 with open(dump + suffix, 'w') as df:
                     df.write(text)
-        metadata["name"] = m.group(1)
-        # Overwrites make_ttgir's ttg.shared on purpose. The emitter declares
-        # no threadgroup parameter, so the launcher must bind no threadgroup
-        # memory; a nonzero value here would set a length for a slot the
-        # kernel does not have. Revisit with the first shared-memory op.
-        metadata["shared"] = 0
+        metadata["name"] = kernel_name
+        metadata["shared"] = int(mod.get_int_attr(_POOL_BYTES_ATTR) or 0)
+        # Metal has no cooperative launch and does not preempt a spinning
+        # threadgroup, so a grid wider than the co-resident capacity never
+        # completes. The launcher rejects such a grid using this.
+        metadata["cross_tg_barrier"] = bool(
+            mod.get_int_attr(_GRID_RESIDENCY_ATTR))
+        # A buffer reached through an address is bound to no argument, so the
+        # launcher records the ones handed out and names them to Metal.
+        metadata["exposes_addresses"] = bool(
+            mod.get_int_attr(_EXPOSES_ADDRESSES_ATTR))
+        metadata["reads_addresses"] = bool(
+            mod.get_int_attr(_READS_ADDRESSES_ATTR))
+        # Text: metadata round-trips through JSON into the compile cache.
+        # None when the kernel does not print/assert, which
+        # also tells the launcher not to bind a buffer.
+        metadata["print_layout"] = extract_print_layout_text(msl)
+        metadata["assert_layout"] = extract_assert_layout_text(msl)
         return msl
 
     def make_msl_metallib(self, msl, metadata, options):
-        return _metallib_from_source(msl)
+        # Emit MSL but never hand it to Metal, for kernels whose Metal compile
+        # crashes the compiler service.
+        if os.environ.get('TRITON_MSL_NO_COMPILE') == '1':
+            return b''
+
+        # Metal fast-math assumes no NaN/Inf and reassociates FP, so it
+        # miscompiles kernels over Inf/NaN or relying on RTNE.
+        fail_dir = os.environ.get('METAL_PSO_FAIL_DIR')
+        if not fail_dir:
+            return _metallib_from_source(msl)
+        try:
+            return _metallib_from_source(msl)
+        except Exception:
+            os.makedirs(fail_dir, exist_ok=True)
+            key = hashlib.sha1(msl.encode()).hexdigest()[:12]
+            with open(os.path.join(fail_dir, key + '.metal'), 'w') as f:
+                f.write(msl)
+            raise
+
+    def gluon_to_ttgir(self, src, metadata, options):
+        mod = src
+        mod.set_attr(
+            _GPU_FAMILY_ATTR,
+            ir.builder(mod.context).get_int32_attr(apple_gpu_family()))
+        pm = ir.pass_manager(mod.context)
+        _pmaybe_enable_debug(pm)
+
+        passes.gluon.add_inliner(pm)
+        passes.gluon.add_infer_coalesced_encodings(pm)
+        passes.gluon.add_resolve_auto_encodings(pm)
+        passes.gluon.add_canonicalizer(pm)
+        passes.common.add_sccp(pm)
+        passes.ttir.add_loop_aware_cse(pm)
+        passes.gluon.add_canonicalizer(pm)
+        passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+
+        pm.run(mod, 'gluon_to_ttgir')
+        self._stamp_module_attrs(mod, options)
+        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
+        return mod
 
     def add_stages(self, stages, options, language):
-        stages["ttir"] = lambda src, meta: self.make_ttir(src, meta, options)
-        stages["ttgir"] = lambda src, meta: self.make_ttgir(src, meta, options)
+        if language == Language.GLUON:
+            # `compile` indexes the stage list by the source's own extension,
+            # so a Gluon module needs a stage under its name before the one
+            # that lowers it.
+            stages["glir"] = lambda src, meta: src
+            stages["ttgir"] = lambda src, meta: self.gluon_to_ttgir(
+                src, meta, options)
+        else:
+            stages["ttir"] = lambda src, meta: self.make_ttir(
+                src, meta, options)
+            stages["ttgir"] = lambda src, meta: self.make_ttgir(
+                src, meta, options)
         stages["msl"] = lambda src, meta: self.make_msl(src, meta, options)
         stages["metallib"] = lambda src, meta: self.make_msl_metallib(
             src, meta, options)
