@@ -81,10 +81,6 @@ agpu::Decision AgpuEmitter::stageAB(const DotOperands &ops,
   const agpu::TileView aStaged = agpu::stagedAView(pf, stagePad);
   const agpu::TileView bStaged = agpu::stagedBView(pf, stagePad);
 
-  const auto dbIt = body_.doubleBuf.find(ops.op);
-  const BodyState::DoubleBufState *db =
-      (!stagesPerTile && dbIt != body_.doubleBuf.end()) ? &dbIt->second
-                                                        : nullptr;
   const bool aInPlace = plan.aSource() == agpu::ASource::InPlace;
   const bool bInPlace = plan.bSource() == agpu::BSource::InPlace;
   const bool aStagedNow = !stagesPerTile &&
@@ -97,24 +93,10 @@ agpu::Decision AgpuEmitter::stageAB(const DotOperands &ops,
                          body_.residentBuf.count({ops.op, 0}) != 0 ||
                          body_.residentBuf.count({ops.op, 1}) != 0;
 
-  // Every pool user opens its epoch with a barrier, UNLESS ping-pong double
-  // buffering separates consecutive K-iterations into disjoint TG slots (1
-  // barrier per K step instead of 2) or neither operand touches TG at all.
-  if (!stagesPerTile && !db && touchesTG)
+  // Every pool user opens its epoch with a barrier, unless neither operand
+  // touches threadgroup memory.
+  if (!stagesPerTile && touchesTG)
     cur_->push_back(agpu_.context().barrier());
-
-  const auto pingPongSlot = [&](const am::Str &base, int64_t slotElems,
-                                const agpu::ElemType &elem,
-                                const char *tag) -> am::Str {
-    am::Context &mc = agpu_.context();
-    const am::Type ptrTy =
-        agpu::mslTypeOf(elem).pointerTo(am::AddrSpace::Threadgroup);
-    const am::Str name = std::string(tag) + std::to_string(body_.dotSeq);
-    am::Expr *off = mc.ternary(mc.var(db->ppVar), mc.lit(slotElems), mc.lit(0));
-    cur_->push_back(
-        mc.declStmt(ptrTy, name, mc.binary(am::BinOp::Add, mc.var(base), off)));
-    return name;
-  };
 
   // An operand already in a shared buffer is read where it lies. The origin
   // splits at the pitch into the window's corner.
@@ -165,53 +147,36 @@ agpu::Decision AgpuEmitter::stageAB(const DotOperands &ops,
       return declined("tt.dot",
                       "a pool region this dot stages through was never carved");
     in.direct.poolA = in.panel.poolA = aBuf;
-    const am::Str aDst =
-        (db && db->stageA) ? pingPongSlot(aBuf, db->aElems, stagedAElem, "pApp")
-                           : aBuf;
     if (!stagesPerTile && !aResident) {
       // `aStaged` is the plan's staged view; its row stride carries the bank
       // pad that simdgroup_load reads at.
       if (const agpu::Decision d =
-              stageWholeTensor(ops.aStage, ops.aStageTy, aDst, aStaged,
+              stageWholeTensor(ops.aStage, ops.aStageTy, aBuf, aStaged,
                                stagedAElem, "tt.dot", "an A");
           !d.ok())
         return d;
     }
-    in.a.buffer = aDst;
+    in.a.buffer = aBuf;
     in.a.leadingDim = agpu::Stride(aStaged.strideAt(aStaged.rank() - 2));
     if (pf.batched())
       in.a.sliceStride = aStaged.strideAt(0);
   }
 
-  am::Str bDst = in.panel.poolB;
-  if (!stagesPerTile && pf.bDirect) {
-    if (const agpu::Decision d = readOperandDirect(
-            ops.shape.bDevice, ops.shape.bElem,
-            cast<triton::DotOp>(ops.op).getB(), "B", "pBdev", in.b);
+  if (bStagedNow)
+    if (const agpu::Decision d =
+            stageWholeTensor(ops.bStage, ops.bStageTy, in.panel.poolB, bStaged,
+                             stagedBElem, "tt.dot", "a B");
         !d.ok())
       return d;
-  } else if (!stagesPerTile) {
-    if (bStagedNow) {
-      if (db && db->stageB)
-        bDst = pingPongSlot(in.panel.poolB, db->bElems, stagedBElem, "pBpp");
-      if (const agpu::Decision d =
-              stageWholeTensor(ops.bStage, ops.bStageTy, bDst, bStaged,
-                               stagedBElem, "tt.dot", "a B");
-          !d.ok())
-        return d;
-    }
-  }
 
   if (!stagesPerTile && (aStagedNow || bStagedNow))
     cur_->push_back(agpu_.context().barrier());
 
-  if (!stagesPerTile && pf.bDirect) {
-    // Already configured in `in.b` above.
-  } else if (bInPlace) {
+  if (bInPlace) {
     if (const agpu::Decision d = inPlace(ops.shape.bShared, in.b); !d.ok())
       return d;
   } else {
-    in.b.buffer = bDst;
+    in.b.buffer = in.panel.poolB;
     in.b.leadingDim = agpu::Stride(bStaged.strideAt(bStaged.rank() - 2));
     if (pf.batched())
       in.b.sliceStride = bStaged.strideAt(0);

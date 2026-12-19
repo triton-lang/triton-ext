@@ -24,7 +24,7 @@ namespace agpu {
 // Explicit operand source & C drain classifications (single source of truth
 // instead of inspecting scattered booleans).
 enum class ASource { Staged, InPlace, Direct, Regs };
-enum class BSource { Staged, InPlace, Direct };
+enum class BSource { Staged, InPlace };
 enum class CDrain { Pool, Direct, Rename };
 
 // Facts about one dot, derived from TTGIR once and never recomputed.
@@ -40,7 +40,6 @@ struct DotFacts {
   bool aInPlace = false; // A already resident in a threadgroup buffer
   bool bInPlace = false;
   bool aDirect = false;    // A readable straight from device memory
-  bool bDirect = false;    // B readable straight from device memory
   bool aFromRegs = false;  // A's registers are its fragments' own lanes
   bool carriedAcc = false; // C is loop-carried: this dot runs per iteration
   bool aRestagedEachTrip = false; // loop-invariant A the loop keeps no copy of
@@ -48,7 +47,6 @@ struct DotFacts {
   bool cInitNonzero = false;      // the fused loop's init is not zeros
   bool cInitContinues = false; // ... and arrives in an earlier loop's fragments
   bool cDirect = false;        // C stores straight to device
-  bool cBounded = false;       // direct store has runtime row/col bounds
   bool cRename = false;        // C's consumers read the fragment's own lanes
   bool aSeedGranted = false;   // the kernel lets A's seed move the warp cover
   bool rollK = false;          // this build rolls K loops
@@ -76,11 +74,7 @@ struct DotFacts {
   }
 
   BSource bSource() const {
-    if (bDirect)
-      return BSource::Direct;
-    if (bInPlace)
-      return BSource::InPlace;
-    return BSource::Staged;
+    return bInPlace ? BSource::InPlace : BSource::Staged;
   }
 
   CDrain cDrain() const {
@@ -433,12 +427,12 @@ struct FusedParams {
   bool operandPad = true;
 };
 
-// Zero where every fragment lands whole without runtime bounds, since the
-// scratch exists to hold a partial or edge fragment, and where the budget
-// leaves no room: the drain falls back to guarded scalar stores. Overlays the
-// staged operand pool after the K-loop barrier (`EmitDot.h`).
+// Zero where every fragment lands whole, since the scratch exists to hold a
+// partial one, and where the budget leaves no room: the drain falls back to
+// guarded scalar stores. Overlays the staged operand pool after the K-loop
+// barrier (`EmitDot.h`).
 inline Bytes edgeScratchFor(const DotFacts &f, Bytes /*staged*/, Bytes budget) {
-  if (!f.ragged() && !f.cBounded)
+  if (!f.ragged())
     return Bytes(0);
   const Bytes want(f.numWarps * kSgFragDim * kSgFragDim * kAccBytes);
   return want <= budget ? want : Bytes(0);
@@ -874,15 +868,14 @@ planDotAs(const DotFacts &facts, Bytes budget,
     f.aElemBytes = 4;
     f.bElemBytes = 4;
     f.aDirect = false;
-    f.bDirect = false;
     f.cDirect = false;
   }
 
-  // The device-window proofs behind `aDirect`, `bDirect` and `cDirect`
-  // describe a 2-D window with no batch axis, so honouring any would address
-  // slice 0 for every slice.
+  // The device-window proofs behind `aDirect` and `cDirect` describe a 2-D
+  // window with no batch axis, so honouring either would address slice 0 for
+  // every slice.
   if (f.batched())
-    f.aDirect = f.bDirect = f.cDirect = false;
+    f.aDirect = f.cDirect = false;
 
   // The direct drain stores fragments only, so an addend has nowhere to land.
   // Continued fragments already hold it.
@@ -891,18 +884,15 @@ planDotAs(const DotFacts &facts, Bytes budget,
 
   // Staged fragments beat device-resident ones when the whole dot fits, so A
   // and B stage unless carried or restaged every trip.
-  if ((f.aDirect || f.bDirect) && !f.carriedAcc && !f.aRestagedEachTrip) {
+  if (f.aDirect && !f.carriedAcc && !f.aRestagedEachTrip) {
     DotFacts staged = f;
     staged.aDirect = false;
-    staged.bDirect = false;
     const bool wholePadded =
         planStageBytes(staged).ab() + cTileBytes(f) <= budget;
     const bool wholePlain =
         planStageBytes(staged, false).ab() + cTileBytes(f, false) <= budget;
-    if (wholePadded || wholePlain) {
+    if (wholePadded || wholePlain)
       f.aDirect = false;
-      f.bDirect = false;
-    }
   }
 
   CoverChoice directChosen, fusedChosen;
@@ -984,7 +974,6 @@ planDotAs(const DotFacts &facts, Bytes budget,
     // always stage B into poolB and never read A/B in place from a live TG buf.
     f.aInPlace = p.facts.aInPlace = false;
     f.bInPlace = p.facts.bInPlace = false;
-    f.bDirect = p.facts.bDirect = false;
     p.stage = StageBytes{};
     PanelParams pp;
     pp.panel = planPanel(f.M, f.N, f.K, f.aElemBytes, f.bElemBytes, kAccBytes,
@@ -1105,7 +1094,6 @@ inline std::string dotPlanReport(const DotFacts &f, const DotFit &fit) {
   out += " intAcc=" + std::string(f.intAcc ? "y" : "n");
   out += " carriedAcc=" + std::string(f.carriedAcc ? "y" : "n");
   out += " aDirect=" + std::string(f.aDirect ? "y" : "n");
-  out += " bDirect=" + std::string(f.bDirect ? "y" : "n");
   out += " aFromRegs=" + std::string(f.aFromRegs ? "y" : "n");
   out += " cDirect=" + std::string(f.cDirect ? "y" : "n") + "]";
   return out;

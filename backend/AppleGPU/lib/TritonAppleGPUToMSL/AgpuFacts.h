@@ -129,10 +129,9 @@ struct DotShape {
   RankedTensorType aTy, bTy, cTy;
   agpu::ElemType aElem, bElem, cElem;
 
-  // A's and B's device residency, when present: base pointer and row stride, so
-  // the MMA reads fragments in place and never stages them into the pool.
+  // A's device residency, when present: base pointer and row stride, so the MMA
+  // reads fragments in place and never stages them into the pool.
   DeviceTile aDevice;
-  DeviceTile bDevice;
 
   // The shared buffers A and B already sit in, laid out as a staged operand
   // would be, so the MMA reads their fragments there. Null otherwise.

@@ -5,6 +5,7 @@
 #define AGPU_REDUCTION_PLAN_H
 
 #include "agpu/core/Units.h"
+#include "agpu/cost/CodeSize.h"
 #include "agpu/plan/Combiner.h"
 #include "agpu/plan/Elementwise.h"
 
@@ -155,10 +156,13 @@ struct ReductionPlan {
   }
 
   // Whole-warp SIMD intrinsic for the cross-warp phase when `warpSubset` is
-  // contiguous from 0..k-1 and lanes are already uniform.
+  // contiguous from 0..k-1, lanes are already uniform and there are enough
+  // warps to pay for it.
   const char *warpIntrinsic() const {
     if (!scratch.uniformLanes || elems.size() > 1 ||
-        warpSubset.size() > (std::size_t)scratch.warpSize)
+        warpSubset.size() > (std::size_t)scratch.warpSize ||
+        cost::foldsWarpsBySlot((int64_t)warpSubset.size(),
+                               laneFoldsKeys(scratch.warpSize)))
       return nullptr;
     for (std::size_t wi = 0; wi < warpSubset.size(); ++wi)
       if (warpSubset[wi] != (int64_t)wi)

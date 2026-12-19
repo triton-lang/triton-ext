@@ -135,7 +135,6 @@ DotShape AgpuEmitter::dotShapeOf(triton::DotOp dot) const {
   d.bElem = *bE;
   d.cElem = *cE;
   d.aDevice = deviceTileOf(dot.getA());
-  d.bDevice = deviceTileOf(dot.getB());
   d.aShared = sharedTileOf(dot, dot.getA());
   d.bShared = sharedTileOf(dot, dot.getB());
   d.aRegsTy =
@@ -208,7 +207,6 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
   // scatter every trip. The scalar integer dot reads by element, unbounded.
   f.aDirect = shape.aDevice.base && (!shape.aDevice.rowBound.present ||
                                      (shape.aRestagedEachTrip && !f.intAcc));
-  f.bDirect = shape.bDevice.base && !shape.bDevice.rowBound.present;
   f.aRestagedEachTrip = shape.aRestagedEachTrip;
   const auto stageDims = [&](RankedTensorType ty) {
     return ty && ty.getEncoding() ? coordSourceOf(ty).dims
@@ -303,13 +301,11 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
   // false at the dot.
   // Sub-fragment static overhang (`raggedM`/`raggedN`) is not clipped by
   // `cRowBound`/`cColBound`, so MLIR direct stores require whole-fragment
-  // tiles; runtime bounds are passed to `DotPlan` via `cBounded` so
-  // `edgeScratchFor` reserves per-warp scratch for edge tiles.
+  // tiles.
   const bool direct =
       shape.cStore && cStored && cDrainSpelled && !f.raggedM() && !f.raggedN();
   f.cDirect = shape.cStore &&
               cDirectOf_.try_emplace(shape.cStore, direct).first->second;
-  f.cBounded = shape.cRowBound.present || shape.cColBound.present;
   const bool aSeedFloat = shape.aElem == agpu::f32() ||
                           shape.aElem == agpu::f16() ||
                           shape.aElem == agpu::bf16();

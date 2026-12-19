@@ -36,6 +36,16 @@ inline constexpr int64_t kMaskFastPathMinRegs = 4;
 inline constexpr int kDrainChainMaxDepth = 12;
 inline constexpr int kDrainChainMaxSteps = 6;
 
+// The most warps a cross-warp fold combines slot by slot before one simd
+// intrinsic over the slots is cheaper. A keyed min/max pays for its key at
+// every slot.
+inline constexpr int64_t kSlotFoldMaxWarps = 8;
+inline constexpr int64_t kKeyedSlotFoldMaxWarps = 4;
+
+inline constexpr bool foldsWarpsBySlot(int64_t warps, bool keyed) {
+  return warps <= (keyed ? kKeyedSlotFoldMaxWarps : kSlotFoldMaxWarps);
+}
+
 inline constexpr int64_t kRollBatchOpFloor = 400;
 
 // Rolling may add at most 1/this more thread steps.

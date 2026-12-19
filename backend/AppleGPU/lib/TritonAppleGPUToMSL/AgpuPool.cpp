@@ -127,24 +127,11 @@ PoolNeed AgpuEmitter::dotPoolNeed(Operation *dot, const DotShape &shape,
 
   // Otherwise the plan's numbers: staged operands with bank pad and fragment
   // alignment, and C's reservation, a whole tile when it fits and a band when
-  // it does not. When ping-pong double buffering is active for this K-loop
-  // dot, double each per-iteration staged operand buffer so consecutive trips
-  // write disjoint TG slots with 1 barrier per K-step.
-  const auto dbIt = body_.doubleBuf.find(dot);
-  const BodyState::DoubleBufState *db =
-      dbIt != body_.doubleBuf.end() ? &dbIt->second : nullptr;
-  if (plan.stage.a > agpu::Bytes(0) && !body_.residentBuf.count({dot, 0})) {
-    const int64_t bytes = (db && db->stageA)
-                              ? db->aElems * agpu::byteWidthOf(aElem) * 2
-                              : plan.stage.a.count();
-    need.add(mnm.poolA, aElem, bytes);
-  }
-  if (plan.stage.b > agpu::Bytes(0) && !body_.residentBuf.count({dot, 1})) {
-    const int64_t bytes = (db && db->stageB)
-                              ? db->bElems * agpu::byteWidthOf(bElem) * 2
-                              : plan.stage.b.count();
-    need.add(mnm.poolB, bElem, bytes);
-  }
+  // it does not.
+  if (plan.stage.a > agpu::Bytes(0) && !body_.residentBuf.count({dot, 0}))
+    need.add(mnm.poolA, aElem, plan.stage.a.count());
+  if (plan.stage.b > agpu::Bytes(0) && !body_.residentBuf.count({dot, 1}))
+    need.add(mnm.poolB, bElem, plan.stage.b.count());
   // Size and placement both come from the plan: a fused C overlays the
   // operands at the pool's base.
   const agpu::Plan::CPoolRegion cRegion = plan.cPoolRegion();
@@ -447,7 +434,7 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
       return;
     const bool pad = plan.padStagedOperands();
     for (int which = 0; which < 2; ++which) {
-      if ((which == 0 && f.aDirect) || (which == 1 && f.bDirect))
+      if (which == 0 && f.aDirect)
         continue;
       const agpu::Bytes stage = which == 0 ? plan.stage.a : plan.stage.b;
       const Value source = throughLayoutChange(dot->getOperand(which));
@@ -763,101 +750,6 @@ void AgpuEmitter::stageResidentOperands(scf::ForOp loop) {
   for (am::Stmt *s : writes)
     cur_->push_back(s);
   cur_->push_back(mc.barrier());
-}
-
-// Single-barrier ping-pong TG double-buffering for a K-loop whose sole pool
-// consumer is one Fused dot. Doubles the per-iteration staged operand
-// buffer(s) when doing so fits within the TG budget and preserves residency.
-Operation *AgpuEmitter::planDoubleBuffer(scf::ForOp loop) {
-  if (!body_.declaresThreadgroup)
-    return nullptr;
-
-  Block *blk = loop.getBody();
-  triton::DotOp soloDot;
-  for (Operation &op : *blk) {
-    if (auto d = dyn_cast<triton::DotOp>(&op)) {
-      if (soloDot)
-        return nullptr;
-      soloDot = d;
-      continue;
-    }
-    // Any nested control flow or other pool user in the loop could share the
-    // pool floor and clobber the ping-pong slots.
-    if (op.getNumRegions() > 0 || !poolNeedOf(&op).regions.empty())
-      return nullptr;
-  }
-  if (!soloDot)
-    return nullptr;
-
-  const DotShape shape = dotShapeOf(soloDot);
-  if (!shape.aTy)
-    return nullptr;
-  const agpu::Plan plan = agpu_.planFor(dotFactsOf(shape));
-  if (plan.kind != agpu::Plan::Kind::Fused)
-    return nullptr;
-
-  const bool stageA =
-      plan.stage.a > agpu::Bytes(0) && !body_.residentBuf.count({soloDot, 0});
-  const bool stageB =
-      plan.stage.b > agpu::Bytes(0) && !body_.residentBuf.count({soloDot, 1});
-  if (!stageA && !stageB)
-    return nullptr;
-
-  const auto alignUp = [](int64_t x, int64_t a) {
-    return ((x + a - 1) / a) * a;
-  };
-  const bool stagePad = plan.padStagedOperands();
-  const agpu::ElemType aElem = stagedElemOf(plan, shape.aElem);
-  const agpu::ElemType bElem = stagedElemOf(plan, shape.bElem);
-  const int64_t aElemBytes = agpu::byteWidthOf(aElem);
-  const int64_t bElemBytes = agpu::byteWidthOf(bElem);
-  const int64_t aAlignElems =
-      std::max<int64_t>(1, agpu::kTGPoolAlignBytes / aElemBytes);
-  const int64_t bAlignElems =
-      std::max<int64_t>(1, agpu::kTGPoolAlignBytes / bElemBytes);
-
-  const int64_t aElems =
-      stageA ? alignUp(agpu::stagedAView(plan.facts, stagePad).cosizeElems(),
-                       aAlignElems)
-             : 0;
-  const int64_t bElems =
-      stageB ? alignUp(agpu::stagedBView(plan.facts, stagePad).cosizeElems(),
-                       bAlignElems)
-             : 0;
-
-  const int64_t singleAB =
-      (stageA ? alignUp(plan.stage.a.count(), agpu::kTGPoolAlignBytes) : 0) +
-      (stageB ? alignUp(plan.stage.b.count(), agpu::kTGPoolAlignBytes) : 0);
-  const int64_t doubleAB =
-      (stageA ? alignUp(aElems * aElemBytes * 2, agpu::kTGPoolAlignBytes) : 0) +
-      (stageB ? alignUp(bElems * bElemBytes * 2, agpu::kTGPoolAlignBytes) : 0);
-
-  const int64_t cOverlay = plan.cPoolRegion().bytes;
-  const int64_t edgeBytes = plan.edgeScratch.count();
-  const int64_t floor = alignUp(body_.poolFloor, agpu::kTGPoolAlignBytes);
-  const int64_t singlePeak = floor + std::max({singleAB, cOverlay, edgeBytes});
-  const int64_t doublePeak = floor + std::max({doubleAB, cOverlay, edgeBytes});
-  const int64_t live = agpu_.pool.plan().live.count();
-
-  if (doublePeak + live > agpu::kTGResidentBudgetBytes)
-    return nullptr;
-
-  const auto band = agpu::cost::RegisterBand::forFragments(plan.facts.nFrag(),
-                                                           plan.facts.numWarps);
-  if (agpu::cost::losesResidency(singlePeak + live, doublePeak + live,
-                                 agpu::threadsFor(numWarps()), band,
-                                 agpu_.deviceProfile))
-    return nullptr;
-
-  BodyState::DoubleBufState st;
-  st.ppVar = "pp" + std::to_string(body_.ppSeq++) + body_.scope;
-  st.stageA = stageA;
-  st.stageB = stageB;
-  st.aElems = aElems;
-  st.bElems = bElems;
-  st.totalBytes = doublePeak;
-  body_.doubleBuf[soloDot.getOperation()] = std::move(st);
-  return soloDot.getOperation();
 }
 
 // `threadgroup T *name = (threadgroup T *)(pool + off);` per used region.

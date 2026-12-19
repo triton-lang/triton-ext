@@ -871,7 +871,7 @@ inline std::string buildHelperSource(Helper h) {
 
   case Helper::SoftDivF:
     return std::string(
-               R"msl(__attribute__((noinline)) static float __agpu_soft_div(float a, float b) {
+               R"msl(inline float __agpu_soft_div(float a, float b) {
   uint ua = as_type<uint>(a);
   uint ma = ua & 0x7fffffffu;
   uint ub = as_type<uint>(b);
@@ -914,16 +914,13 @@ inline std::string buildHelperSource(Helper h) {
   case Helper::DivF:
     return R"msl(inline float __agpu_div(float a, float b) {
   float r = a / b;
-  uint ua = as_type<uint>(a);
-  uint ub = as_type<uint>(b);
-  uint aa = ua & 0x7fffffffu;
-  uint ba = ub & 0x7fffffffu;
-  if (aa == 0u) {
-    return ba - 1u < 0x7fffffu ? as_type<float>((ua ^ ub) & 0x80000000u) : r;
-  }
-  uint ra = as_type<uint>(r) & 0x7fffffffu;
-  bool near = aa < 0x800000u || ba - 1u < 0x7fffffu || ra < 0x800000u;
+  bool near = metal::min3(metal::fabs(a), metal::fabs(b), metal::fabs(r)) < as_type<float>(0x800000u);
   if (__builtin_expect(near, 0)) {
+    uint ua = as_type<uint>(a);
+    uint ub = as_type<uint>(b);
+    if ((ua & 0x7fffffffu) == 0u) {
+      return (ub & 0x7fffffffu) - 1u < 0x7fffffu ? as_type<float>((ua ^ ub) & 0x80000000u) : r;
+    }
     return __agpu_soft_div(a, b);
   }
   return r;

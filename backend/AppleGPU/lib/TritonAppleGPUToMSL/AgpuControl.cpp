@@ -78,17 +78,6 @@ agpu::Decision AgpuEmitter::emitForOp(scf::ForOp forOp) {
   b.step = agpu_.context().var(*st);
 
   stageResidentOperands(forOp);
-  Operation *dbDot = planDoubleBuffer(forOp);
-  am::Str dbVar;
-  if (dbDot) {
-    dbVar = body_.doubleBuf[dbDot].ppVar;
-    am::Context &mc = agpu_.context();
-    cur_->push_back(mc.declStmt(am::Context::i32(), dbVar, mc.lit(0)));
-    // One pre-loop epoch barrier ensures any prior pool consumer finished
-    // before iteration 0 writes slot 0; pruneRedundantBarriers removes it when
-    // no prior pool write exists.
-    cur_->push_back(mc.barrier());
-  }
   body_.anchorAccs.clear();
   const int64_t poolFloor = body_.poolFloor;
 
@@ -99,10 +88,6 @@ agpu::Decision AgpuEmitter::emitForOp(scf::ForOp forOp) {
   std::vector<FusedDot> enclosing;
   enclosing.swap(body_.fusedDots);
   const agpu::Decision bodyDone = walkRegion(forOp.getRegion(), body, [&] {
-    if (!dbVar.empty()) {
-      am::Context &mc = agpu_.context();
-      body.push_back(mc.assignOp(am::BinOp::Xor, mc.var(dbVar), mc.lit(1)));
-    }
     auto y = dyn_cast<scf::YieldOp>(forOp.getBody(0)->getTerminator());
     if (!y || y.getNumOperands() != n)
       return declined("scf.for",
@@ -127,8 +112,6 @@ agpu::Decision AgpuEmitter::emitForOp(scf::ForOp forOp) {
   std::vector<FusedDot> fused;
   fused.swap(body_.fusedDots);
   body_.fusedDots.swap(enclosing);
-  if (dbDot)
-    body_.doubleBuf.erase(dbDot);
   body_.anchorAccs.clear();
   body_.poolFloor = poolFloor;
   if (!bodyDone.ok())

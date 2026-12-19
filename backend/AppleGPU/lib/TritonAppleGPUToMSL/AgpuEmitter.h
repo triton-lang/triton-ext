@@ -173,18 +173,6 @@ struct BodyState {
   // automatically on rollK rebuild when BodyState is reconstructed).
   llvm::DenseMap<Operation *, agpu::Plan> dotPlanCache;
 
-  // Active ping-pong TG double-buffering state for a fused K-loop dot.
-  struct DoubleBufState {
-    agpu::msl::Str ppVar;
-    bool stageA = false;
-    bool stageB = false;
-    int64_t aElems = 0;
-    int64_t bElems = 0;
-    int64_t totalBytes = 0;
-  };
-  llvm::DenseMap<Operation *, DoubleBufState> doubleBuf;
-  int ppSeq = 0;
-
   // Metal admits a threadgroup declaration only in a kernel.
   bool declaresThreadgroup = false;
 };
@@ -321,7 +309,6 @@ private:
 
   void planResidentOperands(triton::FuncOp func);
   void stageResidentOperands(scf::ForOp loop);
-  Operation *planDoubleBuffer(scf::ForOp loop);
 
   const agpu::Plan &cachedDotPlan(Operation *dot, const DotShape &shape);
 
