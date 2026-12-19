@@ -140,6 +140,12 @@ inline int64_t registerCount(RankedTensorType rt) {
   return registerCount(gpu::toLinearLayout(rt), rt.getContext());
 }
 
+// The source register for each result register, or nullopt if data has to move.
+// `newAxis` is the axis expand_dims inserts, else -1.
+std::optional<SmallVector<int>> registersThroughRebind(RankedTensorType srcTy,
+                                                       RankedTensorType resTy,
+                                                       int newAxis);
+
 } // namespace mlir::triton::applegpu::bridge
 
 #endif // AGPU_BRIDGE_LAYOUT_H

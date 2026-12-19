@@ -20,3 +20,8 @@ add_executable(test_kernelabi test/test_kernelabi.cpp)
 target_link_libraries(test_kernelabi PRIVATE agpu_msl agpu_core)
 target_compile_options(test_kernelabi PRIVATE ${AGPU_WARNINGS})
 add_test(NAME kernelabi COMMAND test_kernelabi)
+
+add_executable(test_election test/test_election.cpp)
+target_link_libraries(test_election PRIVATE agpu_msl agpu_core)
+target_compile_options(test_election PRIVATE ${AGPU_WARNINGS})
+add_test(NAME election COMMAND test_election)

@@ -1,6 +1,6 @@
 // metal_torch - Triton Apple backend Metal runtime. Links against the user's
 // libtorch for getMTLBufferStorage() (zero-copy MPS tensor dispatch).
-// Requires PyTorch 2.0+ with MPS.
+// Requires PyTorch 2.11+ with MPS.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -25,11 +25,13 @@ struct ReleasedGil {
 };
 
 // torch throws c10::Error and Metal raises NSException; either would unwind
-// through CPython's C frames.
+// through CPython's C frames. Python threads have no autorelease pool.
 template <class Body> static PyObject *guarded(Body body) {
   try {
     @try {
-      return body();
+      @autoreleasepool {
+        return body();
+      }
     } @catch (NSException *e) {
       PyErr_Format(PyExc_RuntimeError, "%s: %s", [[e name] UTF8String],
                    [[e reason] UTF8String]);
@@ -70,6 +72,8 @@ static void MetalKernel_dealloc(MetalKernelObject *self) {
 struct ArgInfo {
   enum Kind { TENSOR, BYTES } kind;
   id<MTLBuffer> buf;
+  // Another thread can swap the tensor's storage while the GIL is released.
+  at::Storage storage;
   NSUInteger offset;
   const void *bytesPtr;
   Py_ssize_t bytesLen;
@@ -173,6 +177,7 @@ static bool packArguments(PyObject *args, std::vector<ArgInfo> *out) {
         return false;
       }
       info.kind = ArgInfo::TENSOR;
+      info.storage = t.storage();
       info.buf = getMTLBufferStorage(t);
       info.offset = t.storage_offset() * t.element_size();
     } else if (PyBytes_Check(arg)) {
@@ -212,10 +217,11 @@ static void encodeDispatch(MetalKernelObject *self, const LaunchGeometry &geom,
   // Dispatch on stream->queue() (serial) to serialize with other MPS ops.
   // Don't call endKernelCoalescing(): reusing torch's cached encoder
   // coalesces back-to-back dispatches and RAW deps are still honored.
+  // Exceptions cannot unwind through a plain dispatch_sync.
   @autoreleasepool {
     auto stream = at::mps::getCurrentMPSStream();
 
-    dispatch_sync(stream->queue(), ^() {
+    at::mps::dispatch_sync_with_rethrow(stream->queue(), ^() {
       @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
 

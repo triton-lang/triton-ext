@@ -38,6 +38,9 @@ agpu::Decision AgpuEmitter::emitConstantOp(const agpu::OpView &o) {
   if (!res)
     return declined(o.name, "result value was never recorded");
   const auto resTy = cast<RankedTensorType>(res.getType());
+  for (const agpu::LayoutBasis &axis : coordSourceOf(resTy).dims)
+    if (axis.runtimeBits().mask)
+      return declined(o.name, "the constant differs between threads");
   return emitPerRegister(o, registerCount(resTy), elem, 'k', [&](int64_t r) {
     RegValue v;
     const std::optional<int64_t> flat = flatElemAt(resTy, (int)r);

@@ -10,20 +10,23 @@ namespace mlir::triton::applegpu::bridge {
 namespace am = agpu::msl;
 
 PtrOffset AgpuEmitter::offsetSum(agpu::ValueId basePtr, int64_t reg,
-                                 const am::Str &added) {
+                                 const PtrOffset &added) {
   const auto prior = body_.offsetOf.find({basePtr, reg});
   if (prior == body_.offsetOf.end())
-    return PtrOffset{added, am::Context::i32()};
+    return added;
 
   const am::Str name = "off" + std::to_string(basePtr) + "_" +
                        std::to_string(reg) + "_" +
                        std::to_string(body_.tempSeq++);
+  const am::Type type = prior->second.type == am::Context::i32()
+                            ? added.type
+                            : prior->second.type;
   cur_->push_back(agpu_.context().declStmt(
-      am::Context::i32(), name,
+      type, name,
       agpu_.context().binary(am::BinOp::Add,
                              agpu_.context().var(prior->second.name),
-                             agpu_.context().var(added))));
-  return PtrOffset{name, am::Context::i32()};
+                             agpu_.context().var(added.name))));
+  return PtrOffset{name, type};
 }
 
 agpu::Decision AgpuEmitter::emitLoad(const agpu::OpView &o,
@@ -86,26 +89,23 @@ agpu::Decision AgpuEmitter::emitStore(const agpu::OpView &o,
     return ready.why;
   const Operand &val = ready.ops[1];
 
-  // A layout not distributed over some lane/warp bit gives several threads the
-  // same address, and electing one writer is not in this stage.
-  if (addressesAreRedundant(ptrV))
-    return declined(o.name, "several threads address one element");
-
   for (int64_t r = 0; r < regs; ++r)
     if (!addressAt(ptr, r))
       return declined(o.name, "pointer has no recorded offset");
 
   const agpu::ElemType *ve = elemOf(o.operands[1]);
+  const agpu::AddressSpread spread = spreadOf(ptrV);
   agpu::MoveFacts f;
   f.regCount = regs;
   f.isStore = true;
-  f.hasMask = o.operands.size() > maskIndex;
+  f.hasMask = o.operands.size() > maskIndex || spread.shared();
 
   agpu::MoveSite site;
   site.elem = [this, ptr](int64_t r) { return addressAt(ptr, r); };
   if (f.hasMask)
-    site.guard = [this, &o, maskIndex](int64_t r) {
-      return maskAt(o, maskIndex, r);
+    site.guard = [this, &o, maskIndex, spread](int64_t r) {
+      am::Context &mc = agpu_.context();
+      return mc.allOf(agpu::electionExpr(mc, spread), maskAt(o, maskIndex, r));
     };
   for (int64_t r = 0; r < regs; ++r)
     site.values.push_back(val.at(r));
@@ -125,6 +125,10 @@ agpu::Decision AgpuEmitter::emitAddPtrOp(const agpu::OpView &o) {
   if (!ready.ok())
     return ready.why;
 
+  const agpu::ElemType *elem = elemOf(o.operands[1]);
+  const am::Type type = am::Type::scalar(
+      elem && elem->bits == 64 ? am::Scalar::I64 : am::Scalar::I32);
+
   agpu::ValueNames names;
   for (int64_t r = 0; r < ready.regs; ++r) {
     names.push_back(ready.ops[0].at(r));
@@ -132,7 +136,7 @@ agpu::Decision AgpuEmitter::emitAddPtrOp(const agpu::OpView &o) {
     // Offset accumulates along the chain: a 2-D address is
     // addptr(addptr(p, row), col).
     body_.offsetOf[std::pair<agpu::ValueId, int64_t>{o.results[0], r}] =
-        offsetSum(o.operands[0], r, ready.ops[1].at(r));
+        offsetSum(o.operands[0], r, PtrOffset{ready.ops[1].at(r), type});
   }
   body_.sym.bindRegs(o.results[0], std::move(names));
 

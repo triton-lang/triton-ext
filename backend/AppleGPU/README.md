@@ -21,9 +21,12 @@ triton-ext/backend/AppleGPU/
 
 ## Scope
 
-`tt.get_program_id`, `tt.make_range`, `tt.splat`, `tt.addptr`, masked `tt.load`
-and `tt.store`, `arith.constant` and the integer and float elementwise and
-comparison operators. An op with no handler declines by name.
+`tt.get_program_id`, `tt.make_range`, `tt.splat`, `tt.expand_dims`,
+`tt.broadcast`, `tt.addptr`, masked `tt.load` and `tt.store`, `arith.constant`,
+the integer and float arithmetic operators and integer comparisons, over tiles
+of any rank. `ttg.convert_layout` lowers only when it renames registers; moving
+a value between registers or threads is not supported yet. An op with no handler
+declines by name.
 
 ## Prerequisites
 
@@ -54,10 +57,11 @@ Two requirements are non-negotiable:
   type of every `ilist_iterator` and a mismatch shows up as undefined symbols at
   `dlopen` time, not at link time.
 
-A worked source build, macOS, Triton `v3.8.0`:
+A worked source build, macOS, at the Triton commit `ci/triton-hash.txt` pins:
 
 ```bash
 cd /path/to/triton
+git checkout "$(cat /path/to/triton-ext/ci/triton-hash.txt)"
 export TRITON_EXT_ENABLED=1
 
 # LLVM. Clones llvm-project/ at the hash cmake/llvm-info.json pins and builds
@@ -92,28 +96,6 @@ TRITON_EXT_ENABLED:BOOL=1
 CMAKE_BUILD_TYPE:STRING=TritonRelBuildWithAsserts
 ```
 
-### Staging Triton's C++ headers (releases before the `wheel_headers` change)
-
-`configure_triton_extension()` needs Triton's headers *inside* the installed
-package, at `<site-packages>/triton/include/triton`. Triton `main` stages them
-there from a `wheel_headers` install component that `setup.py` runs; the 3.8
-release branch predates it, so with a 3.8.x source install the configure step
-fails with a misleading *"Triton wheel is missing C++ headers ... must be built
-with `TRITON_EXT_ENABLED=1`"* even though it was. Stage them by hand:
-
-```bash
-cd /path/to/triton
-B=$(ls -d build/cmake.*)
-cmake --install $B --component headers --prefix /tmp/triton-hdrs
-# drop the build-system leftovers, and python/triton -- the install rule for
-# python/ recurses into its own destination if the prefix is the package dir
-rm -rf /tmp/triton-hdrs/include/CMakeFiles /tmp/triton-hdrs/include/python/triton
-cp -R /tmp/triton-hdrs/include python/triton/include
-```
-
-Redo this after any Triton rebuild that changes tablegen output: the staged
-`.h.inc` files go stale, and the plugin compiles against them.
-
 ## Building the backend
 
 From the repo root, `make build` builds every extension through pip. To build
@@ -141,10 +123,8 @@ for exactly that name.
 
 The plugin target also builds the `metal_torch` ObjC++ bridge, which links the
 torch cmake found and dispatches MPS tensors zero-copy on torch's own stream;
-point `-DTorch_DIR` at a different torch and it links that one. Torch is
-required: kernel pointer arguments are MPS tensors and there is no other
-runtime, so cmake fails rather than emit a backend that deactivates itself at
-import.
+point `-DTorch_DIR` at a different torch and it links that one. The backend
+needs torch 2.11+ to run kernels and cmake fails if torch is missing.
 
 ### If the backend is already installed
 
