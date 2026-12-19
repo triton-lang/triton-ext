@@ -21,11 +21,12 @@ namespace agpu {
 struct BuiltBody {
   msl::Block stmts;
   int64_t poolBytes = 0;
+  int64_t liveBytes = -1;
 
   BuiltBody() = default;
   BuiltBody(msl::Block b) : stmts(std::move(b)) {}
-  BuiltBody(msl::Block b, int64_t pool)
-      : stmts(std::move(b)), poolBytes(pool) {}
+  BuiltBody(msl::Block b, int64_t pool, int64_t live = -1)
+      : stmts(std::move(b)), poolBytes(pool), liveBytes(live) {}
 };
 
 // Called by `emitKernel`, possibly twice: once to measure, again if the size
@@ -38,6 +39,7 @@ struct KernelFacts {
   int64_t numWarps = 1;
   int64_t poolBytes = 0;
   int64_t coreBudget = cost::kTGCoreBudgetBytes;
+  cost::DeviceProfile profile = cost::DeviceProfile::apple7();
   DebugChannels debug;
   RollPrediction predictedRoll;
 };
@@ -48,6 +50,7 @@ struct KernelResult {
   ShrinkPlan shrink;
   bool reemitted = false;
   int64_t poolBytes = 0;
+  int64_t liveBytes = -1;
   Decision decision = Decision::failed();
 
   bool ok() const { return fn != nullptr && decision.ok(); }
@@ -150,9 +153,12 @@ inline void emitPoolDecl(msl::Context &c, msl::Block &body, int64_t poolBytes,
                          const KernelNames &nm) {
   if (poolBytes <= 0)
     return;
-  body.push_back(c.arrayDecl(msl::Type::scalar(msl::Scalar::I8)
-                                 .inAddrSpace(msl::AddrSpace::Threadgroup),
-                             nm.pool, poolBytes));
+  msl::ArrayDecl *decl =
+      c.arrayDecl(msl::Type::scalar(msl::Scalar::I8)
+                      .inAddrSpace(msl::AddrSpace::Threadgroup),
+                  nm.pool, poolBytes);
+  decl->align = kTGPoolAlignBytes;
+  body.push_back(decl);
 }
 
 inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
@@ -178,6 +184,7 @@ inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
 
   msl::Block body;
   int64_t bodyPool = 0;
+  int64_t bodyLive = -1;
   // A predicted roll builds the rolled form first and checks the same
   // predicates against the inferred unrolled size. A wrong prediction falls
   // through to the measured path below, so the answer is unchanged.
@@ -189,6 +196,7 @@ inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
     if (plan.needsReemit() && shrinkHelped(before, after)) {
       body = std::move(rolled.stmts);
       bodyPool = rolled.poolBytes;
+      bodyLive = rolled.liveBytes;
       r.size = after;
       r.shrink = plan;
       r.reemitted = true;
@@ -199,6 +207,7 @@ inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
     BuiltBody flat = assemble(/*rollK=*/false);
     body = std::move(flat.stmts);
     bodyPool = flat.poolBytes;
+    bodyLive = flat.liveBytes;
     r.size = msl::measure(body);
     r.shrink = planShrink(r.size);
 
@@ -208,6 +217,7 @@ inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
       if (shrinkHelped(r.size, after)) {
         body = std::move(rolled.stmts);
         bodyPool = rolled.poolBytes;
+        bodyLive = rolled.liveBytes;
         r.size = after;
         r.reemitted = true;
       }
@@ -235,6 +245,7 @@ inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
   }
 
   r.poolBytes = std::max(f.poolBytes, bodyPool);
+  r.liveBytes = bodyLive;
   if (r.poolBytes > 0) {
     msl::Block withPool;
     emitPoolDecl(c, withPool, r.poolBytes, nm);
@@ -247,7 +258,12 @@ inline KernelResult emitKernel(msl::Context &c, const KernelFacts &f,
   fn->isKernel = true;
   fn->name = f.name;
   addParams(fn, f.args, abi, nm);
-  if (shouldPinThreadgroupSize(r.poolBytes, f.coreBudget, abi.launchThreads))
+  cost::DeviceProfile pinProfile = f.profile;
+  if (f.coreBudget != cost::kTGCoreBudgetBytes)
+    pinProfile.tgCoreBudgetBytes = f.coreBudget;
+  const int64_t totalTGBytes =
+      r.poolBytes + (r.liveBytes > 0 ? r.liveBytes : 0);
+  if (shouldPinThreadgroupSize(totalTGBytes, pinProfile, abi.launchThreads))
     fn->qualifier = msl::Attribute::maxThreads(abi.launchThreads);
   fn->body = std::move(body);
 

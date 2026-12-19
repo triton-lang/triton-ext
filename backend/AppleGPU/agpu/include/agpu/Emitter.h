@@ -4,13 +4,10 @@
 
 #include "agpu/core/Gates.h"
 #include "agpu/emit/EmitDot.h"
-#include "agpu/emit/EmitRebind.h"
 #include "agpu/emit/PrintModule.h"
-#include "agpu/plan/Vestigial.h"
 
 #include <ostream>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace agpu {
@@ -38,13 +35,22 @@ public:
   // Diagnostics only: no gate changes emitted code or the cache key.
   GateSet gates;
 
+  // Target Apple GPU family occupancy profile (M1/M2 vs M3/M4+ Dynamic
+  // Caching).
+  cost::DeviceProfile deviceProfile = cost::DeviceProfile::apple7();
+
   msl::Context &context() { return ctx_; }
 
-  // Lets a caller ask what a shape will cost before emitting it.
-  Plan planFor(const DotFacts &f) const { return planDot(f, budget_); }
+  // Lets a caller ask what a shape will cost before emitting it, accounting
+  // for live threadgroup allocations (local_alloc, resident operands, scratch)
+  // that coexist with the dot's pool carve.
+  Plan planFor(const DotFacts &f) const {
+    const Bytes live = pool.plan().live;
+    const Bytes avail = budget_ > live ? budget_ - live : Bytes(0);
+    return planDot(f, avail, deviceProfile);
+  }
 
-  Decision dot(msl::Block &body, const DotFacts &f, const DotInputs &in) {
-    const Plan p = planFor(f);
+  Decision dot(msl::Block &body, const Plan &p, const DotInputs &in) {
     const Decision d = emitDot(ctx_, body, p, in);
     declines.record(d, site);
     if (d.ok())
@@ -52,12 +58,8 @@ public:
     return d;
   }
 
-  // Ops handled by emitting nothing (`scf.yield`, `ttg.local_dealloc`).
-  // Returns `notMine()` for an op outside the table.
-  Decision vestigial(std::string_view op) {
-    const Decision d = vestigialDecision(op);
-    declines.record(d, site);
-    return d;
+  Decision dot(msl::Block &body, const DotFacts &f, const DotInputs &in) {
+    return dot(body, planFor(f), in);
   }
 
   // f64 becomes float: Metal has no double. The kernel still runs, so the
@@ -67,22 +69,6 @@ public:
       declines.note(
           Decision::declined("type", "f64 has no Metal type; computing in f32"),
           site);
-  }
-
-  // splat, expand_dims, broadcast, split and trans are pure renamings, so
-  // nothing is emitted. Declined when a result register has no source.
-  Decision rebindTo(const Rebind &r, const std::vector<msl::Str> &src,
-                    std::vector<msl::Str> &out) {
-    const Decision d = rebindDecision(r);
-    declines.record(d, site);
-    if (!d.ok())
-      return d;
-    out = aliasRebind(r, src);
-    // Empty names after a complete plan means a short source list: caller
-    // error.
-    if (!allNamed(out))
-      return Decision::failed();
-    return d;
   }
 
   // What the walk has asked the threadgroup pool for.
@@ -109,20 +95,13 @@ public:
 
   // In the order MSL requires: includes, helpers, return structs, prototypes,
   // device bodies, kernels. Refuses the module if the pool is over budget.
-  ModuleResult print(std::ostream &os) {
+  ModuleResult print(std::ostream &os,
+                     std::optional<bool> fpContract = std::nullopt) {
     ModuleFacts m;
     m.deviceFns = std::move(deviceFns_);
     m.kernels = std::move(kernels_);
     m.functionPools = {pool.plan()};
-    return emitModule(ctx_, m, helpers, prints, asserts, os);
-  }
-
-  // Kept off `print`'s stream so the summary does not land in the .metal file.
-  // Prints nothing when nothing declined.
-  void printDeclineSummary(std::ostream &os) const {
-    if (!gates.on(Gate::LogReject))
-      return;
-    declines.printSummary(os);
+    return emitModule(ctx_, m, helpers, prints, asserts, os, {}, fpContract);
   }
 
 private:

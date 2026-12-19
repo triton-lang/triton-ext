@@ -236,10 +236,17 @@ inline int64_t stagedPadFor(int64_t rows, int64_t cols, int64_t elemBytes,
       traffic.reads > 0 ? traffic.reads : fragsFor(rows) * fragsFor(cols);
   const int64_t cycle =
       std::max<int64_t>(1, cost::kTGBanks * cost::kTGBankBytes / elemBytes);
+  // Keep row pitch aligned to both fragment-pair reads (2 elements) and any
+  // vectorised row stores (e.g. half4/bfloat4 width 4) so padding never
+  // degrades vector stores into packed_* accesses.
+  int64_t minPitchAlign = 2;
+  for (const AccessShape &s : stores)
+    minPitchAlign = std::max(minPitchAlign, s.width);
+  minPitchAlign = std::min(minPitchAlign, cycle);
   int64_t best = 0, bestPasses = -1;
   for (int64_t pad = 0; pad < cycle; ++pad) {
     const int64_t pitch = cols + pad;
-    if (pitch % 2 != 0)
+    if (pitch % minPitchAlign != 0)
       continue;
     const int64_t slice = (rows - 1) * pitch + cols;
     const int64_t passes =

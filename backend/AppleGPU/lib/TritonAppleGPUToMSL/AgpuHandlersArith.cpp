@@ -30,7 +30,7 @@ bool isSubnormalConstant(Value v) {
 } // namespace
 
 static constexpr std::string_view kLibdeviceFmaAsm = "agpu.fma.ftz";
-static constexpr llvm::StringLiteral kReflectFtzAttr = "applegpu.reflect_ftz";
+static constexpr llvm::StringRef kReflectFtzAttr(agpu::kReflectFtzAttr);
 
 am::Str AgpuEmitter::castTo(const agpu::ElemType &from,
                             const agpu::ElemType &to, const am::Str &src) {
@@ -45,8 +45,8 @@ am::Str AgpuEmitter::castTo(const agpu::ElemType &from,
 }
 
 am::Str AgpuEmitter::inIrType(agpu::ValueId v, const am::Str &declared) {
-  const auto it = declaredFor_.find(v);
-  if (it == declaredFor_.end())
+  const auto it = body_.declaredFor.find(v);
+  if (it == body_.declaredFor.end())
     return declared;
   const agpu::ElemType *ir = elemOf(v);
   if (!ir || it->second == *ir)
@@ -108,21 +108,16 @@ agpu::Decision AgpuEmitter::emitReinterpretCast(const agpu::OpView &o,
   const bool fromPtr = from.isPointer();
   const bool toPtr = to.isPointer();
 
-  bool sameStride = fromPtr && toPtr;
-  if (sameStride && fromV && toV) {
-    const std::optional<agpu::ElemType> fp = elemTypeOf(fromV.getType());
-    const std::optional<agpu::ElemType> tp = elemTypeOf(toV.getType());
-    sameStride = fp && tp && agpu::byteWidthOf(*fp) == agpu::byteWidthOf(*tp);
-  }
-
-  // Rename when the MSL spellings agree or both sides are pointers of
-  // one element width. A pointer's address is not in its register name,
-  // so offsets are inherited too.
-  if (sameStride || agpu::mslTypeOf(from) == toTy) {
+  // Rename only when the MSL spellings truly agree (not merely equal element
+  // stride: aliasing device float* as device int* causes type errors on
+  // subsequent stores/atomics/subscripts). A pointer's address is not in its
+  // register name, so offsets are inherited too.
+  if (agpu::mslTypeOf(from) == toTy) {
     agpu::ValueNames names;
     for (int64_t r = 0; r < ready.regs; ++r)
       names.push_back(a.at(r));
     body_.sym.bindRegs(o.results[0], std::move(names));
+    propagateDeclared(o.operands[0], o.results[0]);
 
     if (toPtr) {
       for (int64_t r = 0; r < ready.regs; ++r)
@@ -130,6 +125,25 @@ agpu::Decision AgpuEmitter::emitReinterpretCast(const agpu::OpView &o,
       inheritBasePointer(o.operands[0], o.results[0]);
     }
     return agpu::Decision::emitted();
+  }
+
+  // Offsets count elements, so they survive a cast of the shared base when the
+  // element width does.
+  if (fromPtr && toPtr && fromV && toV) {
+    const std::optional<agpu::ElemType> fp = elemTypeOf(fromV.getType());
+    const std::optional<agpu::ElemType> tp = elemTypeOf(toV.getType());
+    const am::Str *base = body_.sym.uniformNameOf(o.operands[0]);
+    if (base && fp && tp && agpu::byteWidthOf(*fp) == agpu::byteWidthOf(*tp)) {
+      const am::Str name = nameFor('b', o.results[0], 0);
+      cur_->push_back(
+          mc.declStmt(toTy, name, mc.cast(toTy, mc.var(am::Str(*base)))));
+      body_.sym.bindRegs(o.results[0],
+                         agpu::ValueNames((std::size_t)ready.regs, name));
+      for (int64_t r = 0; r < ready.regs; ++r)
+        inheritOffset(o.operands[0], r, o.results[0], r);
+      inheritBasePointer(o.operands[0], o.results[0]);
+      return agpu::Decision::emitted();
+    }
   }
 
   // Metal has no as_type between an integer and a pointer. Both are 64
@@ -188,7 +202,24 @@ AgpuEmitter::emitConvertCast(const agpu::OpView &o, const Ready &ready,
     for (int64_t r = 0; r < ready.regs; ++r)
       names.push_back(a.at(r));
     body_.sym.bindRegs(o.results[0], std::move(names));
+    propagateDeclared(o.operands[0], o.results[0]);
     return agpu::Decision::emitted();
+  }
+
+  // arith.extsi from i1 sign-extends true to all-ones (-1), not +1.
+  // In MSL, `(int)(bool)true` produces +1.
+  if (from.kind == agpu::ElemType::Kind::Int && from.bits == 1 &&
+      !from.isUnsigned && to.kind == agpu::ElemType::Kind::Int && to.bits > 1) {
+    const am::Type toTy = agpu::mslTypeOf(to);
+    am::Expr *minusOne = to.bits < 32 ? (am::Expr *)mc.cast(toTy, mc.lit(-1))
+                                      : (am::Expr *)mc.lit(-1, toTy);
+    am::Expr *zero = to.bits < 32 ? (am::Expr *)mc.cast(toTy, mc.lit(0))
+                                  : (am::Expr *)mc.lit(0, toTy);
+    return emitPerRegister(o, ready.regs, to, 'x', [&](int64_t r) {
+      RegValue v;
+      v.value = mc.ternary(mc.var(a.at(r)), minusOne, zero);
+      return v;
+    });
   }
 
   agpu_.helpers.require(p);
@@ -244,7 +275,8 @@ agpu::Decision AgpuEmitter::emitMath3Op(const agpu::OpView &o) {
   const agpu::Decision d = agpu::checkMath3(m->fn, ready.elem);
   if (!d.ok())
     return d;
-  agpu_.helpers.require(m->fn, ready.elem);
+  const agpu::MathPolicy mp = mathPolicy();
+  agpu_.helpers.require(m->fn, ready.elem, mp);
 
   const Operand &v0 = ready[0];
   const Operand &v1 = ready[1];
@@ -254,40 +286,172 @@ agpu::Decision AgpuEmitter::emitMath3Op(const agpu::OpView &o) {
 
   return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
     RegValue v;
-    v.value = agpu::clampExpr(mc, m->fn, ready.elem, v0.at(r), mc.var(v1.at(r)),
-                              mc.var(v2.at(r)), propagateNan);
+    const am::Str n0 = inIrType(o.operands[0], v0.at(r));
+    const am::Str n1 = inIrType(o.operands[1], v1.at(r));
+    const am::Str n2 = inIrType(o.operands[2], v2.at(r));
+    v.value = agpu::clampExpr(mc, m->fn, ready.elem, n0, mc.var(n1), mc.var(n2),
+                              propagateNan, mp);
     return v;
   });
 }
 
 agpu::Decision AgpuEmitter::emitLibdeviceFmaOp(const agpu::OpView &o) {
   am::Context &mc = agpu_.context();
-  if (o.text != kLibdeviceFmaAsm)
+  const std::string_view tag = o.text;
+
+  // 3-operand FMA honoring applegpu.reflect_ftz.
+  if (tag == kLibdeviceFmaAsm) {
+    const Ready ready = readyFor(o, 3);
+    if (!ready.ok())
+      return ready.why;
+    const agpu::Decision d = agpu::checkMath3(agpu::MathFn3::Fma, ready.elem);
+    if (!d.ok())
+      return d;
+
+    const Value res = mlirValueOf(o.results[0]);
+    auto mod =
+        res ? res.getDefiningOp()->getParentOfType<ModuleOp>() : ModuleOp();
+    const bool ftz = mod && mod->hasAttr(kReflectFtzAttr);
+    if (!ftz)
+      agpu_.helpers.require(agpu::MathFn3::Fma, ready.elem);
+
+    const Operand &v0 = ready[0];
+    const Operand &v1 = ready[1];
+    const Operand &v2 = ready[2];
+    return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
+      RegValue v;
+      const am::Str n0 = inIrType(o.operands[0], v0.at(r));
+      const am::Str n1 = inIrType(o.operands[1], v1.at(r));
+      const am::Str n2 = inIrType(o.operands[2], v2.at(r));
+      v.value = agpu::mathExpr(mc, agpu::MathFn3::Fma, ready.elem, mc.var(n0),
+                               mc.var(n1), mc.var(n2), !ftz);
+      return v;
+    });
+  }
+
+  // Native Metal 1-operand and 2-operand libdevice builtins (`agpu.math.*`).
+  constexpr std::string_view kPrefix = "agpu.math.";
+  if (tag.substr(0, kPrefix.size()) != kPrefix)
     return declined(o.name, "inline assembly has no MSL lowering");
-  const Ready ready = readyFor(o, 3);
-  if (!ready.ok())
-    return ready.why;
-  const agpu::Decision d = agpu::checkMath3(agpu::MathFn3::Fma, ready.elem);
-  if (!d.ok())
-    return d;
+  const std::string_view fn = tag.substr(kPrefix.size());
 
-  const Value res = mlirValueOf(o.results[0]);
-  auto mod =
-      res ? res.getDefiningOp()->getParentOfType<ModuleOp>() : ModuleOp();
-  const bool ftz = mod && mod->hasAttr(kReflectFtzAttr);
-  if (!ftz)
-    agpu_.helpers.require(agpu::MathFn3::Fma, ready.elem);
+  // 1-operand float -> float math ops routed through `MathFn` / `mathExpr`.
+  struct UnaryMath {
+    std::string_view name;
+    agpu::MathFn fn;
+  };
+  static constexpr UnaryMath kUnaryFloat[] = {
+      {"exp10", agpu::MathFn::Exp10}, {"log10", agpu::MathFn::Log10},
+      {"cbrt", agpu::MathFn::Cbrt},   {"tan", agpu::MathFn::Tan},
+      {"tanh", agpu::MathFn::Tanh},   {"sinh", agpu::MathFn::Sinh},
+      {"cosh", agpu::MathFn::Cosh},   {"asinh", agpu::MathFn::Asinh},
+      {"acosh", agpu::MathFn::Acosh}, {"atanh", agpu::MathFn::Atanh},
+      {"asin", agpu::MathFn::Asin},   {"acos", agpu::MathFn::Acos},
+      {"atan", agpu::MathFn::Atan},   {"rint", agpu::MathFn::RoundEven},
+      {"trunc", agpu::MathFn::Trunc},
+  };
+  for (const UnaryMath &b : kUnaryFloat) {
+    if (fn != b.name)
+      continue;
+    const Ready ready = readyFor(o, 1);
+    if (!ready.ok())
+      return ready.why;
+    const agpu::ElemType *opE = elemOf(o.operands[0]);
+    if (!opE || opE->kind != agpu::ElemType::Kind::Float)
+      return declined(o.name, "expected float operand for " + std::string(tag));
+    const agpu::MathPolicy policy = mathPolicy();
+    agpu_.helpers.require(b.fn, *opE, policy);
+    if (ready.elem == agpu::bf16())
+      agpu_.helpers.add(agpu::Helper::RtneBfloat);
+    const Operand &a = ready[0];
+    return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
+      RegValue v;
+      am::Expr *arg = mc.var(inIrType(o.operands[0], a.at(r)));
+      am::Expr *res = agpu::mathExpr(mc, b.fn, *opE, arg, policy);
+      if (ready.elem != *opE)
+        res = agpu::narrowMathResult(mc, ready.elem, res);
+      v.value = res;
+      return v;
+    });
+  }
 
-  const Operand &v0 = ready[0];
-  const Operand &v1 = ready[1];
-  const Operand &v2 = ready[2];
-  return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
-    RegValue v;
-    v.value =
-        agpu::mathExpr(mc, agpu::MathFn3::Fma, ready.elem, mc.var(v0.at(r)),
-                       mc.var(v1.at(r)), mc.var(v2.at(r)), !ftz);
-    return v;
-  });
+  // 2-operand float -> float math ops routed through `MathFn2` / `mathExpr`.
+  struct BinaryMath {
+    std::string_view name;
+    agpu::MathFn2 fn;
+  };
+  static constexpr BinaryMath kBinaryFloat[] = {
+      {"atan2", agpu::MathFn2::Atan2},
+      {"fmod", agpu::MathFn2::Fmod},
+      {"copysign", agpu::MathFn2::Copysign},
+  };
+  for (const BinaryMath &b : kBinaryFloat) {
+    if (fn != b.name)
+      continue;
+    const Ready ready = readyFor(o, 2);
+    if (!ready.ok())
+      return ready.why;
+    const agpu::ElemType *opE = elemOf(o.operands[0]);
+    if (!opE || opE->kind != agpu::ElemType::Kind::Float)
+      return declined(o.name,
+                      "expected float operands for " + std::string(tag));
+    const agpu::MathPolicy policy = mathPolicy();
+    agpu_.helpers.require(b.fn, *opE, false, policy);
+    if (ready.elem == agpu::bf16())
+      agpu_.helpers.add(agpu::Helper::RtneBfloat);
+    const Operand &a = ready[0];
+    const Operand &bOp = ready[1];
+    return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
+      RegValue v;
+      am::Expr *lhs = mc.var(inIrType(o.operands[0], a.at(r)));
+      am::Expr *rhs = mc.var(inIrType(o.operands[1], bOp.at(r)));
+      am::Expr *res = agpu::mathExpr(mc, b.fn, *opE, lhs, rhs, policy);
+      if (ready.elem != *opE)
+        res = agpu::narrowMathResult(mc, ready.elem, res);
+      v.value = res;
+      return v;
+    });
+  }
+
+  // 1-operand float -> i32 signbit.
+  if (fn == "signbit") {
+    const Ready ready = readyFor(o, 1);
+    if (!ready.ok())
+      return ready.why;
+    const agpu::ElemType *opE = elemOf(o.operands[0]);
+    if (!opE || opE->kind != agpu::ElemType::Kind::Float)
+      return declined(o.name, "expected float operand for agpu.math.signbit");
+    const Operand &a = ready[0];
+    return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
+      RegValue v;
+      am::Expr *arg = mc.var(inIrType(o.operands[0], a.at(r)));
+      if (*opE == agpu::bf16())
+        arg = mc.cast(agpu::mslTypeOf(agpu::f32()), arg);
+      v.value = mc.cast(agpu::mslTypeOf(ready.elem),
+                        mc.call("metal::signbit", {arg}));
+      return v;
+    });
+  }
+
+  // 1-operand int (32-bit or 64-bit) -> i32 clz / popc.
+  if (fn == "clz" || fn == "popc") {
+    const Ready ready = readyFor(o, 1);
+    if (!ready.ok())
+      return ready.why;
+    const agpu::ElemType *opE = elemOf(o.operands[0]);
+    if (!opE || opE->kind != agpu::ElemType::Kind::Int)
+      return declined(o.name, "expected int operand for " + std::string(tag));
+    const char *mslFn = fn == "clz" ? "metal::clz" : "metal::popcount";
+    const Operand &a = ready[0];
+    return emitPerRegister(o, ready.regs, ready.elem, 'm', [&](int64_t r) {
+      RegValue v;
+      am::Expr *arg = mc.var(inIrType(o.operands[0], a.at(r)));
+      v.value = mc.cast(agpu::mslTypeOf(ready.elem), mc.call(mslFn, {arg}));
+      return v;
+    });
+  }
+
+  return declined(o.name, "inline assembly has no MSL lowering");
 }
 
 agpu::Decision AgpuEmitter::emitMath2Op(const agpu::OpView &o) {
@@ -315,20 +479,24 @@ agpu::Decision AgpuEmitter::emitMath2Op(const agpu::OpView &o) {
 
   const Operand &a = ready[0];
   const Operand &b = ready[1];
-  agpu_.helpers.require(m->fn, operand);
+  const agpu::MathPolicy mp = mathPolicy();
+  agpu_.helpers.require(m->fn, operand, m->propagateNan, mp);
 
   const bool promote = !(operand == *operandP);
   return emitPerRegister(o, ready.regs, operand, 'm', [&](int64_t r) {
     RegValue v;
+    const am::Str ra = inIrType(o.operands[0], a.at(r));
+    const am::Str rb = inIrType(o.operands[1], b.at(r));
     // MSL picks the overload from argument types, so the promotion must reach
     // the operands as well as the result declaration.
-    const am::Str an = promote ? castTo(*operandP, operand, a.at(r)) : a.at(r);
-    const am::Str bn = promote ? castTo(*operandP, operand, b.at(r)) : b.at(r);
+    const am::Str an = promote ? castTo(*operandP, operand, ra) : ra;
+    const am::Str bn = promote ? castTo(*operandP, operand, rb) : rb;
     if (m->fn == agpu::MathFn2::Min || m->fn == agpu::MathFn2::Max) {
-      v.value = agpu::minMaxExpr(mc, m->fn, operand, an, bn, m->propagateNan);
+      v.value =
+          agpu::minMaxExpr(mc, m->fn, operand, an, bn, m->propagateNan, mp);
       return v;
     }
-    v.value = agpu::mathExpr(mc, m->fn, operand, mc.var(an), mc.var(bn));
+    v.value = agpu::mathExpr(mc, m->fn, operand, mc.var(an), mc.var(bn), mp);
     return v;
   });
 }
@@ -348,8 +516,9 @@ agpu::Decision AgpuEmitter::emitMath1Op(const agpu::OpView &o) {
   const agpu::Decision d = agpu::checkMath(fn, *operandP);
   if (!d.ok())
     return d;
-  // erf and cbrt have no Metal spelling; their name is a prelude helper.
-  agpu_.helpers.require(fn);
+  // erf, cbrt, sqrt (strict) and bfloat RTNE narrowing have prelude helpers.
+  const agpu::MathPolicy mp = mathPolicy();
+  agpu_.helpers.require(fn, *operandP, mp);
 
   const Operand &a = ready[0];
 
@@ -361,7 +530,8 @@ agpu::Decision AgpuEmitter::emitMath1Op(const agpu::OpView &o) {
   const agpu::ElemType result = agpu::mathResultType(fn, *operandP);
   return emitPerRegister(o, ready.regs, result, 'm', [&](int64_t r) {
     RegValue v;
-    v.value = agpu::mathExpr(mc, fn, *operandP, mc.var(a.at(r)));
+    const am::Str an = inIrType(o.operands[0], a.at(r));
+    v.value = agpu::mathExpr(mc, fn, *operandP, mc.var(an), mp);
     return v;
   });
 }
@@ -376,9 +546,9 @@ Operation *AgpuEmitter::sinCosPartner(const agpu::OpView &o) {
   const llvm::StringRef other =
       self->getName().getStringRef() == "math.sin" ? "math.cos" : "math.sin";
   const auto scopeOf = [&](Operation *op) -> const void * {
-    if (!deferred_.count(op))
+    if (!body_.deferred.count(op))
       return nullptr;
-    for (auto &entry : predicated_)
+    for (auto &entry : body_.predicated)
       for (const std::vector<Operation *> &cone : entry.second.cones)
         if (llvm::is_contained(cone, op))
           return &cone;
@@ -429,7 +599,7 @@ agpu::Decision AgpuEmitter::emitNegateOp(const agpu::OpView &o) {
 
   return emitPerRegister(o, ready.regs, ready.elem, 'n', [&](int64_t r) {
     RegValue v;
-    v.value = mc.unary(am::UnOp::Neg, mc.var(a.at(r)));
+    v.value = mc.unary(am::UnOp::Neg, mc.var(inIrType(o.operands[0], a.at(r))));
     return v;
   });
 }
@@ -449,6 +619,21 @@ agpu::Decision AgpuEmitter::emitSelectOp(const agpu::OpView &o) {
   const std::optional<agpu::ElemType> held =
       res ? heldTypeFor(res) : std::optional<agpu::ElemType>();
   const agpu::ElemType elem = held ? *held : ready.elem;
+
+  if (elem.isPointer()) {
+    const agpu::Decision d =
+        emitPerRegister(o, ready.regs, elem, 's', [&](int64_t r) {
+          RegValue v;
+          am::Expr *tv = pointerExprAt(o.operands[1], r, t.at(r));
+          am::Expr *fv = pointerExprAt(o.operands[2], r, f.at(r));
+          if (tv && fv)
+            v.value = mc.ternary(mc.var(c.at(r)), tv, fv);
+          return v;
+        });
+    if (d.ok())
+      markBasePointer(o.results[0]);
+    return d;
+  }
 
   return emitPerRegister(o, ready.regs, elem, 's', [&](int64_t r) {
     RegValue v;
@@ -472,12 +657,14 @@ agpu::Decision AgpuEmitter::emitCompareFOp(const agpu::OpView &o) {
 
   const agpu::ElemType operand =
       elemOf(o.operands[0]) ? *elemOf(o.operands[0]) : ready.elem;
-  const agpu::CompareBy by = agpu::compareByFor(operand);
+  const agpu::CompareBy by = agpu::compareByFor(operand, mathPolicy());
   agpu_.helpers.require(pred, by, o.operands[0] == o.operands[1]);
 
   return emitPerRegister(o, ready.regs, agpu::i1(), 'c', [&](int64_t r) {
     RegValue v;
-    v.value = agpu::fcmpExpr(agpu_.context(), pred, a.at(r), b.at(r), by);
+    const am::Str an = inIrType(o.operands[0], a.at(r));
+    const am::Str bn = inIrType(o.operands[1], b.at(r));
+    v.value = agpu::fcmpExpr(agpu_.context(), pred, an, bn, by);
     return v;
   });
 }
@@ -520,7 +707,8 @@ agpu::Decision AgpuEmitter::emitElementwiseOp(const agpu::OpView &o) {
 
   const agpu::ElemType operand =
       elemOf(o.operands[0]) ? *elemOf(o.operands[0]) : ready.elem;
-  agpu_.helpers.require(ew, operand);
+  const agpu::MathPolicy mp = mathPolicy();
+  agpu_.helpers.require(ew, operand, mp);
 
   // The hardware product with a subnormal constant is zero for every input.
   if (const std::optional<agpu::Helper> soft = agpu::softMulHelperFor(operand);
@@ -629,8 +817,8 @@ agpu::Decision AgpuEmitter::emitElementwiseOp(const agpu::OpView &o) {
       return emitPerRegister(o, ready.regs, t.result, 'e', [&](int64_t r) {
         RegValue v;
         if (r == 0) {
-          v.value =
-              agpu::ewExpr(mc, ew, operand, mc.var(a.at(0)), mc.var(b.at(0)));
+          v.value = agpu::ewExpr(mc, ew, operand, mc.var(a.at(0)),
+                                 mc.var(b.at(0)), mp);
           return v;
         }
         v.value =
@@ -645,7 +833,8 @@ agpu::Decision AgpuEmitter::emitElementwiseOp(const agpu::OpView &o) {
 
   return emitPerRegister(o, ready.regs, t.result, 'e', [&](int64_t r) {
     RegValue v;
-    v.value = agpu::ewExpr(mc, ew, operand, mc.var(a.at(r)), mc.var(b.at(r)));
+    v.value =
+        agpu::ewExpr(mc, ew, operand, mc.var(a.at(r)), mc.var(b.at(r)), mp);
     if (ready.regs == 1) {
       const Value res = mlirValueOf(o.results[0]);
       if (res && !clampPoison_.count(res))
@@ -657,66 +846,6 @@ agpu::Decision AgpuEmitter::emitElementwiseOp(const agpu::OpView &o) {
     }
     return v;
   });
-}
-
-void AgpuEmitter::registerArithHandlers() {
-  table_.add("elementwise",
-             agpu::forOps(ewOpNames(), [this](const agpu::OpView &o) {
-               return emitElementwiseOp(o);
-             }));
-
-  table_.add("compare",
-             agpu::forOps(cmpOpNames(), [this](const agpu::OpView &o) {
-               return emitCompareOp(o);
-             }));
-
-  // Half the predicates need an explicit isnan() term; fcmpExpr adds it.
-  // Operands are passed as names because the guarded forms use each twice.
-  table_.add("comparef",
-             agpu::forOps({"arith.cmpf"}, [this](const agpu::OpView &o) {
-               return emitCompareFOp(o);
-             }));
-
-  // The condition may be a scalar i1 selecting between two tensors, so its
-  // registers are asked for at the result's count.
-  table_.add("select",
-             agpu::forOps({"arith.select"}, [this](const agpu::OpView &o) {
-               return emitSelectOp(o);
-             }));
-
-  table_.add("negate",
-             agpu::forOps({"arith.negf"}, [this](const agpu::OpView &o) {
-               return emitNegateOp(o);
-             }));
-
-  table_.add("math1",
-             agpu::forOps(mathOpNames(), [this](const agpu::OpView &o) {
-               return emitMath1Op(o);
-             }));
-
-  // metal::min returns the other operand on a NaN (IEEE minNum), which is not
-  // what arith.minimumf means; the table's propagateNan column selects the
-  // guarded form.
-  table_.add("math2",
-             agpu::forOps(math2OpNames(), [this](const agpu::OpView &o) {
-               return emitMath2Op(o);
-             }));
-
-  table_.add("math3",
-             agpu::forOps(math3OpNames(), [this](const agpu::OpView &o) {
-               return emitMath3Op(o);
-             }));
-
-  table_.add("libdevice_fma", agpu::forOps({"tt.elementwise_inline_asm"},
-                                           [this](const agpu::OpView &o) {
-                                             return emitLibdeviceFmaOp(o);
-                                           }));
-
-  // planConvert picks static_cast vs rounding helper vs fp8 pack from the two
-  // element types. Reinterpreting ops are handled below instead.
-  table_.add("cast", agpu::forOps(castOpNames(), [this](const agpu::OpView &o) {
-               return emitCastOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

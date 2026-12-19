@@ -463,5 +463,73 @@ int main() {
     CHECK(p.peel);
   }
 
+  // ── 128-bit widening ────────────────────────────────────────────
+
+  CASE("aligned 8x bf16 load/store widens to a single 128-bit uint4 access");
+  {
+    msl::Context c;
+    msl::Block loadBody, storeBody;
+    MoveFacts lf = loadOf(8, 16, 8, 8);
+    MovePlan lp = planMove(lf);
+    CHECK_EQ(lp.width(), 8);
+    CHECK(!lp.runs.packed);
+    emitMove(c, loadBody, lf, lp, TestSite(c, 8).site, bf16());
+    const std::string lout = render(loadBody);
+    CHECK_HAS(lout, "uint4 v0_w = *(device uint4 *)p0;");
+    CHECK_HAS(lout, "bfloat2 v0_p0 = as_type<bfloat2>(v0_w[0]);");
+    CHECK_HAS(lout, "bfloat v7 = v0_p3[1];");
+
+    MoveFacts sf = lf;
+    sf.isStore = true;
+    emitMove(c, storeBody, sf, planMove(sf), TestSite(c, 8).site, bf16());
+    const std::string sout = render(storeBody);
+    CHECK_HAS(sout, "*(device uint4 *)p0 = uint4(");
+    CHECK_HAS(sout, "as_type<uint>(bfloat2(v0, v1))");
+    CHECK_HAS(sout, "as_type<uint>(bfloat2(v6, v7))");
+  }
+
+  CASE("aligned 16x fp8 load/store widens to uint4 and 8x to uint2");
+  {
+    msl::Context c;
+    msl::Block b16, b8;
+    MoveFacts f16 = loadOf(16, 8, 16, 16);
+    MovePlan p16 = planMove(f16);
+    CHECK_EQ(p16.width(), 16);
+    emitMove(c, b16, f16, p16, TestSite(c, 16).site, e4m3());
+    const std::string out16 = render(b16);
+    CHECK_HAS(out16, "uint4 v0_w = *(device uint4 *)p0;");
+    CHECK_HAS(out16, "uchar4 v0_p0 = as_type<uchar4>(v0_w[0]);");
+    CHECK_HAS(out16, "uchar v15 = v0_p3[3];");
+
+    MoveFacts f8 = loadOf(8, 8, 8, 8);
+    f8.isStore = true;
+    MovePlan p8 = planMove(f8);
+    CHECK_EQ(p8.width(), 8);
+    emitMove(c, b8, f8, p8, TestSite(c, 8).site, e4m3());
+    const std::string out8 = render(b8);
+    CHECK_HAS(out8, "*(device uint2 *)p0 = uint2(");
+    CHECK_HAS(out8, "as_type<uint>(uchar4(v0, v1, v2, v3))");
+    CHECK_HAS(out8, "as_type<uint>(uchar4(v4, v5, v6, v7))");
+  }
+
+  CASE("64-bit integer load/store widens to 128-bit long2");
+  {
+    msl::Context c;
+    msl::Block loadBody, storeBody;
+    MoveFacts lf = loadOf(4, 64, 4, 2);
+    MovePlan lp = planMove(lf);
+    CHECK_EQ(lp.width(), 2);
+    CHECK(!lp.runs.packed);
+    emitMove(c, loadBody, lf, lp, TestSite(c, 4).site, i64());
+    const std::string lout = render(loadBody);
+    CHECK_HAS(lout, "long2 v0_w = *(device long2 *)p0;");
+    CHECK_HAS(lout, "long v1 = v0_w[1];");
+
+    MoveFacts sf = lf;
+    sf.isStore = true;
+    emitMove(c, storeBody, sf, planMove(sf), TestSite(c, 4).site, i64());
+    CHECK_HAS(render(storeBody), "*(device long2 *)p0 = long2(v0, v1);");
+  }
+
   return ::agpu_test::report("EmitMove");
 }

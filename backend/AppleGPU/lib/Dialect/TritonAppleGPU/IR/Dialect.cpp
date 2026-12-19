@@ -204,8 +204,9 @@ AppleMmaEncodingAttr::verify(llvm::function_ref<InFlightDiagnostic()> emitError,
   if (warpsPerCTA.size() != 2 && warpsPerCTA.size() != 3)
     return emitError() << "AppleMmaEncoding requires 2 or 3 warpsPerCTA dims";
   for (unsigned w : warpsPerCTA)
-    if (w == 0)
-      return emitError() << "AppleMmaEncoding warpsPerCTA must be non-zero";
+    if (w == 0 || !llvm::isPowerOf2_32(w))
+      return emitError()
+             << "AppleMmaEncoding warpsPerCTA must be a positive power of two";
   // The batch never splits the warp grid: every warp visits every slice.
   if (warpsPerCTA.size() == 3 && warpsPerCTA[0] != 1)
     return emitError() << "AppleMmaEncoding batch warpsPerCTA dim must be 1";

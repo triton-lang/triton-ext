@@ -15,8 +15,6 @@
 namespace agpu {
 
 enum class Gate {
-  LogReject,       // the decline log and its teardown summary
-  TraceFail,       // a stack-ish trace at the point of a hard failure
   FuncBudgetDebug, // why a function was shrunk and by how much
   DotPlanDebug,    // the chosen dot plan and the ones passed over
   TraceOps,        // every op the walk dispatches
@@ -31,9 +29,6 @@ struct GateSpec {
 };
 
 inline constexpr GateSpec kGates[] = {
-    {Gate::LogReject, "MSL_LOG_REJECT", "prints what declined; emits nothing"},
-    {Gate::TraceFail, "TRITON_MSL_TRACE_FAIL",
-     "prints where a hard failure happened"},
     {Gate::FuncBudgetDebug, "MSL_FUNC_BUDGET_DEBUG", "prints shrink decisions"},
     {Gate::DotPlanDebug, "MSL_DOT_PLAN_DEBUG",
      "prints the dot plan and its rejected alternatives"},

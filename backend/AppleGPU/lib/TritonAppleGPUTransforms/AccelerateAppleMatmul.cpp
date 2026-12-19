@@ -5,6 +5,7 @@
 
 #include "Dialect/TritonAppleGPU/IR/Dialect.h"
 #include "agpu/core/Units.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -40,6 +41,19 @@ bool resultFeedsRowReduction(tt::DotOp dot) {
           return true;
         continue;
       }
+      if (auto nextDot = dyn_cast<tt::DotOp>(u)) {
+        if (nextDot.getC() == v)
+          work.push_back(nextDot.getResult());
+        continue;
+      }
+      if (auto yield = dyn_cast<scf::YieldOp>(u)) {
+        if (auto forOp = dyn_cast<scf::ForOp>(yield->getParentOp())) {
+          for (auto [idx, opd] : llvm::enumerate(yield.getOperands()))
+            if (opd == v && idx < forOp.getNumResults())
+              work.push_back(forOp.getResult(idx));
+        }
+        continue;
+      }
       if (u->hasTrait<OpTrait::Elementwise>() ||
           isa<ttg::ConvertLayoutOp, tt::BroadcastOp, tt::ExpandDimsOp>(u))
         for (Value r : u->getResults())
@@ -71,8 +85,8 @@ bool operandComesFromDot(tt::DotOp dot) {
 // warpsPerCTA for a dot shape and warp count.
 SmallVector<unsigned> warpsPerTileApple(int64_t M, int64_t N, int numWarps,
                                         bool preferRowOwnership = false) {
-  unsigned tilesM = std::max<int64_t>(1, M / agpu::kSgFragDim);
-  unsigned tilesN = std::max<int64_t>(1, N / agpu::kSgFragDim);
+  unsigned tilesM = std::max<int64_t>(1, agpu::fragsFor(M));
+  unsigned tilesN = std::max<int64_t>(1, agpu::fragsFor(N));
 
   // Compared lexicographically and maximized; fields are in priority order.
   struct Rank {
@@ -99,10 +113,10 @@ SmallVector<unsigned> warpsPerTileApple(int64_t M, int64_t N, int numWarps,
                 std::min(tilesM, tilesN),
             /*warpGridSquareness=*/1};
 
-  for (unsigned wm = 1; wm <= tilesM; ++wm) {
+  for (unsigned wm = 1; wm <= tilesM; wm *= 2) {
     if (tilesM % wm != 0)
       continue;
-    for (unsigned wn = 1; wn <= tilesN; ++wn) {
+    for (unsigned wn = 1; wn <= tilesN; wn *= 2) {
       if (tilesN % wn != 0)
         continue;
       unsigned product = wm * wn;
@@ -221,10 +235,21 @@ struct BlockedToAppleMma : public OpRewritePattern<tt::DotOp> {
     SmallVector<ttg::ConvertLayoutOp> passthroughCasts;
     for (OpOperand &use : dot->getUses()) {
       auto *owner = use.getOwner();
-      if (isa<tt::DotOp>(owner) &&
-          (use.getOperandNumber() == 2 || use.getOperandNumber() == 0)) {
-        mmaUses.push_back(&use);
-        continue;
+      if (auto ownerDot = dyn_cast<tt::DotOp>(owner)) {
+        // Only bypass the blocked convert when the consuming dot is already in
+        // a compatible AppleMma state: rewriting operand 0 before the consumer
+        // strips DotOperandEncoding from B would violate MLIR's dot verifier.
+        const bool isC =
+            use.getOperandNumber() == 2 && ownerDot.getType() == newCType;
+        auto bTy = cast<RankedTensorType>(ownerDot.getB().getType());
+        auto ownerCTy = cast<RankedTensorType>(ownerDot.getC().getType());
+        const bool isA = use.getOperandNumber() == 0 &&
+                         !isa<ttg::DotOperandEncodingAttr>(bTy.getEncoding()) &&
+                         isa<AppleMmaEncodingAttr>(ownerCTy.getEncoding());
+        if (isC || isA) {
+          mmaUses.push_back(&use);
+          continue;
+        }
       }
       if (auto cvt = dyn_cast<ttg::ConvertLayoutOp>(owner)) {
         if (cvt.getType() == newCType) {
@@ -294,15 +319,19 @@ struct PromoteFp8DotOperands : public OpRewritePattern<tt::DotOp> {
     auto bTy = dyn_cast<RankedTensorType>(dot.getB().getType());
     if (!aTy || !bTy)
       return failure();
-    bool aFp8 = isa<Float8E4M3FNType, Float8E5M2Type>(aTy.getElementType());
-    bool bFp8 = isa<Float8E4M3FNType, Float8E5M2Type>(bTy.getElementType());
+    auto isFp8 = [](Type t) {
+      return isa<Float8E4M3FNType, Float8E5M2Type, Float8E4M3FNUZType,
+                 Float8E5M2FNUZType>(t);
+    };
+    bool aFp8 = isFp8(aTy.getElementType());
+    bool bFp8 = isFp8(bTy.getElementType());
     if (!aFp8 && !bFp8)
       return failure();
 
     Type f16 = rewriter.getF16Type();
     auto widen = [&](Value v) -> Value {
       auto ty = cast<RankedTensorType>(v.getType());
-      if (!isa<Float8E4M3FNType, Float8E5M2Type>(ty.getElementType()))
+      if (!isFp8(ty.getElementType()))
         return v;
       return tt::FpToFpOp::create(rewriter, dot.getLoc(),
                                   ty.cloneWith(std::nullopt, f16), v);

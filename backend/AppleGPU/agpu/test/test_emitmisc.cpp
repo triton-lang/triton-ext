@@ -47,13 +47,13 @@ int main() {
     CHECK_EQ(p.zeroSteps(), 1);
   }
 
-  CASE("the zeroing is barriered before any counting");
+  CASE("the zeroing is barriered before and after to isolate pool reuse");
   {
     msl::Context c;
     msl::Block body;
     HistogramNames nm;
     emitHistogramZero(c, body, planHistogram(64, 1, 0, 0), nm);
-    CHECK_EQ(countOf(render(body), "threadgroup_barrier"), 1);
+    CHECK_EQ(countOf(render(body), "threadgroup_barrier"), 2);
   }
 
   CASE("counting increments a bin per source register");
@@ -65,16 +65,17 @@ int main() {
                        nm);
     const std::string out = render(body);
     CHECK_EQ(countOf(out, "atomic_fetch_add"), 2);
-    CHECK_HAS(out, "&bins[v0]");
+    CHECK_HAS(out, "&bins[(uint)v0]");
   }
 
-  CASE("a source value outside the bins is not counted");
+  CASE("a source value outside the bins is rejected with a single unsigned "
+       "check");
   {
     msl::Context c;
     msl::Block body;
     HistogramNames nm;
     emitHistogramCount(c, body, planHistogram(64, 1, 0, 0), regs({"v0"}), nm);
-    CHECK_HAS(render(body), "v0 < 64");
+    CHECK_HAS(render(body), "(uint)v0 < 64u");
   }
 
   CASE("a masked histogram counts only what the mask admits");

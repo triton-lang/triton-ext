@@ -74,6 +74,35 @@ inline void emitLoadRun(msl::Context &c, msl::Block &body, const MovePlan &p,
     return;
   }
   const msl::Str v = at(site.values, base) + "_w";
+  if (p.width() > kMaxAccessWidth) {
+    // 8x16-bit (uint4) and 8/16x8-bit (uint2/uint4): load naturally aligned
+    // 32-bit word vector, then bitcast each word into a sub-vector of elements.
+    const int64_t elemBytes = byteWidthOf(elem);
+    const int64_t elemsPerWord = 4 / elemBytes;
+    const int64_t words = p.width() / elemsPerWord;
+    const msl::Type wordVecTy = msl::Type::vector(msl::Scalar::U32, (int)words);
+    const msl::Type subVecTy =
+        vectorTypeOf(elem, elemsPerWord, /*packed=*/false);
+    msl::Expr *lv = site.elem(base);
+    msl::Expr *wideRef = c.deref(
+        c.cast(wordVecTy.pointerTo(site.space, accessQuals(p)), c.addrOf(lv)));
+    body.push_back(c.declStmt(wordVecTy, v, wideRef));
+    for (int64_t w = 0; w < words; ++w) {
+      const msl::Str sub = at(site.values, base) + "_p" + std::to_string(w);
+      body.push_back(c.declStmt(
+          subVecTy, sub, c.bitcast(subVecTy, c.subscript(c.var(v), c.lit(w)))));
+      for (int64_t j = 0; j < elemsPerWord; ++j) {
+        const int64_t i = w * elemsPerWord + j;
+        msl::Expr *lane = c.subscript(c.var(sub), c.lit(j));
+        if (declare)
+          body.push_back(
+              c.declStmt(mslTypeOf(elem), at(site.values, base + i), lane));
+        else
+          body.push_back(c.assign(c.var(at(site.values, base + i)), lane));
+      }
+    }
+    return;
+  }
   body.push_back(c.declStmt(
       vectorTypeOf(elem, p.width(), p.runs.packed), v,
       accessLValue(c, p, site, base, elem, p.width(), p.runs.packed)));
@@ -94,6 +123,27 @@ inline void emitStoreRun(msl::Context &c, msl::Block &body, const MovePlan &p,
                             c.var(at(site.values, base))));
     return;
   }
+  if (p.width() > kMaxAccessWidth) {
+    const int64_t elemBytes = byteWidthOf(elem);
+    const int64_t elemsPerWord = 4 / elemBytes;
+    const int64_t words = p.width() / elemsPerWord;
+    const msl::Type wordVecTy = msl::Type::vector(msl::Scalar::U32, (int)words);
+    const msl::Type u32Ty = msl::Type::scalar(msl::Scalar::U32);
+    const msl::Str subCtor = vecCtorName(elem, elemsPerWord);
+    msl::SmallVec<msl::Expr *, 4> packedWords;
+    for (int64_t w = 0; w < words; ++w) {
+      msl::SmallVec<msl::Expr *, 4> subLanes;
+      for (int64_t j = 0; j < elemsPerWord; ++j)
+        subLanes.push_back(c.var(at(site.values, base + w * elemsPerWord + j)));
+      packedWords.push_back(c.bitcast(u32Ty, c.call(subCtor, subLanes)));
+    }
+    msl::Expr *lv = site.elem(base);
+    msl::Expr *wideRef = c.deref(
+        c.cast(wordVecTy.pointerTo(site.space, accessQuals(p)), c.addrOf(lv)));
+    body.push_back(
+        c.assign(wideRef, c.call("uint" + std::to_string(words), packedWords)));
+    return;
+  }
   msl::SmallVec<msl::Expr *, 4> lanes;
   for (int64_t i = 0; i < p.width(); ++i)
     lanes.push_back(c.var(at(site.values, base + i)));
@@ -103,11 +153,11 @@ inline void emitStoreRun(msl::Context &c, msl::Block &body, const MovePlan &p,
 }
 
 inline void emitMaskedScalar(msl::Context &c, msl::Block &body,
-                             const MoveFacts &f, const MovePlan &p,
-                             const MoveSite &site, int64_t r, ElemType elem) {
+                             const MovePlan &p, const MoveSite &site, int64_t r,
+                             ElemType elem) {
   msl::Expr *cond = site.guard ? site.guard(r) : nullptr;
   msl::Stmt *access =
-      f.isStore ? c.assign(accessLValue(c, p, site, r, elem, 1, false),
+      p.isStore ? c.assign(accessLValue(c, p, site, r, elem, 1, false),
                            c.var(at(site.values, r)))
                 : c.assign(c.var(at(site.values, r)),
                            accessLValue(c, p, site, r, elem, 1, false));
@@ -130,8 +180,7 @@ inline msl::Expr *sharedRunGuard(const MoveSite &site, int64_t base,
 
 // A run whose registers share one guard moves as one access under it; any
 // other run moves register by register.
-inline void emitGuardedRun(msl::Context &c, msl::Block &body,
-                           const MoveFacts &f, const MovePlan &p,
+inline void emitGuardedRun(msl::Context &c, msl::Block &body, const MovePlan &p,
                            const MoveSite &site, ElemType elem, int64_t base) {
   bool anyDead = false;
   for (int64_t i = 0; i < p.width(); ++i)
@@ -143,7 +192,7 @@ inline void emitGuardedRun(msl::Context &c, msl::Block &body,
                            ? site.guard(base)
                            : sharedRunGuard(site, base, p.width())) {
       msl::Block run;
-      if (f.isStore)
+      if (p.isStore)
         emitStoreRun(c, run, p, site, elem, base);
       else
         emitLoadRun(c, run, p, site, elem, base, /*declare=*/false);
@@ -152,30 +201,30 @@ inline void emitGuardedRun(msl::Context &c, msl::Block &body,
     }
   for (int64_t i = 0; i < p.width(); ++i)
     if (!p.guards.deadAt(base + i))
-      emitMaskedScalar(c, body, f, p, site, base + i, elem);
+      emitMaskedScalar(c, body, p, site, base + i, elem);
 }
 
-inline void emitMove(msl::Context &c, msl::Block &body, const MoveFacts &f,
-                     const MovePlan &p, const MoveSite &site, ElemType elem) {
+inline void emitMove(msl::Context &c, msl::Block &body, const MovePlan &p,
+                     const MoveSite &site, ElemType elem) {
   // Every register must be defined before the mask is consulted: the mask is
   // a runtime value, so a lane it excludes still reads its name.
   if (p.init != MaskedInit::None)
-    for (int64_t r = 0; r < f.regCount; ++r) {
+    for (int64_t r = 0; r < p.regCount; ++r) {
       msl::Expr *seed =
           p.init == MaskedInit::Other ? site.other(r) : poisonValue(c, elem);
       body.push_back(c.declStmt(mslTypeOf(elem), at(site.values, r), seed));
     }
-  const bool declare = !f.isStore && p.init == MaskedInit::None;
+  const bool declare = !p.isStore && p.init == MaskedInit::None;
 
   if (!p.peel) {
-    for (int64_t base = 0; base < f.regCount; base += p.width()) {
+    for (int64_t base = 0; base < p.regCount; base += p.width()) {
       if (runIsDead(p.guards, base, p.width()))
         continue;
-      if (f.hasMask && !runIsUnguarded(p.guards, base, p.width())) {
-        emitGuardedRun(c, body, f, p, site, elem, base);
+      if (p.hasMask && !runIsUnguarded(p.guards, base, p.width())) {
+        emitGuardedRun(c, body, p, site, elem, base);
         continue;
       }
-      if (f.isStore)
+      if (p.isStore)
         emitStoreRun(c, body, p, site, elem, base);
       else
         emitLoadRun(c, body, p, site, elem, base, declare);
@@ -188,7 +237,7 @@ inline void emitMove(msl::Context &c, msl::Block &body, const MoveFacts &f,
   msl::Expr *allTrue = nullptr;
   msl::SmallVec<msl::Expr *, 8> seen;
   msl::SmallVec<msl::Expr *, 8> pending;
-  for (int64_t r = 0; r < f.regCount; r += p.runGuarded ? p.width() : 1) {
+  for (int64_t r = 0; r < p.regCount; r += p.runGuarded ? p.width() : 1) {
     if (msl::Expr *g = site.guard ? site.guard(r) : nullptr)
       pending.push_back(g);
     while (!pending.empty()) {
@@ -211,8 +260,8 @@ inline void emitMove(msl::Context &c, msl::Block &body, const MoveFacts &f,
   }
 
   msl::Block hot, cold;
-  for (int64_t base = 0; base < f.regCount; base += p.width()) {
-    if (f.isStore)
+  for (int64_t base = 0; base < p.regCount; base += p.width()) {
+    if (p.isStore)
       emitStoreRun(c, hot, p, site, elem, base);
     else
       emitLoadRun(c, hot, p, site, elem, base, /*declare=*/false);
@@ -227,17 +276,22 @@ inline void emitMove(msl::Context &c, msl::Block &body, const MoveFacts &f,
   // Every register guarded by the one conjunct the peel tests: where it is
   // false, no access runs, so there is no cold arm.
   bool everyGuarded = true;
-  for (int64_t r = 0; r < f.regCount && everyGuarded; ++r)
+  for (int64_t r = 0; r < p.regCount && everyGuarded; ++r)
     everyGuarded = site.guard(r) != nullptr;
   if (everyGuarded && seen.size() == 1) {
     body.push_back(c.ifStmt(allTrue, std::move(hot)));
     return;
   }
 
-  for (int64_t base = 0; base < f.regCount; base += p.width())
-    emitGuardedRun(c, cold, f, p, site, elem, base);
+  for (int64_t base = 0; base < p.regCount; base += p.width())
+    emitGuardedRun(c, cold, p, site, elem, base);
 
   body.push_back(c.ifElse(allTrue, std::move(hot), std::move(cold)));
+}
+
+inline void emitMove(msl::Context &c, msl::Block &body, const MoveFacts &,
+                     const MovePlan &p, const MoveSite &site, ElemType elem) {
+  emitMove(c, body, p, site, elem);
 }
 
 } // namespace agpu

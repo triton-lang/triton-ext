@@ -82,9 +82,32 @@ inline bool laneBitsContiguous(unsigned laneMask) {
   return (shifted & (shifted + 1)) == 0; // 2^k - 1
 }
 
-// The axis strides must form an unbroken halving ladder down from the reach.
-// A gap groups registers no shuffle or carry step joins.
+// The axis strides must form an unbroken halving ladder with lane strides
+// non-decreasing with bit index, warp strides above lane strides and
+// non-decreasing with bit index, and every warp bit within numWarps.
 inline bool stridesFormLadder(const ScanFacts &f) {
+  auto monotonic = [](const std::vector<AxisBit> &bits) {
+    if (bits.size() <= 1)
+      return true;
+    std::vector<AxisBit> sorted = bits;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const AxisBit &a, const AxisBit &b) { return a.bit < b.bit; });
+    for (std::size_t i = 1; i < sorted.size(); ++i)
+      if (sorted[i].bit == sorted[i - 1].bit ||
+          sorted[i].stride < sorted[i - 1].stride)
+        return false;
+    return true;
+  };
+  if (!monotonic(f.laneBits) || !monotonic(f.warpBits))
+    return false;
+
+  int32_t maxLane = 0;
+  for (const AxisBit &b : f.laneBits)
+    maxLane = std::max(maxLane, b.stride);
+  for (const AxisBit &b : f.warpBits)
+    if (maxLane > 0 && b.stride <= maxLane)
+      return false;
+
   std::vector<int32_t> strides;
   for (const AxisBit &b : f.laneBits)
     strides.push_back(b.stride);
@@ -191,6 +214,21 @@ struct ScanPlan {
     if (laneMask != (unsigned)(warpSize - 1))
       return nullptr;
     return simdPrefixInclusiveFn(combiner, elemAt(0));
+  }
+
+  // Whole-warp prefix intrinsic for cross-warp carry when `fold` is contiguous
+  // from 0..k-1 (< warpSize), single-operand, non-reverse, and lanes do not
+  // publish separately.
+  const char *warpPrefixIntrinsic(const std::vector<int64_t> &fold,
+                                  int nOp) const {
+    if (nOp != 1 || publishesPerLane(scratch.warpSize) ||
+        carryOp() != msl::BinOp::Gt || fold.size() < 2 ||
+        fold.size() >= (std::size_t)scratch.warpSize)
+      return nullptr;
+    for (std::size_t i = 0; i < fold.size(); ++i)
+      if (fold[i] != (int64_t)i)
+        return nullptr;
+    return prefixIntrinsic(scratch.warpSize);
   }
 
   // The exclusive prefix carries the identity, so the fold it feeds needs no
@@ -334,23 +372,13 @@ inline bool operandsShareLayout(const ScanFacts &f) {
 // prefix only if a register step is the smallest step along the axis, so a
 // layout needing the phases inverted declines.
 
-// The largest stride the lane and warp phases reach.
-inline int32_t spreadReach(const ScanFacts &f) {
-  int32_t high = 0;
-  for (const AxisBit &b : f.laneBits)
-    high = std::max(high, b.stride);
-  for (const AxisBit &b : f.warpBits)
-    high = std::max(high, b.stride);
-  return high;
-}
-
 // Register bits below the spread: the ones this thread folds locally, before
 // anything crosses a lane. A register bit above the spread selects a whole
 // block of the axis; counting it as a local fold once made a 32x32 column
 // scan add row r+16 before the fifteen rows between. Each block is emitted as
 // a segment, see `ScanPlan::chainedWindows`.
 inline std::size_t localRegBits(const ScanFacts &f) {
-  const int32_t reach = spreadReach(f);
+  const int32_t reach = reachOf(f);
   if (reach == 0)
     return f.regBits.size(); // no spread: every register folds locally
   std::size_t n = 0;
@@ -368,6 +396,20 @@ inline Decision scanDecline(const ScanFacts &f) {
   if (!operandsShareLayout(f))
     return Decision::declined("emitScan",
                               "operands disagree on register layout");
+  if (f.numWarps > 0 && (int64_t)maskOf(f.warpBits) >= f.numWarps)
+    return Decision::declined("emitScan",
+                              "axis warp bits exceed launched warps");
+  int32_t maxLane = 0;
+  for (const AxisBit &b : f.laneBits)
+    maxLane = std::max(maxLane, b.stride);
+  int32_t minWarp = 0;
+  for (const AxisBit &b : f.warpBits)
+    minWarp = minWarp == 0 ? b.stride : std::min(minWarp, b.stride);
+  if (maxLane > 0 && minWarp > 0)
+    for (const AxisBit &b : f.regBits)
+      if (b.stride > maxLane && b.stride < minWarp)
+        return Decision::declined(
+            "emitScan", "register strides interleave between lane and warp");
   return Decision::emitted();
 }
 

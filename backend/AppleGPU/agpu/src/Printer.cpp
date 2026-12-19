@@ -3,114 +3,60 @@
 #include "agpu/msl/Builtins.h"
 
 #include <cassert>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ios>
+#include <limits>
 
 namespace agpu::msl {
 
+namespace {
+
+constexpr const char *kScalarNames[] = {
+    "bool", "char", "uchar", "short", "ushort", "int",
+    "uint", "long", "ulong", "half",  "bfloat", "float",
+};
+constexpr const char *kAddrSpaceNames[] = {
+    "", "device", "threadgroup", "thread", "constant",
+};
+constexpr const char *kUnOpNames[] = {"-", "~", "!", "++"};
+
+struct BinOpInfo {
+  const char *spell;
+  int prec;
+};
+
+// Matches `enum class BinOp` order; C precedence (higher binds tighter).
+constexpr BinOpInfo kBinOpInfo[] = {
+    {"+", 9}, {"-", 9},  {"*", 10}, {"/", 10}, {"%", 10}, {"&", 5},
+    {"|", 3}, {"^", 4},  {"<<", 8}, {">>", 8}, {"==", 6}, {"!=", 6},
+    {"<", 7}, {"<=", 7}, {">", 7},  {">=", 7}, {"&&", 2}, {"||", 1},
+};
+
+} // namespace
+
 const char *spell(Scalar s) {
-  switch (s) {
-  case Scalar::Bool:
-    return "bool";
-  case Scalar::I8:
-    return "char";
-  case Scalar::U8:
-    return "uchar";
-  case Scalar::I16:
-    return "short";
-  case Scalar::U16:
-    return "ushort";
-  case Scalar::I32:
-    return "int";
-  case Scalar::U32:
-    return "uint";
-  case Scalar::I64:
-    return "long";
-  case Scalar::U64:
-    return "ulong";
-  case Scalar::F16:
-    return "half";
-  case Scalar::BF16:
-    return "bfloat";
-  case Scalar::F32:
-    return "float";
-  }
-  return "int";
+  const auto i = static_cast<std::size_t>(s);
+  return i < std::size(kScalarNames) ? kScalarNames[i] : "int";
 }
 
 // No trailing space; callers add one.
 const char *spell(AddrSpace a) {
-  switch (a) {
-  case AddrSpace::None:
-    return "";
-  case AddrSpace::Device:
-    return "device";
-  case AddrSpace::Threadgroup:
-    return "threadgroup";
-  case AddrSpace::Thread:
-    return "thread";
-  case AddrSpace::Constant:
-    return "constant";
-  }
-  return "";
+  const auto i = static_cast<std::size_t>(a);
+  return i < std::size(kAddrSpaceNames) ? kAddrSpaceNames[i] : "";
 }
 
 const char *spell(BinOp op) {
-  switch (op) {
-  case BinOp::Add:
-    return "+";
-  case BinOp::Sub:
-    return "-";
-  case BinOp::Mul:
-    return "*";
-  case BinOp::Div:
-    return "/";
-  case BinOp::Rem:
-    return "%";
-  case BinOp::And:
-    return "&";
-  case BinOp::Or:
-    return "|";
-  case BinOp::Xor:
-    return "^";
-  case BinOp::Shl:
-    return "<<";
-  case BinOp::Shr:
-    return ">>";
-  case BinOp::Eq:
-    return "==";
-  case BinOp::Ne:
-    return "!=";
-  case BinOp::Lt:
-    return "<";
-  case BinOp::Le:
-    return "<=";
-  case BinOp::Gt:
-    return ">";
-  case BinOp::Ge:
-    return ">=";
-  case BinOp::LAnd:
-    return "&&";
-  case BinOp::LOr:
-    return "||";
-  }
-  return "+";
+  const auto i = static_cast<std::size_t>(op);
+  return i < std::size(kBinOpInfo) ? kBinOpInfo[i].spell : "+";
 }
 
 const char *spell(UnOp op) {
-  switch (op) {
-  case UnOp::Neg:
-    return "-";
-  case UnOp::Not:
-    return "~";
-  case UnOp::LNot:
-    return "!";
-  case UnOp::PreInc:
-    return "++";
-  }
-  return "-";
+  const auto i = static_cast<std::size_t>(op);
+  return i < std::size(kUnOpNames) ? kUnOpNames[i] : "-";
 }
 
 // Whether an expression renders starting with `-`.
@@ -123,7 +69,7 @@ static bool leadsWithMinus(const Expr *e) {
     case Literal::Form::Int:
       return l->intValue < 0;
     case Literal::Form::Float:
-      return l->floatValue < 0;
+      return std::signbit(l->floatValue);
     case Literal::Form::Bool:
       return false;
     case Literal::Form::Null:
@@ -138,37 +84,8 @@ static bool leadsWithMinus(const Expr *e) {
 
 // C precedence. Higher binds tighter.
 int precedence(BinOp op) {
-  switch (op) {
-  case BinOp::Mul:
-  case BinOp::Div:
-  case BinOp::Rem:
-    return 10;
-  case BinOp::Add:
-  case BinOp::Sub:
-    return 9;
-  case BinOp::Shl:
-  case BinOp::Shr:
-    return 8;
-  case BinOp::Lt:
-  case BinOp::Le:
-  case BinOp::Gt:
-  case BinOp::Ge:
-    return 7;
-  case BinOp::Eq:
-  case BinOp::Ne:
-    return 6;
-  case BinOp::And:
-    return 5;
-  case BinOp::Xor:
-    return 4;
-  case BinOp::Or:
-    return 3;
-  case BinOp::LAnd:
-    return 2;
-  case BinOp::LOr:
-    return 1;
-  }
-  return 0;
+  const auto i = static_cast<std::size_t>(op);
+  return i < std::size(kBinOpInfo) ? kBinOpInfo[i].prec : 0;
 }
 
 bool needsShiftParens(BinOp parent, const Expr *child) {
@@ -239,15 +156,38 @@ void Printer::printLiteral(const Literal *l) {
     os_ << "nullptr";
     return;
   case Literal::Form::Int: {
-    if (l->hex)
-      os_ << "0x" << std::hex << l->intValue << std::dec;
-    else
+    const bool isScalar = l->type.form() == Type::Form::Scalar;
+    const Scalar sk = isScalar ? l->type.scalarKind() : Scalar::I32;
+    const bool isUnsigned = sk == Scalar::U32 || sk == Scalar::U64;
+    const bool is64 = sk == Scalar::I64 || sk == Scalar::U64;
+    if (l->hex) {
+      os_ << "0x" << std::hex;
+      if (is64 || l->intValue > 0xffffffffLL)
+        os_ << static_cast<uint64_t>(l->intValue);
+      else
+        os_ << static_cast<uint32_t>(l->intValue);
+      os_ << std::dec;
+    } else if (isUnsigned) {
+      if (is64)
+        os_ << static_cast<uint64_t>(l->intValue);
+      else
+        os_ << static_cast<uint32_t>(l->intValue);
+    } else if (is64 && l->intValue == std::numeric_limits<int64_t>::min()) {
+      os_ << "(-9223372036854775807L - 1L)";
+      return;
+    } else if (!is64 && l->intValue == std::numeric_limits<int32_t>::min()) {
+      os_ << "(-2147483647 - 1)";
+      return;
+    } else {
       os_ << l->intValue;
-    // Needed or MSL narrows the comparison.
-    if (l->type.form() == Type::Form::Scalar &&
-        (l->type.scalarKind() == Scalar::U32 ||
-         l->type.scalarKind() == Scalar::U64))
+    }
+    // Needed or MSL narrows the comparison / overload resolution.
+    if (isUnsigned && is64)
+      os_ << "ul";
+    else if (isUnsigned)
       os_ << "u";
+    else if (is64)
+      os_ << "L";
     return;
   }
   case Literal::Form::Float: {
@@ -268,25 +208,33 @@ void Printer::printLiteral(const Literal *l) {
         os_ << text;
     };
 
-    // `%g` would spell inf/nan in a form that is not valid MSL.
-    if (std::isnan(v)) {
+    // Check NaN/Inf *after* narrowing to float for f32/f16/bf16 literals: a
+    // finite double like 1e50 overflows float to +inf, which std::to_chars
+    // would otherwise spell as `inf` and suffix into invalid `inf.0f`.
+    const double nv =
+        (isF32 || narrow) ? static_cast<double>(static_cast<float>(v)) : v;
+
+    if (std::isnan(nv)) {
       wrapped("NAN");
       return;
     }
-    if (std::isinf(v)) {
-      wrapped(v < 0 ? "(-INFINITY)" : "INFINITY");
+    if (std::isinf(nv)) {
+      wrapped(std::signbit(nv) ? "(-INFINITY)" : "INFINITY");
       return;
     }
 
     // The shortest spelling that round-trips at the literal's own width.
-    char buf[40];
-    for (int prec = 6; prec <= 17; ++prec) {
-      std::snprintf(buf, sizeof(buf), "%.*g", prec, v);
-      const double back = std::strtod(buf, nullptr);
-      if (isF32 ? (float)back == (float)v : back == v)
-        break;
+    char buf[48];
+    const auto [ptr, ec] =
+        isF32 ? std::to_chars(buf, buf + sizeof(buf), static_cast<float>(v))
+              : std::to_chars(buf, buf + sizeof(buf), v);
+    std::string s;
+    if (ec == std::errc()) {
+      s.assign(buf, ptr);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%.17g", v);
+      s.assign(buf);
     }
-    std::string s(buf);
     if (s.find('.') == std::string::npos && s.find('e') == std::string::npos)
       s += ".0";
 
@@ -666,6 +614,8 @@ void Printer::printStmt(const Stmt *s) {
   case StmtKind::ArrayDecl: {
     auto *d = static_cast<const ArrayDecl *>(s);
     indent();
+    if (d->align > 0)
+      os_ << "alignas(" << d->align << ") ";
     printType(d->elem);
     os_ << " " << d->name << "[" << d->count << "]";
     if (!d->init.empty()) {
@@ -822,26 +772,13 @@ void Printer::printStmt(const Stmt *s) {
       printAttribute(os_, f->qualifier);
       os_ << "\n";
     }
-    if (!f->templateParams.empty() || f->isSpecialization) {
-      indent();
-      os_ << "template <";
-      printList(f->templateParams,
-                [&](const Str &p, std::size_t) { os_ << "typename " << p; });
-      os_ << ">\n";
-    }
     indent();
     if (f->isKernel)
       os_ << "kernel ";
     if (f->isInline)
       os_ << "inline ";
     printType(f->returnType);
-    os_ << " " << f->name;
-    if (!f->templateArgs.empty()) {
-      os_ << "<";
-      printList(f->templateArgs, [&](const Str &a, std::size_t) { os_ << a; });
-      os_ << ">";
-    }
-    os_ << "(";
+    os_ << " " << f->name << "(";
     printParams(f);
     os_ << ")";
     if (f->isPrototype) {

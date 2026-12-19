@@ -3,6 +3,7 @@
 #ifndef AGPU_BRIDGE_POOL_H
 #define AGPU_BRIDGE_POOL_H
 
+#include "agpu/core/Units.h"
 #include "agpu/msl/Ast.h"
 #include "agpu/plan/ElemType.h"
 
@@ -44,10 +45,15 @@ struct PoolNeed {
     // when the two never hold live data at once.
     bool atBase = false;
 
-    // A typed pointer must be aligned to its element or the hardware faults.
+    // A typed pointer must be aligned to at least 16 bytes (Metal's widest
+    // vector access) and its element width so every region's start offset
+    // satisfies both element and vector alignment.
+    int64_t alignment() const {
+      return std::max<int64_t>(agpu::kTGPoolAlignBytes,
+                               agpu::byteWidthOf(elem));
+    }
     int64_t alignedBytes() const {
-      const int64_t a = agpu::byteWidthOf(elem);
-      return ((bytes + a - 1) / a) * a;
+      return agpu::alignPoolBytes(bytes, alignment());
     }
   };
 
@@ -62,11 +68,13 @@ struct PoolNeed {
   // The extent a carve of these regions reaches.
   int64_t bytes() const {
     int64_t seq = 0, base = 0;
-    for (const Region &r : regions)
-      if (r.atBase)
+    for (const Region &r : regions) {
+      if (r.atBase) {
         base = std::max(base, r.alignedBytes());
-      else
-        seq += r.alignedBytes();
+      } else {
+        seq = agpu::alignPoolBytes(seq, r.alignment()) + r.alignedBytes();
+      }
+    }
     return std::max(seq, base);
   }
 };

@@ -21,6 +21,9 @@ struct CasFacts {
 
   // A scalar pointer: every thread would target the same location.
   bool uniformPtr = false;
+  unsigned laneFree = 0;
+  unsigned warpFree = 0;
+  unsigned regFree = 0;
 
   MemOrder order = MemOrder::Relaxed;
 };
@@ -42,6 +45,8 @@ struct CasPlan {
 
   // A uniform pointer targets one location, so one thread performs it.
   bool electOne = false;
+  ThreadElection election;
+  ReplicaMap replicas;
 
   // Metal device atomics are relaxed-only: acquire is a fence after, release
   // a fence before.
@@ -56,7 +61,9 @@ struct CasPlan {
 
 inline CasPlan planCas(const CasFacts &f) {
   CasPlan p;
-  p.electOne = f.uniformPtr;
+  p.election = electFor(AddressSpread{f.laneFree, f.warpFree, f.uniformPtr});
+  p.electOne = p.election.firstThreadOnly;
+  p.replicas.regFree = f.regFree;
   p.fences = fencesFor(f.order);
   p.viaBits = f.elem == ElemClass::Float;
 

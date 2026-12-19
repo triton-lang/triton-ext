@@ -201,5 +201,57 @@ int main() {
     CHECK(widthDecision(p, VecElem::Packable).ok());
   }
 
+  CASE("128-bit device moves widen 16-bit, 8-bit, and 64-bit accesses");
+  {
+    // 8 x 16-bit = 16B (requires 16B / 8-element alignment)
+    AccessPlan bf8 =
+        planMoveAccess(contiguousBases(3), {}, ptr(8, 8), /*elemBits=*/16);
+    CHECK_EQ(bf8.width, 8);
+    CHECK(!bf8.packed);
+
+    // Under-aligned 8 x 16-bit falls back to 4 (native half4/bfloat4)
+    AccessPlan bf4 =
+        planMoveAccess(contiguousBases(3), {}, ptr(8, 4), /*elemBits=*/16);
+    CHECK_EQ(bf4.width, 4);
+    CHECK(!bf4.packed);
+
+    AccessPlan bf4p =
+        planMoveAccess(contiguousBases(3), {}, ptr(8, 2), /*elemBits=*/16);
+    CHECK_EQ(bf4p.width, 4);
+    CHECK(bf4p.packed);
+
+    // 16 x 8-bit = 16B (uint4), 8 x 8-bit = 8B (uint2)
+    AccessPlan u8_16 =
+        planMoveAccess(contiguousBases(4), {}, ptr(16, 16), /*elemBits=*/8);
+    CHECK_EQ(u8_16.width, 16);
+    CHECK(!u8_16.packed);
+
+    AccessPlan u8_8 =
+        planMoveAccess(contiguousBases(4), {}, ptr(16, 8), /*elemBits=*/8);
+    CHECK_EQ(u8_8.width, 8);
+    CHECK(!u8_8.packed);
+
+    AccessPlan u8_4p =
+        planMoveAccess(contiguousBases(4), {}, ptr(16, 2), /*elemBits=*/8);
+    CHECK_EQ(u8_4p.width, 4);
+    CHECK(u8_4p.packed);
+
+    // 2 x 64-bit = 16B (long2 / packed_long2)
+    AccessPlan i64_2 =
+        planMoveAccess(contiguousBases(2), {}, ptr(4, 2), /*elemBits=*/64);
+    CHECK_EQ(i64_2.width, 2);
+    CHECK(!i64_2.packed);
+
+    AccessPlan i64_2p =
+        planMoveAccess(contiguousBases(2), {}, ptr(4, 1), /*elemBits=*/64);
+    CHECK_EQ(i64_2p.width, 2);
+    CHECK(i64_2p.packed);
+
+    // 1-bit bool stays scalar
+    AccessPlan b1 =
+        planMoveAccess(contiguousBases(4), {}, ptr(16, 16), /*elemBits=*/1);
+    CHECK_EQ(b1.width, 1);
+  }
+
   return ::agpu_test::report("AccessWidth");
 }

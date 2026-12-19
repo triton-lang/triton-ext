@@ -28,7 +28,7 @@ namespace msl {
 // Why a sink stopped where it did.
 enum class SinkStop {
   Merged,       // reached an identically-guarded statement
-  ClobbersCond, // (1) writes a name the guard reads
+  ModifiesCond, // (1) writes a name the guard reads
   MayAlias,     // (2) writes an address the store may write
   FeedsStore,   // (3) writes a name the store reads
   Opaque,       // (4) not understood
@@ -53,6 +53,47 @@ inline bool storeTarget(const Stmt *s, Str &buf, CoordSet &where,
   return true;
 }
 
+namespace detail {
+
+// True when `e` may observe a prior store to `buf` or carry a side effect
+// (call, pre-increment, address-of, dereference, or subscript on `buf` /
+// non-VarRef base).
+inline bool exprBlocksSink(const Expr *e, const Str &buf) {
+  const ExprEffect eff = analyzeExpr(e);
+  if (eff.hasCall || eff.hasDeref || eff.hasPreInc || eff.hasAddrOf)
+    return true;
+  if (!eff.hasSubscript)
+    return false;
+  bool blocked = false;
+  visitExprs(const_cast<Expr *>(e), [&](Expr *n) {
+    if (blocked || n->kind != ExprKind::Subscript)
+      return;
+    const auto *sub = static_cast<const Subscript *>(n);
+    if (!sub->base || sub->base->kind != ExprKind::VarRef ||
+        static_cast<const VarRef *>(sub->base)->name == buf)
+      blocked = true;
+  });
+  return blocked;
+}
+
+inline bool stmtBlocksSink(const Stmt *s, const Str &buf) {
+  if (s->kind == StmtKind::Decl)
+    return exprBlocksSink(static_cast<const Decl *>(s)->init, buf);
+  if (s->kind == StmtKind::Assign) {
+    const auto *a = static_cast<const Assign *>(s);
+    if (exprBlocksSink(a->value, buf))
+      return true;
+    if (a->target && a->target->kind == ExprKind::Subscript) {
+      const auto *sub = static_cast<const Subscript *>(a->target);
+      return exprBlocksSink(sub->base, buf) || exprBlocksSink(sub->index, buf);
+    }
+    return exprBlocksSink(a->target, buf);
+  }
+  return true;
+}
+
+} // namespace detail
+
 // Returns the index the statement at `from` may move to. `Merged` means that
 // index holds a statement with the same guard; any other stop means no move.
 template <typename CoordsFn>
@@ -70,11 +111,16 @@ inline SinkStop sinkTarget(const Block &b, std::size_t from, std::size_t &to,
   if (!storeTarget(guard->thenBody[0], buf, where, coordsOf))
     return SinkStop::Opaque;
 
+  const auto *storeAssign = static_cast<const Assign *>(guard->thenBody[0]);
+  const auto *storeSub = static_cast<const Subscript *>(storeAssign->target);
+
   const ReadNames cond = namesRead(guard->cond);
-  const ReadNames store =
-      namesRead(static_cast<Assign *>(guard->thenBody[0])->value);
-  if (cond.opaque || store.opaque)
+  ReadNames store = namesRead(storeAssign->value);
+  const ReadNames baseNames = namesRead(storeSub->base);
+  const ReadNames idxNames = namesRead(storeSub->index);
+  if (cond.opaque || store.opaque || baseNames.opaque || idxNames.opaque)
     return SinkStop::Opaque;
+  store.names.insert(idxNames.names.begin(), idxNames.names.end());
 
   for (std::size_t j = from + 1; j < b.size(); ++j) {
     Stmt *s = b[j];
@@ -95,18 +141,24 @@ inline SinkStop sinkTarget(const Block &b, std::size_t from, std::size_t &to,
       if (otherBuf == buf && !provablyDisjoint(where, other))
         return SinkStop::MayAlias;
       if (cond.names.count(otherBuf))
-        return SinkStop::ClobbersCond;
+        return SinkStop::ModifiesCond;
       if (store.names.count(otherBuf))
         return SinkStop::FeedsStore;
+      if (detail::stmtBlocksSink(s, buf))
+        return SinkStop::Opaque;
       continue;
     }
 
     if (writesTo(s, cond.names))
-      return SinkStop::ClobbersCond;
+      return SinkStop::ModifiesCond;
     if (writesTo(s, store.names))
       return SinkStop::FeedsStore;
 
     if (s->kind != StmtKind::Decl && s->kind != StmtKind::Assign)
+      return SinkStop::Opaque;
+    if (writesTo(s, baseNames.names))
+      return SinkStop::FeedsStore;
+    if (detail::stmtBlocksSink(s, buf))
       return SinkStop::Opaque;
   }
   return SinkStop::NoTarget;
@@ -121,13 +173,14 @@ inline int sinkGuardedStores(Block &b, CoordsFn coordsOf) {
     forEachChildBlock(s, [&](Block &nested) {
       moved += sinkGuardedStores(nested, coordsOf);
     });
-  std::size_t i = 0;
-  while (i + 1 < b.size()) {
-    std::size_t to = 0;
-    if (sinkTarget(b, i, to, coordsOf) != SinkStop::Merged || to <= i + 1) {
-      ++i;
+  // Walk backwards so later stores settle at their destination guards first,
+  // collapsing multi-store chains in one pass instead of O(N) fixpoint passes.
+  for (std::size_t i = b.size(); i-- > 0;) {
+    if (i + 1 >= b.size())
       continue;
-    }
+    std::size_t to = 0;
+    if (sinkTarget(b, i, to, coordsOf) != SinkStop::Merged || to <= i + 1)
+      continue;
     Stmt *s = b[i];
     b.erase(b.begin() + (long)i);
     b.insert(b.begin() + (long)(to - 1), s);

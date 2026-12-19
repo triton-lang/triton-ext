@@ -33,6 +33,8 @@ inline msl::Expr *convertExpr(msl::Context &c, const ConvertPlan &p,
     msl::Expr *in = value;
     if (p.widensOperand)
       in = c.cast(msl::Type::scalar(msl::Scalar::F32), value);
+    if (p.packsRtz)
+      return c.call(convertHelperName(p), {in, c.litBool(true)});
     return c.call(convertHelperName(p), {in});
   }
 
@@ -48,26 +50,6 @@ inline msl::Expr *convertExpr(msl::Context &c, const ConvertPlan &p,
     return nullptr;
   }
   return nullptr;
-}
-
-// A whole tensor's worth: one declaration per register.
-inline msl::SmallVec<msl::Str, 8>
-emitConvert(msl::Context &c, msl::Block &body, const ConvertPlan &p,
-            const msl::SmallVec<msl::Str, 8> &srcNames,
-            const msl::SmallVec<msl::Str, 8> &dstNames, ElemType to) {
-  msl::SmallVec<msl::Str, 8> out;
-  if (!p.usable())
-    return out;
-
-  if (p.kind == ConvertKind::None)
-    return srcNames;
-
-  for (std::size_t r = 0; r < srcNames.size(); ++r) {
-    body.push_back(c.declStmt(mslTypeOf(to), dstNames[r],
-                              convertExpr(c, p, c.var(srcNames[r]), to)));
-    out.push_back(dstNames[r]);
-  }
-  return out;
 }
 
 } // namespace agpu

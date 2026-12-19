@@ -33,19 +33,25 @@ struct DeviceTile {
   int64_t rowStrideK = 0;
 
   // A modulus wrapped around the row start (e.g. `rm % M`), admitted only
-  // under the op's own `tt.contiguity` (see `windowIota`). Zero: no modulo.
-  // The emitter spells the start as `rowStart % rowStartMod`.
+  // under the op's own `tt.contiguity` (see `windowIota`). Constant or runtime.
+  // Zero & null: no modulo.
   int64_t rowStartMod = 0;
+  Value rowStartModVal;
 
-  // An offset uniform across the whole tile, added to the base (e.g. a
-  // batched kernel's `z * batchStride`). Null when there is none.
-  Value baseOffset;
+  // Offsets uniform across the whole tile, summed into the base (e.g. a
+  // batched+headed kernel's `b * stride_b + h * stride_h`).
+  llvm::SmallVector<Value, 4> baseOffsets;
 
   // The window's first row and column, integer scalars, or null for zero.
-  // Fragment loads read from `base + baseOffset + rowStart * rowStride +
-  // colStart`.
+  // Row-major: `base + sum(baseOffsets) + rowStart * rowStride + colStart`.
+  // Transposed: `base + sum(baseOffsets) + colStart * rowStride + rowStart`.
   Value rowStart;
   Value colStart;
+
+  // True when column is the strided axis and row has stride 1 (e.g. A.T @ B).
+  bool transposed = false;
+  // True when `arith.extsi` widened the window's index to 64-bit.
+  bool wideIndex = false;
 
   // A masked load's row bound on the window's rows, and what the rows past it
   // read. A dot operand only; a window proof never sets it.
@@ -83,6 +89,20 @@ struct WindowBounds {
     int64_t to = 0;
   };
   llvm::SmallVector<Clamp, 2> clamps;
+
+  // A non-ragged tile-aligned bound (`start` a multiple of `extent`, `limit` a
+  // positive multiple of `extent`): every element in the tile is either all-in
+  // or all-out, so one tile-wide `start < limit` guard suffices without
+  // per-element predication or unsafe OOB stores on over-launched grids.
+  struct UniformBound {
+    Value start;
+    int64_t limit = 0;
+
+    bool operator==(const UniformBound &o) const {
+      return start == o.start && limit == o.limit;
+    }
+  };
+  llvm::SmallVector<UniformBound, 2> uniformBounds;
 
   // A conjunct uniform across the tile. It bounds no axis: the drain spells
   // it as one guard around the whole drain.

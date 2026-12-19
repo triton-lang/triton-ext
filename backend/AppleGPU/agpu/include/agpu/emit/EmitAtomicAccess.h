@@ -116,16 +116,16 @@ inline void emitSubWordStore(msl::Context &c, msl::Block &body,
   const msl::Str want = nm.result + "_want";
   const msl::Str seen = nm.result + "_seen";
 
-  body.push_back(
-      c.declStmt(wordTy, keep,
-                 c.unary(msl::UnOp::Not, c.binary(msl::BinOp::Shl, c.lit(mask),
-                                                  c.var(nm.shift)))));
-  body.push_back(
-      c.declStmt(wordTy, want,
-                 c.binary(msl::BinOp::Shl,
-                          c.binary(msl::BinOp::And,
-                                   atomicStoreBits(c, p, value), c.lit(mask)),
-                          c.var(nm.shift))));
+  body.push_back(c.declStmt(
+      wordTy, keep,
+      c.unary(msl::UnOp::Not, c.binary(msl::BinOp::Shl, c.lit(mask, wordTy),
+                                       c.var(nm.shift)))));
+  body.push_back(c.declStmt(
+      wordTy, want,
+      c.binary(msl::BinOp::Shl,
+               c.binary(msl::BinOp::And, atomicStoreBits(c, p, value),
+                        c.lit(mask, wordTy)),
+               c.var(nm.shift))));
   body.push_back(
       c.declStmt(wordTy, seen,
                  c.call(msl::builtin::atomic::Load,
@@ -153,7 +153,11 @@ inline void emitAtomicStoreValue(msl::Context &c, msl::Block &body,
     return;
   }
   if (p.wide) {
-    body.push_back(c.assign(c.deref(c.var(ptr)), c.var(value)));
+    const msl::Type u64 = msl::Type::scalar(msl::Scalar::U64);
+    msl::Expr *val = p.elem.kind == ElemType::Kind::Float
+                         ? c.bitcast(u64, c.var(value))
+                         : c.cast(u64, c.var(value));
+    body.push_back(c.assign(c.deref(c.var(ptr)), val));
     return;
   }
   if (p.halves) {

@@ -41,21 +41,29 @@ def _log1p(x):
 
 @triton.jit
 def _exp10(x):
-    return tl.exp2(x * 3.321928094887362)
+    return tl.inline_asm_elementwise("agpu.math.exp10",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _log10(x):
-    return tl.log2(x) * 0.30102999566398120
+    return tl.inline_asm_elementwise("agpu.math.log10",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _cbrt(x):
-    # exp(log(x)/3) is nan for x < 0; cbrt is defined on all reals.
-    ax = tl.abs(x)
-    r = tl.exp(tl.log(tl.where(ax == 0.0, 1.0, ax)) / 3.0)
-    r = tl.where(ax == 0.0, 0.0, r)
-    return tl.where(x < 0.0, -r, r)
+    return tl.inline_asm_elementwise("agpu.math.cbrt",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
@@ -77,165 +85,171 @@ def _round_to_int(y):
 def _pow_mag(ax, y):
     # |ax|**y via compensated product (Metal has no f64). ax**y =
     # 2**(y*log2(ax)); t = y*log2(ax) kept as a (hi, lo) double-single pair,
-    # then 2**t = 2**ki * 2**frac to keep the exp2 argument small.
+    # then 2**t = 2**ki1 * 2**ki2 * 2**frac so ki == 128 does not overflow
+    # before multiplying by 2**frac (e.g. 2**127.9 is finite!).
     lg = tl.log2(ax)
     hi = y * lg
     e = _fma(y, lg, -hi)
     t = hi + e
     ki = _round_to_int(t)
     tf = (hi - ki) + e
-    return tl.math.exp2(tf) * tl.math.exp2(ki)
+    ki1 = tl.minimum(tl.maximum(ki, -126.0), 127.0)
+    ki2 = ki - ki1
+    return tl.math.exp2(tf) * tl.math.exp2(ki1) * tl.math.exp2(ki2)
 
 
 @triton.jit
 def _pow(x, y):
-    # x < 0: |x|**y, negated for odd integer y, NaN for non-integer y.
-    ax = tl.abs(x)
-    mag = _pow_mag(ax, y)
-    # x == 0: _pow_mag would compute fma(y, -inf, +inf) = NaN for every y.
-    zero_mag = tl.where(y == 0.0, 1.0, tl.where(y < 0.0, float("inf"), 0.0))
+    # IEEE-754 pow(x, y):
+    # - pow(x, ±0) == 1 even when x is NaN / inf / 0
+    # - pow(+1, y) == 1 even when y is NaN / inf
+    # - pow(-1, ±inf) == 1
+    # - otherwise any NaN returns NaN
+    xf = tl.cast(x, tl.float32)
+    yf = tl.cast(y, tl.float32)
+    ax = tl.abs(xf)
+    mag = _pow_mag(ax, yf)
+    zero_mag = tl.where(yf == 0.0, 1.0, tl.where(yf < 0.0, float("inf"), 0.0))
     mag = tl.where(ax == 0.0, zero_mag, mag)
-    # x == +-inf: same hole, signs flipped.
-    inf_mag = tl.where(y < 0.0, 0.0, float("inf"))
-    mag = tl.where(ax == float("inf"), inf_mag, mag)
-    mag = tl.where(y == 0.0, 1.0, mag)
-    y_rounded = _round_to_int(y)
-    is_int = y_rounded == y
-    odd = (y_rounded * 0.5 - tl.floor(y_rounded * 0.5)) != 0.0
+    inf_mag = tl.where(yf < 0.0, 0.0, float("inf"))
+    mag = tl.where(_isinf(xf), inf_mag, mag)
+    y_rounded = _round_to_int(yf)
+    is_int = (y_rounded == yf) & _finitef(yf)
+    odd = is_int & ((y_rounded * 0.5 - tl.floor(y_rounded * 0.5)) != 0.0)
     neg_sign = tl.where(odd, -1.0, 1.0)
     nan = float("nan")
-    neg_result = tl.where(is_int, neg_sign * mag, nan)
-    return tl.where(x < 0.0, neg_result, mag)
+    neg_result = tl.where(_isinf(yf), tl.where(ax == 1.0, 1.0, mag),
+                          tl.where(is_int, neg_sign * mag, nan))
+    res = tl.where(xf < 0.0, neg_result, mag)
+    res = tl.where(_isnan(xf) | _isnan(yf), nan, res)
+    res = tl.where((yf == 0.0) | (xf == 1.0), 1.0, res)
+    return res
 
 
 @triton.jit
 def _tan(x):
-    return tl.sin(x) / tl.cos(x)
+    return tl.inline_asm_elementwise("agpu.math.tan",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _tanh(x):
-    # Sign-folded form overflows for large |x|; small |x| uses u/(2+u) with
-    # u = exp(2|x|)-1, cancellation-free as u -> 0.
-    ax = tl.abs(x)
-    e = tl.exp(ax + ax)
-    big = 1.0 - 2.0 / (e + 1.0)
-    u = e - 1.0
-    small = u / (u + 2.0)
-    t = tl.where(ax > 0.5, big, small)
-    t = tl.where(ax < 1e-4, ax, t)
-    return tl.where(x < 0.0, -t, t)
+    return tl.inline_asm_elementwise("agpu.math.tanh",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _sinh(x):
-    # expm1's rescaling keeps small |x| exact; sign fold avoids overflow.
-    ax = tl.abs(x)
-    u = _expm1(ax)
-    # u/(u+1) tends to 1, but spelled directly it is inf/inf once u saturates.
-    ratio = tl.where(u == float("inf"), 1.0, u / (u + 1.0))
-    mag = 0.5 * (u + ratio)
-    return tl.where(x < 0.0, -mag, mag)
+    return tl.inline_asm_elementwise("agpu.math.sinh",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _cosh(x):
-    ax = tl.abs(x)
-    e = tl.exp(ax)
-    return 0.5 * (e + 1.0 / e)
+    return tl.inline_asm_elementwise("agpu.math.cosh",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _asinh(x):
-    # log1p on x + x^2/(sqrt(x^2+1)+1), cancellation-free as x -> 0.
-    ax = tl.abs(x)
-    # ax*ax overflows long before asinh does, and its limit is log(2x).
-    big = ax > 1.0e18
-    axs = tl.where(big, 1.0, ax)
-    s = tl.sqrt(axs * axs + 1.0)
-    mag = tl.where(big,
-                   tl.log(ax) + 0.6931471805599453,
-                   _log1p(axs + axs * axs / (s + 1.0)))
-    return tl.where(x < 0.0, -mag, mag)
+    return tl.inline_asm_elementwise("agpu.math.asinh",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _acosh(x):
-    # Domain x >= 1; log1p on (x-1) + sqrt((x-1)*(x+1)) avoids precision loss
-    # near x -> 1.
-    # d*(x+1) overflows long before acosh does, and its limit is log(2x).
-    big = x > 1.0e18
-    xs = tl.where(big, 2.0, x)
-    d = xs - 1.0
-    val = tl.where(big,
-                   tl.log(x) + 0.6931471805599453,
-                   _log1p(d + tl.sqrt(d * (xs + 1.0))))
-    return tl.where(x < 1.0, float("nan"), val)
+    return tl.inline_asm_elementwise("agpu.math.acosh",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _atanh(x):
-    # Domain |x| < 1; log1p of 2x/(1-x) avoids cancellation for small |x|.
-    return 0.5 * _log1p(2.0 * x / (1.0 - x))
+    return tl.inline_asm_elementwise("agpu.math.atanh",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _atan(x):
-    # Range-reduce to |x| <= 1 via atan(x) = pi/2 - atan(1/x), minimax poly.
-    ax = tl.abs(x)
-    inv = ax > 1.0
-    z = tl.where(inv, 1.0 / ax, ax)
-    z2 = z * z
-    p = 0.0028662257
-    p = -0.0161657367 + p * z2
-    p = 0.0429096138 + p * z2
-    p = -0.0752896400 + p * z2
-    p = 0.1065626393 + p * z2
-    p = -0.1420889944 + p * z2
-    p = 0.1999355085 + p * z2
-    p = -0.3333314528 + p * z2
-    r = z + z * z2 * p
-    r = tl.where(inv, 1.5707963267948966 - r, r)
-    return tl.where(x < 0.0, -r, r)
+    return tl.inline_asm_elementwise("agpu.math.atan",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _atan2(y, x):
-    pi = 3.141592653589793
-    halfpi = 1.5707963267948966
-    return tl.where(
-        x > 0, _atan(y / x),
-        tl.where(x < 0,
-                 _atan(y / x) + tl.where(y >= 0, pi, -pi),
-                 tl.where(y > 0, halfpi, tl.where(y < 0, -halfpi, 0.0))))
+    return tl.inline_asm_elementwise(
+        "agpu.math.atan2",
+        "=r,r,r", [tl.cast(y, tl.float32),
+                   tl.cast(x, tl.float32)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1)
 
 
 @triton.jit
 def _asin(x):
-    return _atan2(x, tl.sqrt(tl.maximum(1.0 - x * x, 0.0)))
+    return tl.inline_asm_elementwise("agpu.math.asin",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _acos(x):
-    return _atan2(tl.sqrt(tl.maximum(1.0 - x * x, 0.0)), x)
+    return tl.inline_asm_elementwise("agpu.math.acos",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _fmod(x, y):
-    # C fmod: quotient truncated toward zero.
-    q = x / y
-    t = tl.where(q >= 0.0, tl.math.floor(q), tl.math.ceil(q))
-    return x - t * y
+    return tl.inline_asm_elementwise(
+        "agpu.math.fmod",
+        "=r,r,r", [tl.cast(x, tl.float32),
+                   tl.cast(y, tl.float32)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1)
 
 
 @triton.jit
 def _rint(x):
-    # Round half to even.
-    f = tl.math.floor(x)
-    d = x - f
-    up = tl.where(d == 0.5, (f - 2.0 * tl.math.floor(f * 0.5)) == 1.0, d > 0.5)
-    r = tl.where(up, f + 1.0, f)
-    return tl.where((r == 0.0) & (x < 0.0), -0.0, r)
+    return tl.inline_asm_elementwise("agpu.math.rint",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
+
+
+@triton.jit
+def _llrint(x):
+    return _rint(x).to(tl.int64)
 
 
 @triton.jit
@@ -357,37 +371,59 @@ def _erfinv(x):
 
 @triton.jit
 def _trunc(x):
-    return tl.where(x >= 0, tl.math.floor(x), tl.math.ceil(x))
+    return tl.inline_asm_elementwise("agpu.math.trunc",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.float32,
+                                     is_pure=True,
+                                     pack=1).to(x.dtype)
 
 
 @triton.jit
 def _signbit(x):
-    # 1/(-0.0) = -inf < 0 catches -0.0 too.
-    return ((x < 0.0) | (1.0 / x == float('-inf'))).to(tl.int32)
+    return tl.inline_asm_elementwise("agpu.math.signbit",
+                                     "=r,r", [tl.cast(x, tl.float32)],
+                                     dtype=tl.int32,
+                                     is_pure=True,
+                                     pack=1)
 
 
 @triton.jit
 def _isinf(x):
     # Bit-level test: fast-math folds away x==inf / x!=x.
-    bits = x.to(tl.float32).to(tl.uint32, bitcast=True) & 0x7FFFFFFF
+    bits = tl.cast(x, tl.float32).to(tl.uint32, bitcast=True) & 0x7FFFFFFF
     return bits == 0x7F800000
 
 
 @triton.jit
 def _isnan(x):
-    bits = x.to(tl.float32).to(tl.uint32, bitcast=True) & 0x7FFFFFFF
+    bits = tl.cast(x, tl.float32).to(tl.uint32, bitcast=True) & 0x7FFFFFFF
     return bits > 0x7F800000
 
 
 @triton.jit
 def _finitef(x):
-    bits = x.to(tl.float32).to(tl.uint32, bitcast=True) & 0x7F800000
+    bits = tl.cast(x, tl.float32).to(tl.uint32, bitcast=True) & 0x7F800000
     return bits != 0x7F800000
 
 
 @triton.jit
 def _div_rz(x, y):
-    return _trunc(x / y)
+    # IEEE-754 float division rounded toward zero (NOT integer truncation!).
+    xf = tl.cast(x, tl.float32)
+    yf = tl.cast(y, tl.float32)
+    q = tl.math.div_rn(xf, yf)
+    q_bits = q.to(tl.uint32, bitcast=True)
+    q_abs = q_bits & 0x7FFFFFFF
+    finite_nz = (q_abs > 0) & (q_abs < 0x7F800000)
+    r = tl.fma(-q, yf, xf)
+    overshot = finite_nz & (((xf > 0.0) & (r < 0.0)) | ((xf < 0.0) &
+                                                        (r > 0.0)))
+    q_down = (q_bits - 1).to(tl.float32, bitcast=True)
+    q_out = tl.where(overshot, q_down, q)
+    both_finite = _finitef(xf) & _finitef(yf) & (yf != 0.0)
+    overflowed = both_finite & (q_abs == 0x7F800000)
+    flt_max = ((q_bits & 0x80000000) | 0x7F7FFFFF).to(tl.float32, bitcast=True)
+    return tl.where(overflowed, flt_max, q_out)
 
 
 @triton.jit
@@ -468,14 +504,29 @@ def _cyl_bessel_i1(x):
 
 @triton.jit
 def _hypot(x, y):
-    return tl.sqrt(x * x + y * y)
+    # Scaled hypot avoids intermediate overflow/underflow and honours
+    # IEEE hypot(±inf, NaN) == +inf.
+    xf = tl.cast(x, tl.float32)
+    yf = tl.cast(y, tl.float32)
+    ax = tl.abs(xf)
+    ay = tl.abs(yf)
+    m = tl.maximum(ax, ay)
+    safe_m = tl.where(m == 0.0, 1.0, m)
+    rx = ax / safe_m
+    ry = ay / safe_m
+    res = tl.where(m == 0.0, 0.0, m * tl.sqrt(rx * rx + ry * ry))
+    return tl.where(_isinf(xf) | _isinf(yf), float("inf"), res)
 
 
 @triton.jit
 def _copysign(x, y):
-    ax = tl.abs(x)
-    neg = (y < 0.0) | (1.0 / y == float('-inf'))
-    return tl.where(neg, -ax, ax)
+    return tl.inline_asm_elementwise(
+        "agpu.math.copysign",
+        "=r,r,r", [tl.cast(x, tl.float32),
+                   tl.cast(y, tl.float32)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1)
 
 
 @triton.jit
@@ -603,25 +654,37 @@ def _y1(x):
 
 @triton.jit
 def _nextafter(x, y):
-    # Step one ULP via the integer bit pattern; sign-magnitude means the
-    # negative side steps in the opposite direction.
-    xb = x.to(tl.float32).to(tl.int32, bitcast=True)
-    up = y > x
-    # -0 and +0 are adjacent encodings 0x80000000 and 0, so zero-crossing
-    # can't be handled by stepping the magnitude.
-    step = tl.where(x < 0.0, tl.where(up, -1, 1), tl.where(up, 1, -1))
-    stepped = (xb + step).to(tl.float32, bitcast=True)
-    denorm = tl.full(stepped.shape, 1.4012984643e-45, tl.float32)
-    from_zero = tl.where(up, denorm, -denorm)
-    r = tl.where(x == 0.0, from_zero, stepped)
-    return tl.where(x == y, y.to(tl.float32), r).to(x.dtype)
+    # Bit-space comparison and stepping so Apple GPU FTZ never conflates
+    # subnormals with 0.0f.
+    xf = tl.cast(x, tl.float32)
+    yf = tl.cast(y, tl.float32)
+    xb = xf.to(tl.uint32, bitcast=True)
+    yb = yf.to(tl.uint32, bitcast=True)
+    x_mag = xb & 0x7FFFFFFF
+    y_mag = yb & 0x7FFFFFFF
+    # Signed monotonic key: negative values flip magnitude bits.
+    xk = tl.where((xb & 0x80000000) != 0, -(x_mag.to(tl.int32)),
+                  x_mag.to(tl.int32))
+    yk = tl.where((yb & 0x80000000) != 0, -(y_mag.to(tl.int32)),
+                  y_mag.to(tl.int32))
+    up = yk > xk
+    x_neg = (xb & 0x80000000) != 0
+    step = tl.where(x_neg, tl.where(up, -1, 1), tl.where(up, 1, -1))
+    stepped = (xb.to(tl.int32) + step).to(tl.float32, bitcast=True)
+    from_zero = tl.where(up, tl.full(xb.shape, 1, tl.uint32),
+                         tl.full(xb.shape, 0x80000001,
+                                 tl.uint32)).to(tl.float32, bitcast=True)
+    r = tl.where(x_mag == 0, from_zero, stepped)
+    r = tl.where(xk == yk, yf, r)
+    r = tl.where(_isnan(xf) | _isnan(yf), xf + yf, r)
+    return r.to(x.dtype)
 
 
 @triton.jit
 def _ilogb(x):
     # The ALU reads a subnormal operand as zero, so every test here is on the
     # bit pattern: comparing or scaling the value would classify one as zero.
-    mag = x.to(tl.float32).to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    mag = tl.cast(x, tl.float32).to(tl.int32, bitcast=True) & 0x7FFFFFFF
     e = (mag >> 23) - 127
     # A subnormal's exponent is the position of its highest set bit.
     lead = 0
@@ -632,39 +695,50 @@ def _ilogb(x):
         lead += tl.where(wide, step, 0)
         m = tl.where(wide, m >> step, m)
     sub = tl.where(mag == 0, -2147483648, lead - 149)
-    return tl.where(mag < 0x00800000, sub, e).to(tl.int32)
+    res = tl.where(mag < 0x00800000, sub, e)
+    res = tl.where(mag == 0x7F800000, 2147483647, res)
+    res = tl.where(mag > 0x7F800000, -2147483648, res)
+    return res.to(tl.int32)
 
 
 @triton.jit
 def _ldexp(x, n):
-    # Build the scale by writing the exponent field directly (exact; exp2
-    # would round). Apply in two halves so large |n| doesn't overflow the
-    # intermediate even when the final product is finite.
-    k = tl.minimum(tl.maximum(n, -252), 252)
-    h = k // 2
-    s1 = ((h + 127) << 23).to(tl.float32, bitcast=True)
-    s2 = ((k - h + 127) << 23).to(tl.float32, bitcast=True)
-    return x * s1 * s2
+    # Apply exponent shift in three clamped stages of [-126, 127] so full
+    # normal+subnormal range works, and handle extreme |n| > 278 cleanly.
+    xf = tl.cast(x, tl.float32)
+    ni = tl.cast(n, tl.int32)
+    k = tl.minimum(tl.maximum(ni, -378), 378)
+    s1 = tl.minimum(tl.maximum(k, -126), 127)
+    k = k - s1
+    s2 = tl.minimum(tl.maximum(k, -126), 127)
+    s3 = k - s2
+    f1 = ((s1 + 127) << 23).to(tl.float32, bitcast=True)
+    f2 = ((s2 + 127) << 23).to(tl.float32, bitcast=True)
+    f3 = ((s3 + 127) << 23).to(tl.float32, bitcast=True)
+    res = xf * f1 * f2 * f3
+    zero_signed = _copysign(0.0, xf)
+    inf_signed = _copysign(float("inf"), xf)
+    res = tl.where((ni < -278) & _finitef(xf), zero_signed, res)
+    res = tl.where((ni > 278) & _finitef(xf) & (xf != 0.0), inf_signed, res)
+    return res
 
 
 @triton.jit
 def _popc(x):
-    u = x.to(tl.uint32)
-    u = u - ((u >> 1) & 0x55555555)
-    u = (u & 0x33333333) + ((u >> 2) & 0x33333333)
-    u = (u + (u >> 4)) & 0x0F0F0F0F
-    return (((u * 0x01010101) >> 24) & 0x3F).to(tl.int32)
+    return tl.inline_asm_elementwise("agpu.math.popc",
+                                     "=r,r", [x],
+                                     dtype=tl.int32,
+                                     is_pure=True,
+                                     pack=1)
 
 
 @triton.jit
 def _clz(x):
-    u = x.to(tl.uint32)
-    u = u | (u >> 1)
-    u = u | (u >> 2)
-    u = u | (u >> 4)
-    u = u | (u >> 8)
-    u = u | (u >> 16)
-    return _popc((~u).to(tl.uint32))
+    return tl.inline_asm_elementwise("agpu.math.clz",
+                                     "=r,r", [x],
+                                     dtype=tl.int32,
+                                     is_pure=True,
+                                     pack=1)
 
 
 COMPOSITES = {
@@ -694,8 +768,8 @@ COMPOSITES = {
     'ilogb': _ilogb,
     'rint': _rint,
     'nearbyint': _rint,
-    'llrint': _rint,
-    'lrint': _rint,
+    'llrint': _llrint,
+    'lrint': _llrint,
     'erfc': _erfc,
     'erfcx': _erfcx,
     'expm1': _expm1,
@@ -722,3 +796,7 @@ COMPOSITES = {
 }
 
 ALL_STUBS = {**DIRECT, **COMPOSITES}
+
+# Export every stub as a module attribute so MetalBackend.get_module_map()
+# maps triton.language.extra.libdevice directly to this module.
+globals().update(ALL_STUBS)

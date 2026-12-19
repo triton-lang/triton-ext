@@ -20,6 +20,8 @@ struct HistogramNames : ThreadNames {
 inline void emitHistogramZero(msl::Context &c, msl::Block &body,
                               const HistogramPlan &p,
                               const HistogramNames &nm) {
+  // Leading barrier so any earlier consumer of the overlaid pool has finished.
+  body.push_back(c.barrier());
   msl::Block inner;
   inner.push_back(
       c.exprStmt(c.call(msl::builtin::atomic::Store,
@@ -45,12 +47,14 @@ inline void emitHistogramCount(msl::Context &c, msl::Block &body,
   AtomicNames an;
   static_cast<ThreadNames &>(an) = static_cast<const ThreadNames &>(nm);
 
+  const msl::Type u32 = msl::Context::u32();
   msl::Block inner;
   for (std::size_t r = 0; r < srcRegs.size(); ++r) {
+    if (p.replicas.isReplica((int)r))
+      continue;
     const msl::Str &v = srcRegs[r];
-    msl::Expr *guard =
-        c.binary(msl::BinOp::LAnd, c.binary(msl::BinOp::Ge, c.var(v), c.lit(0)),
-                 c.binary(msl::BinOp::Lt, c.var(v), c.lit(p.bins)));
+    msl::Expr *idx = c.cast(u32, c.var(v));
+    msl::Expr *guard = c.binary(msl::BinOp::Lt, idx, c.lit(p.bins, u32));
     if (!masks.empty()) {
       const msl::Str &m = masks[masks.size() == 1 ? 0 : r];
       guard = c.binary(msl::BinOp::LAnd, c.var(m), guard);
@@ -58,8 +62,8 @@ inline void emitHistogramCount(msl::Context &c, msl::Block &body,
     msl::Block one;
     one.push_back(
         c.exprStmt(c.call(msl::builtin::atomic::FetchAdd,
-                          {c.addrOf(c.subscript(c.var(nm.bins), c.var(v))),
-                           c.lit(1), c.var(msl::builtin::order::Relaxed)})));
+                          {c.addrOf(c.subscript(c.var(nm.bins), idx)), c.lit(1),
+                           c.var(msl::builtin::order::Relaxed)})));
     c.guardedInto(inner, guard, std::move(one));
   }
 

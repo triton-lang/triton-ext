@@ -7,92 +7,78 @@
 
 #include <iterator>
 
-static void addAccelerateMatmul(mlir::PassManager *pm,
-                                const std::vector<std::string> &) {
-  pm->addPass(mlir::triton::applegpu::createAccelerateAppleMatmulPass());
+namespace {
+
+template <auto CreateFn>
+void addZeroArgPass(mlir::PassManager *pm, const std::vector<std::string> &) {
+  pm->addPass(CreateFn());
 }
-static void addStoreShuffleLayout(mlir::PassManager *pm,
-                                  const std::vector<std::string> &) {
-  pm->addPass(mlir::triton::applegpu::createStoreShuffleLayoutPass());
+
+template <auto CreateFn> void registerZeroArgPass() {
+  ::mlir::registerPass(
+      []() -> std::unique_ptr<::mlir::Pass> { return CreateFn(); });
 }
-static void addMaskSelectArmLoads(mlir::PassManager *pm,
-                                  const std::vector<std::string> &) {
-  pm->addPass(mlir::triton::applegpu::createMaskSelectArmLoadsPass());
-}
-static void addAtomicLaneLayout(mlir::PassManager *pm,
-                                const std::vector<std::string> &) {
-  pm->addPass(mlir::triton::applegpu::createAtomicLaneLayoutPass());
-}
-static void addReduceThroughLayoutChange(mlir::PassManager *pm,
-                                         const std::vector<std::string> &) {
-  pm->addPass(mlir::triton::applegpu::createReduceThroughLayoutChangePass());
-}
-static void addPrefetchLoads(mlir::PassManager *pm,
-                             const std::vector<std::string> &args) {
+
+void addPrefetchLoads(mlir::PassManager *pm,
+                      const std::vector<std::string> &args) {
   pm->addPass(mlir::triton::applegpu::createPrefetchLoadsPass(
       args.empty() ? 1 : std::stoi(args[0])));
 }
-static void addEmitMSL(mlir::PassManager *pm,
-                       const std::vector<std::string> &args) {
-  pm->addPass(mlir::triton::applegpu::createEmitMSLPass(
-      args.empty() ? std::string() : args[0]));
-}
 
-static void registerAccelerateMatmul() {
-  ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
-    return mlir::triton::applegpu::createAccelerateAppleMatmulPass();
-  });
-}
-static void registerStoreShuffleLayout() {
-  ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
-    return mlir::triton::applegpu::createStoreShuffleLayoutPass();
-  });
-}
-static void registerMaskSelectArmLoads() {
-  ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
-    return mlir::triton::applegpu::createMaskSelectArmLoadsPass();
-  });
-}
-static void registerAtomicLaneLayout() {
-  ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
-    return mlir::triton::applegpu::createAtomicLaneLayoutPass();
-  });
-}
-static void registerReduceThroughLayoutChange() {
-  ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
-    return mlir::triton::applegpu::createReduceThroughLayoutChangePass();
-  });
-}
-static void registerPrefetchLoads() {
+void registerPrefetchLoads() {
   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
     return mlir::triton::applegpu::createPrefetchLoadsPass(1);
   });
 }
-static void registerEmitMSL() {
+
+void addRollBatchAxis(mlir::PassManager *pm,
+                      const std::vector<std::string> &args) {
+  pm->addPass(mlir::triton::applegpu::createRollBatchAxisPass(
+      args.empty() ? 1 : std::stoi(args[0])));
+}
+
+void registerRollBatchAxis() {
+  ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
+    return mlir::triton::applegpu::createRollBatchAxisPass();
+  });
+}
+
+void addEmitMSL(mlir::PassManager *pm, const std::vector<std::string> &args) {
+  pm->addPass(mlir::triton::applegpu::createEmitMSLPass(
+      args.empty() ? std::string() : args[0]));
+}
+
+void registerEmitMSL() {
   ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
     return mlir::triton::applegpu::createEmitMSLPass();
   });
 }
 
-static void insertAppleGPUDialect(mlir::DialectRegistry *registry) {
+void insertAppleGPUDialect(mlir::DialectRegistry *registry) {
   registry->insert<mlir::triton::applegpu::TritonAppleGPUDialect>();
 }
+
+template <auto CreateFn>
+constexpr mlir::triton::plugin::PassInfo simplePass(const char *name) {
+  return {name, "0.1.0", addZeroArgPass<CreateFn>,
+          registerZeroArgPass<CreateFn>};
+}
+
+} // namespace
 
 using namespace mlir::triton;
 
 TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
+  namespace agpu_p = mlir::triton::applegpu;
   static plugin::PassInfo passes[] = {
-      {"accelerate_matmul", "0.1.0", addAccelerateMatmul,
-       registerAccelerateMatmul},
-      {"store_shuffle_layout", "0.1.0", addStoreShuffleLayout,
-       registerStoreShuffleLayout},
-      {"mask_select_arm_loads", "0.1.0", addMaskSelectArmLoads,
-       registerMaskSelectArmLoads},
-      {"atomic_lane_layout", "0.1.0", addAtomicLaneLayout,
-       registerAtomicLaneLayout},
-      {"reduce_through_layout_change", "0.1.0", addReduceThroughLayoutChange,
-       registerReduceThroughLayoutChange},
+      simplePass<agpu_p::createAccelerateAppleMatmulPass>("accelerate_matmul"),
+      simplePass<agpu_p::createStoreShuffleLayoutPass>("store_shuffle_layout"),
+      simplePass<agpu_p::createMaskSelectArmLoadsPass>("mask_select_arm_loads"),
+      simplePass<agpu_p::createAtomicLaneLayoutPass>("atomic_lane_layout"),
+      simplePass<agpu_p::createReduceThroughLayoutChangePass>(
+          "reduce_through_layout_change"),
       {"prefetch_loads", "0.1.0", addPrefetchLoads, registerPrefetchLoads},
+      {"roll_batch_axis", "0.1.0", addRollBatchAxis, registerRollBatchAxis},
       {"emit_msl", "0.1.0", addEmitMSL, registerEmitMSL},
   };
 

@@ -112,19 +112,16 @@ inline constexpr const char *kAssertLayoutTag = "AGPU-ASSERT-LAYOUT";
 inline msl::Str assertLayoutText(const AssertPlan &plan) {
   msl::Str out = recordLayoutHeader(
       kAssertLayoutTag, assertHeaderWord(AssertHeader::Head), plan.capacity());
+  appendRecordFields(out, kAssertLayoutTag, kAssertFieldNames);
 
-  for (const auto &f : kAssertFieldNames)
-    out += msl::Str(kAssertLayoutTag) + " field." + f.name + "=" +
-           std::to_string(assertFieldWord(f.field)) + "\n";
-
-  out += msl::Str(kAssertLayoutTag) +
-         " sites=" + std::to_string(plan.siteCount()) + "\n";
+  appendRecordLine(out, kAssertLayoutTag, "sites",
+                   std::to_string(plan.siteCount()));
   for (const AssertSite &s : plan.sites()) {
     const msl::Str at = std::to_string(s.site);
-    out += msl::Str(kAssertLayoutTag) + " where." + at + "=" + s.file + ":" +
-           std::to_string(s.line) + "\n";
-    out += msl::Str(kAssertLayoutTag) + " msg." + at + "=" +
-           escapeLayoutLine(s.message) + "\n";
+    appendRecordLine(out, kAssertLayoutTag, "where." + at,
+                     s.file + ":" + std::to_string(s.line));
+    appendRecordLine(out, kAssertLayoutTag, "msg." + at,
+                     escapeLayoutLine(s.message));
   }
   return out;
 }

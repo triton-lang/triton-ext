@@ -1,0 +1,54 @@
+// Helpers.def - single source of truth for prelude helpers: enumerator name,
+// MSL symbol name, and transitive helper dependencies. Emission order follows
+// this file, so every dependency must precede its caller.
+
+#ifndef HELPER
+#define HELPER(Name, Symbol, Deps)
+#endif
+#ifndef DEP
+#define DEP(Name)
+#endif
+
+HELPER(AtomicRmwF32,      "__agpu_atomic_rmw_f32",      )
+HELPER(Erf,               "__agpu_erf",                 )
+HELPER(Cbrt,              "__agpu_cbrt",                )
+HELPER(RtneIntHalf,       "__agpu_rtne_int_half",       )
+HELPER(RtneIntBfloat,     "__agpu_rtne_int_bfloat",     )
+HELPER(RtneHalf,          "__agpu_rtne_half",           DEP(RtneIntHalf))
+HELPER(RtneBfloat,        "__agpu_rtne_bfloat",         DEP(RtneIntBfloat))
+HELPER(RtzHalf,           "__agpu_rtz_half",            )
+HELPER(RtzBfloat,         "__agpu_rtz_bfloat",          )
+HELPER(AtomicRmwPacked16, "__agpu_atomic_rmw_packed16", DEP(RtneIntHalf) DEP(RtneIntBfloat))
+HELPER(Fp8PackE4M3,       "__agpu_f32_to_e4m3",         )
+HELPER(Fp8UnpackE4M3,     "__agpu_e4m3_to_f32",         )
+HELPER(Fp8PackE5M2,       "__agpu_f32_to_e5m2",         )
+HELPER(Fp8UnpackE5M2,     "__agpu_e5m2_to_f32",         )
+HELPER(Fp8PackE4B8,       "__agpu_f32_to_e4b8",         )
+HELPER(Fp8UnpackE4B8,     "__agpu_e4b8_to_f32",         )
+HELPER(Fp8PackE5B16,      "__agpu_f32_to_e5b16",        )
+HELPER(Fp8UnpackE5B16,    "__agpu_e5b16_to_f32",        )
+HELPER(Fp4Unpack,         "__agpu_e2m1_to_f32",         )
+HELPER(PrintAppend,       "__agpu_print_append",        )
+HELPER(AssertRecord,      "__agpu_assert_record",       )
+HELPER(NarrowF64,         "__agpu_f64_to_f32",          )
+HELPER(SoftFma,           "__agpu_soft_fma",            )
+HELPER(Fma,               "__agpu_fma",                 DEP(SoftFma))
+HELPER(SoftDivF,          "__agpu_soft_div",            )
+HELPER(DivF,              "__agpu_div",                 DEP(SoftDivF))
+HELPER(SqrtF,             "__agpu_sqrt",                )
+HELPER(SoftMulF32,        "__agpu_soft_mul",            )
+HELPER(SoftMulBf16,       "__agpu_bf16_soft_mul",       )
+HELPER(F32Key,            "__agpu_f32_key",             )
+HELPER(Bf16Key,           "__agpu_bf16_key",            )
+HELPER(F32Unkey,          "__agpu_f32_unkey",           )
+HELPER(F32Min,            "__agpu_f32_min",             DEP(F32Key))
+HELPER(F32Max,            "__agpu_f32_max",             DEP(F32Key))
+HELPER(Bf16Min,           "__agpu_bf16_min",            DEP(Bf16Key))
+HELPER(Bf16Max,           "__agpu_bf16_max",            DEP(Bf16Key))
+HELPER(F32MinNan,         "__agpu_f32_min_nan",         DEP(F32Key))
+HELPER(F32MaxNan,         "__agpu_f32_max_nan",         DEP(F32Key))
+HELPER(Bf16MinNan,        "__agpu_bf16_min_nan",        DEP(Bf16Key))
+HELPER(Bf16MaxNan,        "__agpu_bf16_max_nan",        DEP(Bf16Key))
+
+#undef HELPER
+#undef DEP

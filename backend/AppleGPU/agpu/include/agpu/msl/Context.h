@@ -5,14 +5,25 @@
 
 #include "Ast.h"
 
+#include <cstddef>
 #include <deque>
 #include <memory>
+#include <new>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace agpu::msl {
 
 class Context {
 public:
+  Context() = default;
+  Context(const Context &) = delete;
+  Context &operator=(const Context &) = delete;
+  ~Context() {
+    for (std::size_t i = dtors_.size(); i-- > 0;)
+      dtors_[i].fn(dtors_[i].ptr);
+  }
   // ── types ───────────────────────────────────────────────────────────────
   static Type i32() { return Type::scalar(Scalar::I32); }
   static Type u32() { return Type::scalar(Scalar::U32); }
@@ -234,14 +245,207 @@ public:
   Function *function() { return make<Function>(); }
   StructDecl *structDecl() { return make<StructDecl>(); }
 
-  std::size_t nodeCount() const { return nodes_.size(); }
+  static bool intScalarInfo(const Type &t, unsigned &bits, bool &isUnsigned) {
+    if (t.form() != Type::Form::Scalar)
+      return false;
+    switch (t.scalarKind()) {
+    case Scalar::I8:
+      bits = 8;
+      isUnsigned = false;
+      return true;
+    case Scalar::U8:
+      bits = 8;
+      isUnsigned = true;
+      return true;
+    case Scalar::I16:
+      bits = 16;
+      isUnsigned = false;
+      return true;
+    case Scalar::U16:
+      bits = 16;
+      isUnsigned = true;
+      return true;
+    case Scalar::I32:
+      bits = 32;
+      isUnsigned = false;
+      return true;
+    case Scalar::U32:
+      bits = 32;
+      isUnsigned = true;
+      return true;
+    case Scalar::I64:
+      bits = 64;
+      isUnsigned = false;
+      return true;
+    case Scalar::U64:
+      bits = 64;
+      isUnsigned = true;
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  static int64_t wrapInt(uint64_t v, unsigned bits, bool isUnsigned) {
+    const uint64_t mask =
+        bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+    const uint64_t low = v & mask;
+    if (isUnsigned || bits == 64)
+      return static_cast<int64_t>(low);
+    const uint64_t sign = uint64_t(1) << (bits - 1);
+    return static_cast<int64_t>((low ^ sign) - sign);
+  }
+
+  // Exact two's-complement / unsigned evaluation of integer binary ops at `t`.
+  // Returns false on division/rem by zero, signed MIN / -1, out-of-range shift,
+  // or unsupported op. Sets `isBoolOut` true for comparisons.
+  static bool evalIntBinary(BinOp op, int64_t lhs, int64_t rhs, const Type &t,
+                            int64_t &out, bool &isBoolOut) {
+    unsigned bits = 0;
+    bool isUnsigned = false;
+    if (!intScalarInfo(t, bits, isUnsigned))
+      return false;
+    const uint64_t mask =
+        bits == 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+    const uint64_t ux = static_cast<uint64_t>(lhs) & mask;
+    const uint64_t uy = static_cast<uint64_t>(rhs) & mask;
+    const int64_t sx = wrapInt(ux, bits, false);
+    const int64_t sy = wrapInt(uy, bits, false);
+    const int64_t smin = static_cast<int64_t>(~uint64_t(0) << (bits - 1));
+    isBoolOut = false;
+    const auto retInt = [&](uint64_t v) {
+      out = wrapInt(v, bits, isUnsigned);
+      return true;
+    };
+    const auto retBool = [&](bool v) {
+      out = v ? 1 : 0;
+      isBoolOut = true;
+      return true;
+    };
+    switch (op) {
+    case BinOp::Add:
+      return retInt(ux + uy);
+    case BinOp::Sub:
+      return retInt(ux - uy);
+    case BinOp::Mul:
+      return retInt(ux * uy);
+    case BinOp::Div:
+      if (isUnsigned)
+        return uy ? retInt(ux / uy) : false;
+      if (sy == 0 || (sy == -1 && sx == smin))
+        return false;
+      return retInt(static_cast<uint64_t>(sx / sy));
+    case BinOp::Rem:
+      if (isUnsigned)
+        return uy ? retInt(ux % uy) : false;
+      if (sy == 0 || (sy == -1 && sx == smin))
+        return false;
+      return retInt(static_cast<uint64_t>(sx % sy));
+    case BinOp::And:
+      return retInt(ux & uy);
+    case BinOp::Or:
+      return retInt(ux | uy);
+    case BinOp::Xor:
+      return retInt(ux ^ uy);
+    case BinOp::Shl: {
+      if ((!isUnsigned && sy < 0) || uy >= bits)
+        return false;
+      return retInt(ux << static_cast<unsigned>(uy));
+    }
+    case BinOp::Shr: {
+      if ((!isUnsigned && sy < 0) || uy >= bits)
+        return false;
+      return isUnsigned ? retInt(ux >> static_cast<unsigned>(uy))
+                        : retInt(static_cast<uint64_t>(
+                              sx >> static_cast<unsigned>(uy)));
+    }
+    case BinOp::Eq:
+      return retBool(isUnsigned ? ux == uy : sx == sy);
+    case BinOp::Ne:
+      return retBool(isUnsigned ? ux != uy : sx != sy);
+    case BinOp::Lt:
+      return retBool(isUnsigned ? ux < uy : sx < sy);
+    case BinOp::Le:
+      return retBool(isUnsigned ? ux <= uy : sx <= sy);
+    case BinOp::Gt:
+      return retBool(isUnsigned ? ux > uy : sx > sy);
+    case BinOp::Ge:
+      return retBool(isUnsigned ? ux >= uy : sx >= sy);
+    default:
+      return false;
+    }
+  }
+
+  static bool evalBoolBinary(BinOp op, bool a, bool b, bool &out) {
+    switch (op) {
+    case BinOp::And:
+    case BinOp::LAnd:
+      out = a && b;
+      return true;
+    case BinOp::Or:
+    case BinOp::LOr:
+      out = a || b;
+      return true;
+    case BinOp::Xor:
+    case BinOp::Ne:
+      out = a != b;
+      return true;
+    case BinOp::Eq:
+      out = a == b;
+      return true;
+    case BinOp::Lt:
+      out = a < b;
+      return true;
+    case BinOp::Le:
+      out = a <= b;
+      return true;
+    case BinOp::Gt:
+      out = a > b;
+      return true;
+    case BinOp::Ge:
+      out = a >= b;
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  std::size_t nodeCount() const { return nodeCount_; }
 
 private:
-  using Owned = std::unique_ptr<void, void (*)(void *)>;
+  struct Dtor {
+    void *ptr;
+    void (*fn)(void *);
+  };
+
+  static constexpr std::size_t kSlabBytes = 16 * 1024;
+
+  void *allocBytes(std::size_t size, std::size_t align) {
+    const std::size_t a =
+        align < alignof(std::max_align_t) ? alignof(std::max_align_t) : align;
+    std::uintptr_t cur = reinterpret_cast<std::uintptr_t>(slabCur_);
+    std::uintptr_t aligned = (cur + a - 1) & ~(a - 1);
+    std::byte *next = reinterpret_cast<std::byte *>(aligned) + size;
+    if (!slabCur_ || next > slabEnd_) {
+      const std::size_t need = size + a > kSlabBytes ? size + a : kSlabBytes;
+      auto slab = std::make_unique<std::byte[]>(need);
+      slabCur_ = slab.get();
+      slabEnd_ = slabCur_ + need;
+      slabs_.push_back(std::move(slab));
+      cur = reinterpret_cast<std::uintptr_t>(slabCur_);
+      aligned = (cur + a - 1) & ~(a - 1);
+      next = reinterpret_cast<std::byte *>(aligned) + size;
+    }
+    slabCur_ = next;
+    return reinterpret_cast<void *>(aligned);
+  }
 
   template <class T, class... A> T *make(A &&...a) {
-    T *raw = new T(std::forward<A>(a)...);
-    nodes_.emplace_back(raw, [](void *p) { delete static_cast<T *>(p); });
+    void *mem = allocBytes(sizeof(T), alignof(T));
+    T *raw = new (mem) T(std::forward<A>(a)...);
+    if constexpr (!std::is_trivially_destructible_v<T>)
+      dtors_.push_back({raw, [](void *p) { static_cast<T *>(p)->~T(); }});
+    ++nodeCount_;
     return raw;
   }
 
@@ -250,82 +454,114 @@ private:
                                              : nullptr;
   }
 
+  static bool isPureExpr(const Expr *e) {
+    if (!e)
+      return true;
+    switch (e->kind) {
+    case ExprKind::VarRef:
+    case ExprKind::Literal:
+      return true;
+    case ExprKind::Unary: {
+      const auto *u = static_cast<const Unary *>(e);
+      return u->op != UnOp::PreInc && isPureExpr(u->operand);
+    }
+    case ExprKind::Binary: {
+      const auto *b = static_cast<const Binary *>(e);
+      return isPureExpr(b->lhs) && isPureExpr(b->rhs);
+    }
+    case ExprKind::Ternary: {
+      const auto *t = static_cast<const Ternary *>(e);
+      return isPureExpr(t->cond) && isPureExpr(t->whenTrue) &&
+             isPureExpr(t->whenFalse);
+    }
+    case ExprKind::Cast:
+      return isPureExpr(static_cast<const Cast *>(e)->operand);
+    case ExprKind::Member:
+      return isPureExpr(static_cast<const Member *>(e)->base);
+    default:
+      return false;
+    }
+  }
+
   Expr *foldBinary(BinOp op, Expr *lhs, Expr *rhs) {
     Literal *a = asLiteral(lhs), *b = asLiteral(rhs);
     if (!a || !b)
       return nullptr;
     if (a->form != Literal::Form::Int || b->form != Literal::Form::Int)
       return nullptr;
-    const int64_t x = a->intValue, y = b->intValue;
-    switch (op) {
-    case BinOp::Add:
-      return lit(x + y, a->type);
-    case BinOp::Sub:
-      return lit(x - y, a->type);
-    case BinOp::Mul:
-      return lit(x * y, a->type);
-    case BinOp::Div:
-      return y ? lit(x / y, a->type) : nullptr;
-    case BinOp::Rem:
-      return y ? lit(x % y, a->type) : nullptr;
-    case BinOp::And:
-      return lit(x & y, a->type);
-    case BinOp::Or:
-      return lit(x | y, a->type);
-    case BinOp::Xor:
-      return lit(x ^ y, a->type);
-    case BinOp::Shl:
-      return lit(x << y, a->type);
-    case BinOp::Shr:
-      return lit(x >> y, a->type);
-    case BinOp::Eq:
-      return litBool(x == y);
-    case BinOp::Ne:
-      return litBool(x != y);
-    case BinOp::Lt:
-      return litBool(x < y);
-    case BinOp::Le:
-      return litBool(x <= y);
-    case BinOp::Gt:
-      return litBool(x > y);
-    case BinOp::Ge:
-      return litBool(x >= y);
-    default:
+    if (!(a->type == b->type))
       return nullptr;
-    }
+    int64_t out = 0;
+    bool isBool = false;
+    if (!evalIntBinary(op, a->intValue, b->intValue, a->type, out, isBool))
+      return nullptr;
+    return isBool ? static_cast<Expr *>(litBool(out != 0))
+                  : static_cast<Expr *>(lit(out, a->type));
   }
 
   Expr *simplifyBinary(BinOp op, Expr *lhs, Expr *rhs) {
     Literal *a = asLiteral(lhs), *b = asLiteral(rhs);
-    auto isInt = [](Literal *l, int64_t v) {
-      return l && l->form == Literal::Form::Int && l->intValue == v;
+    auto isI32 = [](Literal *l, int64_t v) {
+      return l && l->form == Literal::Form::Int &&
+             l->type.form() == Type::Form::Scalar &&
+             l->type.scalarKind() == Scalar::I32 && l->intValue == v;
+    };
+    auto isBool = [](Literal *l, bool v) {
+      return l && l->form == Literal::Form::Bool && (l->intValue != 0) == v;
     };
     switch (op) {
     case BinOp::Add:
-      if (isInt(a, 0))
+      if (isI32(a, 0))
         return rhs;
-      if (isInt(b, 0))
+      if (isI32(b, 0))
         return lhs;
       return nullptr;
     case BinOp::Sub:
-      if (isInt(b, 0))
+      if (isI32(b, 0))
         return lhs;
       return nullptr;
     case BinOp::Mul:
-      if (isInt(a, 1))
+      if (isI32(a, 1))
         return rhs;
-      if (isInt(b, 1))
+      if (isI32(b, 1))
         return lhs;
-      if (isInt(a, 0) || isInt(b, 0))
-        return lit(0);
+      if (isI32(a, 0) && isPureExpr(rhs))
+        return lit(0, a->type);
+      if (isI32(b, 0) && isPureExpr(lhs))
+        return lit(0, b->type);
       return nullptr;
     case BinOp::Div:
-      if (isInt(b, 1))
+      if (isI32(b, 1))
         return lhs;
       return nullptr;
     case BinOp::Shl:
     case BinOp::Shr:
-      if (isInt(b, 0))
+      if (isI32(b, 0))
+        return lhs;
+      return nullptr;
+    case BinOp::Or:
+    case BinOp::Xor:
+      if (isI32(a, 0))
+        return rhs;
+      if (isI32(b, 0))
+        return lhs;
+      return nullptr;
+    case BinOp::And:
+      if (isI32(a, 0) && isPureExpr(rhs))
+        return lit(0, a->type);
+      if (isI32(b, 0) && isPureExpr(lhs))
+        return lit(0, b->type);
+      return nullptr;
+    case BinOp::LAnd:
+      if (isBool(a, true))
+        return rhs;
+      if (isBool(b, true))
+        return lhs;
+      return nullptr;
+    case BinOp::LOr:
+      if (isBool(a, false))
+        return rhs;
+      if (isBool(b, false))
         return lhs;
       return nullptr;
     default:
@@ -333,7 +569,11 @@ private:
     }
   }
 
-  std::deque<Owned> nodes_;
+  std::vector<std::unique_ptr<std::byte[]>> slabs_;
+  std::byte *slabCur_ = nullptr;
+  std::byte *slabEnd_ = nullptr;
+  std::vector<Dtor> dtors_;
+  std::size_t nodeCount_ = 0;
 };
 
 } // namespace agpu::msl

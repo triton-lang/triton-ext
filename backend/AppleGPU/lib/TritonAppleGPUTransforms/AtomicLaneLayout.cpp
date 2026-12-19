@@ -3,6 +3,7 @@
 // atomic instruction stride across several cache lines instead of covering one.
 
 #include "TritonAppleGPUTransforms/Passes.h"
+#include "agpu/core/Units.h"
 #include "mlir/IR/Builders.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -42,7 +43,7 @@ private:
     SmallVector<unsigned> ones(ty.getRank(), 1);
     auto enc = ttg::BlockedEncodingAttr::get(
         op->getContext(), ty.getShape(), ones, blk.getOrder(),
-        ttg::lookupNumWarps(op), 32, blk.getCGALayout());
+        ttg::lookupNumWarps(op), agpu::kWarpSize, blk.getCGALayout());
 
     OpBuilder b(op);
     for (OpOperand &operand : op->getOpOperands()) {
@@ -54,9 +55,11 @@ private:
     }
     Value res = op->getResult(0);
     res.setType(ty.cloneWithEncoding(enc));
-    b.setInsertionPointAfter(op);
-    auto back = ttg::ConvertLayoutOp::create(b, op->getLoc(), ty, res);
-    res.replaceAllUsesExcept(back, back);
+    if (!res.use_empty()) {
+      b.setInsertionPointAfter(op);
+      auto back = ttg::ConvertLayoutOp::create(b, op->getLoc(), ty, res);
+      res.replaceAllUsesExcept(back, back);
+    }
   }
 };
 

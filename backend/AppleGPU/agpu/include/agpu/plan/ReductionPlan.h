@@ -62,8 +62,9 @@ struct ReduceStep {
 
 // Threadgroup scratch for the cross-warp phase, when there is one.
 struct ScratchLayout {
-  // numWarps * warpSize: every warp publishes, including ones outside this
-  // reduction's subset.
+  // numWarps * (uniformLanes ? 1 : warpSize): every warp publishes, including
+  // ones outside this reduction's subset. When all 32 lanes already folded to
+  // the same value (`uniformLanes`), only lane 0 publishes (32x less scratch).
   int64_t slotsPerOperand = 0;
   int64_t warpSize = kWarpSize;
 
@@ -71,17 +72,21 @@ struct ScratchLayout {
   // share one range.
   int64_t groupStride = 0;
 
+  bool uniformLanes = false;
+
   int64_t slotFor(int64_t warp, int64_t lane) const {
-    return warp * warpSize + lane;
+    return uniformLanes ? warp : warp * warpSize + lane;
   }
 
   int64_t groupBase(int64_t group) const { return group * groupStride; }
 
   // The same address with the warp as a runtime value: the caller adds its
-  // lane.
-  int64_t warpStride() const { return warpSize; }
+  // lane when `!uniformLanes`.
+  int64_t warpStride() const { return uniformLanes ? 1 : warpSize; }
 
-  int64_t anchorSlots(int64_t warpIndex) const { return warpIndex * warpSize; }
+  int64_t anchorSlots(int64_t warpIndex) const {
+    return warpIndex * warpStride();
+  }
 };
 
 struct ReductionPlan {
@@ -113,26 +118,52 @@ struct ReductionPlan {
   std::vector<int64_t> regsPerOperand;
 
   Combiner combiner = Combiner::Generic;
+  MathPolicy mathPolicy = MathPolicy::Strict;
+
+  // Whether the lane phase folded all `warpSize` lanes together, so every lane
+  // in a warp holds the same value entering the cross-warp phase.
+  bool lanesUniform(int64_t warpSize) const {
+    unsigned covered = 0;
+    for (const ReduceStep &s : laneSteps)
+      covered |= (unsigned)s.xorOffset;
+    return covered == (unsigned)(warpSize - 1);
+  }
 
   // The whole-simdgroup fold that replaces the lane ladder, or null when the
   // ladder stands. The steps must cover every lane bit: a partial fold would
   // cross groups that the reduction keeps apart.
   const char *laneIntrinsic(int64_t warpSize) const {
-    if (elems.size() > 1)
+    if (elems.size() > 1 || !lanesUniform(warpSize))
       return nullptr;
-    unsigned covered = 0;
-    for (const ReduceStep &s : laneSteps)
-      covered |= (unsigned)s.xorOffset;
-    if (covered != (unsigned)(warpSize - 1))
-      return nullptr;
+    // bfloat MinF/MaxF fold via f32 keys (Strict) or direct f32 simd_min/max
+    // (Fast).
+    if ((combiner == Combiner::MinF || combiner == Combiner::MaxF) &&
+        elemAt(0) == bf16())
+      return combiner == Combiner::MaxF ? msl::builtin::simd::Max
+                                        : msl::builtin::simd::Min;
     return simdReduceFn(combiner, elemAt(0));
   }
 
-  // simd_min/max flush f32 subnormals; their integer forms fold keys exactly.
+  // simd_min/max flush f32/bf16 subnormals; their integer forms fold keys
+  // exactly (and give bfloat a 1-instruction warp fold).
   bool laneFoldsKeys(int64_t warpSize) const {
-    return laneIntrinsic(warpSize) &&
-           (combiner == Combiner::MinF || combiner == Combiner::MaxF) &&
-           compareByFor(elemAt(0)) == CompareBy::F32Key;
+    if (!laneIntrinsic(warpSize) ||
+        (combiner != Combiner::MinF && combiner != Combiner::MaxF))
+      return false;
+    const CompareBy by = compareByFor(elemAt(0), mathPolicy);
+    return by == CompareBy::F32Key || by == CompareBy::Bf16Key;
+  }
+
+  // Whole-warp SIMD intrinsic for the cross-warp phase when `warpSubset` is
+  // contiguous from 0..k-1 and lanes are already uniform.
+  const char *warpIntrinsic() const {
+    if (!scratch.uniformLanes || elems.size() > 1 ||
+        warpSubset.size() > (std::size_t)scratch.warpSize)
+      return nullptr;
+    for (std::size_t wi = 0; wi < warpSubset.size(); ++wi)
+      if (warpSubset[wi] != (int64_t)wi)
+        return nullptr;
+    return laneIntrinsic(scratch.warpSize);
   }
 
   ElemType elemAt(int k) const {
@@ -243,6 +274,7 @@ struct ReductionFacts {
   std::vector<ElemType> elems;
   std::vector<int64_t> regsPerOperand;
   Combiner combiner = Combiner::Generic;
+  MathPolicy mathPolicy = MathPolicy::Strict;
 };
 
 inline Decision reductionDecline(const ReductionFacts &f) {
@@ -265,12 +297,15 @@ inline ReductionPlan planReduction(const ReductionFacts &f) {
   p.elems = f.elems;
   p.regsPerOperand = f.regsPerOperand;
   p.combiner = f.combiner;
+  p.mathPolicy = f.mathPolicy;
   // numWarps slots per group: every warp publishes, including ones this
   // reduction does not span.
   if (p.crossWarp()) {
-    const int64_t groupSlots = f.numWarps * kWarpSize;
+    const bool uni = p.lanesUniform(kWarpSize);
+    const int64_t perWarp = uni ? 1 : kWarpSize;
+    const int64_t groupSlots = f.numWarps * perWarp;
     p.scratch = ScratchLayout{(int64_t)p.groups.size() * groupSlots, kWarpSize,
-                              groupSlots};
+                              groupSlots, uni};
   }
   return p;
 }

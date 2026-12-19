@@ -57,8 +57,13 @@ struct Padding {
   struct Rule {
     int64_t interval = 0;
     int64_t pad = 0;
+    bool operator==(const Rule &o) const {
+      return interval == o.interval && pad == o.pad;
+    }
   };
   std::vector<Rule> rules;
+
+  bool operator==(const Padding &o) const { return rules == o.rules; }
 
   bool pads() const { return !rules.empty(); }
 
@@ -233,7 +238,7 @@ public:
   TileView originAt(const Coord &at) const {
     assert(!swizzle_.permutes());
     TileView v = *this;
-    v.origin_ = 2 * origin_ - offsetOf(at);
+    v.origin_ = 2 * origin_ - linearOffsetOf(at);
     return v;
   }
   TileView originAt(std::initializer_list<int64_t> at) const {
@@ -289,16 +294,21 @@ public:
 
     const std::size_t g = (std::size_t)swizzle_.groupDim;
     int64_t span = 0;
-    for (std::size_t d = 0; d < extent_.size(); ++d)
-      if (d != g)
-        span += last[d] * stride_[d];
+    for (std::size_t d = 0; d < extent_.size(); ++d) {
+      if (d == g)
+        continue;
+      const int64_t sh = d < shift_.size() ? shift_[d] : 0;
+      span += (last[d] + sh) * stride_[d];
+    }
+    const int64_t gShift = g < shift_.size() ? shift_[g] : 0;
+    const int64_t gEnd = extent_[g] + gShift;
     const int64_t width = swizzle_.spanOver(extent_[g]);
-    const int64_t tiles = width > 0 ? (extent_[g] + width - 1) / width : 1;
+    const int64_t tiles = width > 0 ? (gEnd + width - 1) / width : 1;
     const int64_t step =
-        swizzle_.tileStride > 0 ? swizzle_.tileStride : width * stride_[g];
+        (swizzle_.tileStride > 0 ? swizzle_.tileStride : width) * stride_[g];
     const int64_t raw =
         span + (tiles - 1) * step + width * stride_[g] + origin_;
-    return raw + padding_.extraBefore(raw);
+    return raw > 0 ? raw + padding_.extraBefore(raw - 1) : raw;
   }
 
   int64_t sizeElems() const {
@@ -312,11 +322,14 @@ public:
 
   bool operator==(const TileView &o) const {
     return extent_ == o.extent_ && stride_ == o.stride_ &&
-           origin_ == o.origin_ && swizzle_.vec == o.swizzle_.vec &&
+           origin_ == o.origin_ && shift_ == o.shift_ &&
+           padding_ == o.padding_ && swizzle_.vec == o.swizzle_.vec &&
            swizzle_.perPhase == o.swizzle_.perPhase &&
            swizzle_.maxPhase == o.swizzle_.maxPhase &&
            swizzle_.phaseDim == o.swizzle_.phaseDim &&
-           swizzle_.groupDim == o.swizzle_.groupDim;
+           swizzle_.groupDim == o.swizzle_.groupDim &&
+           swizzle_.groupExtent == o.swizzle_.groupExtent &&
+           swizzle_.tileStride == o.swizzle_.tileStride;
   }
   bool operator!=(const TileView &o) const { return !(*this == o); }
 

@@ -13,12 +13,6 @@
 
 namespace agpu {
 
-// The `thread_elements()` lane map as bases; `FragLane.h` spells it as
-// expressions and `test_readbackplan` asserts the two agree.
-inline constexpr int32_t kFragLaneRowBasis[5] = {0, 1, 2, 0, 4};
-inline constexpr int32_t kFragLaneColBasis[5] = {2, 0, 0, 4, 0};
-inline constexpr int64_t kFragElemBit = 1;
-
 struct ReadbackPlan {
   enum class Kind { Pool, Rename };
 

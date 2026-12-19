@@ -98,14 +98,25 @@ inline const CombinerSpelling *combinerSpelling(Combiner fn, ElemType e) {
 
 // The value a combine leaves its other argument unchanged by. Sum and product
 // answer None: `0 + -0.0` is `+0.0`, and they take the prefix intrinsic.
-enum class Identity { None, Zero, AllOnes, PosInf, NegInf, Lowest, Highest };
+// MinF/MaxF represent IEEE minNum/maxNum (`arith.minnumf`/`arith.maxnumf`):
+// their true identity is NaN (`minNum(NaN, x) == x` for all x including NaN),
+// whereas +-inf would turn a leading NaN into +-inf.
+enum class Identity {
+  None,
+  Zero,
+  AllOnes,
+  PosInf,
+  NegInf,
+  NaN,
+  Lowest,
+  Highest
+};
 
 inline Identity identityOf(Combiner fn) {
   switch (fn) {
   case Combiner::MinF:
-    return Identity::PosInf;
   case Combiner::MaxF:
-    return Identity::NegInf;
+    return Identity::NaN;
   case Combiner::MinS:
   case Combiner::MinU:
     return Identity::Highest;
@@ -119,6 +130,29 @@ inline Identity identityOf(Combiner fn) {
     return Identity::AllOnes;
   default:
     return Identity::None;
+  }
+}
+
+inline bool combinerIsIdempotent(Combiner fn) {
+  return fn == Combiner::MinF || fn == Combiner::MaxF || fn == Combiner::MinS ||
+         fn == Combiner::MaxS || fn == Combiner::MinU || fn == Combiner::MaxU ||
+         fn == Combiner::AndI || fn == Combiner::OrI;
+}
+
+// Neutral pad value for partial-warp SIMD folds/prefix intrinsics (`AddF`,
+// `MulF`, `MulI`, `AddI`/`XorI`/`OrI`). Shared by `EmitReduce` and `EmitScan`.
+enum class SimdPadIdentity { Zero, NegZeroF, OneF, OneI };
+
+inline SimdPadIdentity simdPadIdentityOf(Combiner fn) {
+  switch (fn) {
+  case Combiner::AddF:
+    return SimdPadIdentity::NegZeroF;
+  case Combiner::MulF:
+    return SimdPadIdentity::OneF;
+  case Combiner::MulI:
+    return SimdPadIdentity::OneI;
+  default:
+    return SimdPadIdentity::Zero;
   }
 }
 

@@ -35,13 +35,20 @@ struct OperandSource {
   // Every row starts on an even element, so a lane's two adjacent elements
   // load as one pair.
   bool pairAligned = false;
+  // True when `rowsLeft`/`lastRow` are 64-bit (`long`), so `laneRow` matches.
+  bool wideBound = false;
+  // True for a column-major (transposed) device window: element (r, c) sits at
+  // `c * leadingDim + r`, loaded via `simdgroup_load(..., ulong2(0), true)`.
+  bool transpose = false;
 
   // Offset along this operand's fragment axis alone: no origins, no K term.
   msl::Expr *axisOffsetOf(msl::Context &c, SlotCoord pos,
                           const msl::Str &warpId) const {
     msl::Expr *frags =
         c.binary(msl::BinOp::Mul, coordOf(c, pos, warpId), c.lit(kSgFragDim));
-    return fragAxis == FragAxis::Cols ? frags : leadingDim.scale(c, frags);
+    const bool strideByLd =
+        transpose ? (fragAxis == FragAxis::Cols) : (fragAxis == FragAxis::Rows);
+    return strideByLd ? leadingDim.scale(c, frags) : frags;
   }
 
   // Where fragment `pos` starts: the corner-adjusted offset along both axes.
@@ -50,6 +57,15 @@ struct OperandSource {
                           const msl::Str &warpId) const {
     msl::Expr *frags =
         c.binary(msl::BinOp::Mul, coordOf(c, pos, warpId), c.lit(kSgFragDim));
+    if (transpose) {
+      if (fragAxis == FragAxis::Cols)
+        return c.binary(msl::BinOp::Add,
+                        leadingDim.scale(c, c.binary(msl::BinOp::Add, frags,
+                                                     c.lit(colOrigin))),
+                        c.lit(rowOrigin));
+      return c.binary(msl::BinOp::Add, leadingDim.scale(c, colOrigin),
+                      c.binary(msl::BinOp::Add, frags, c.lit(rowOrigin)));
+    }
     msl::Expr *off;
     if (fragAxis == FragAxis::Cols)
       off = c.binary(msl::BinOp::Add,
@@ -69,10 +85,11 @@ struct OperandSource {
   // `batch` (null for an unbatched dot) selects a slice by `sliceStride`.
   msl::Expr *elemOffsetOf(msl::Context &c, msl::Expr *row, msl::Expr *col,
                           msl::Expr *batch = nullptr) const {
-    msl::Expr *off = c.binary(
-        msl::BinOp::Add,
-        leadingDim.scale(c, c.binary(msl::BinOp::Add, row, c.lit(rowOrigin))),
-        c.binary(msl::BinOp::Add, col, c.lit(colOrigin)));
+    msl::Expr *r = c.binary(msl::BinOp::Add, row, c.lit(rowOrigin));
+    msl::Expr *co = c.binary(msl::BinOp::Add, col, c.lit(colOrigin));
+    msl::Expr *off =
+        transpose ? c.binary(msl::BinOp::Add, leadingDim.scale(c, co), r)
+                  : c.binary(msl::BinOp::Add, leadingDim.scale(c, r), co);
     if (!batch)
       return off;
     return c.binary(msl::BinOp::Add,
@@ -81,20 +98,9 @@ struct OperandSource {
 
   // The K step's contribution, which moves along the other axis.
   msl::Expr *kOffsetOf(msl::Context &c, msl::Expr *kFrags) const {
-    if (fragAxis == FragAxis::Cols)
-      return leadingDim.scale(c, kFrags);
-    return kFrags;
-  }
-
-  // Fragment rows per warp band, when the pointer already points at this
-  // warp's band. Zero means the buffer covers the whole tile.
-  int64_t bandFrags = 0;
-
-  // The row this coordinate reads, which is band-relative when banded.
-  SlotCoord rowOf(SlotCoord pos) const {
-    if (bandFrags <= 0 || !pos.isConst())
-      return pos;
-    return SlotCoord::fixed(pos.constant % bandFrags);
+    const bool strideByLd =
+        transpose ? (fragAxis == FragAxis::Rows) : (fragAxis == FragAxis::Cols);
+    return strideByLd ? leadingDim.scale(c, kFrags) : kFrags;
   }
 };
 

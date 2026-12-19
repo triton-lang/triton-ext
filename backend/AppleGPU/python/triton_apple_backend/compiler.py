@@ -4,6 +4,7 @@ MTLComputeCommandEncoder.
 """
 
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 import hashlib
 import os
 import re
@@ -32,26 +33,60 @@ _READS_ADDRESSES_ATTR = 'applegpu.reads_addresses'
 # Also spelled in agpu/plan/PoolPlan.h.
 _POOL_NEEDED_ATTR = 'applegpu.pool_needed_bytes'
 _POOL_LIMIT_ATTR = 'applegpu.pool_limit_bytes'
+_POOL_BYTES_ATTR = 'applegpu.pool_bytes'
+_FP_FUSION_ATTR = 'applegpu.enable_fp_fusion'
 _REFLECT_FTZ_ATTR = 'applegpu.reflect_ftz'
+_FAST_MATH_ATTR = 'applegpu.fast_math'
+_GPU_FAMILY_ATTR = 'applegpu.gpu_family'
 
-_MSL_PREAMBLE_END = 'using namespace metal;\n'
+
+@lru_cache(maxsize=1)
+def apple_gpu_family():
+    """Return Apple GPU family (7=M1, 8=M2, 9=M3/M4, 10=M5). Overrideable via
+    TRITON_APPLE_GPU_FAMILY for cross-family testing."""
+    env = os.environ.get('TRITON_APPLE_GPU_FAMILY')
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            pass
+    for mod_name in ('metal_torch', 'metal_native'):
+        try:
+            mod = __import__(f'triton_apple_backend.{mod_name}',
+                             fromlist=['gpu_family'])
+            fn = getattr(mod, 'gpu_family', None)
+            if fn is not None:
+                fam = int(fn())
+                if fam > 0:
+                    return fam
+        except Exception:
+            continue
+    return 7
 
 
-def _set_fp_contraction(msl, fuse):
-    """Insert the fp-contract pragma for enable_fp_fusion. MTLCompileOptions
-    has no knob for it, and Metal's default fuses `a*b+c` only within one
-    expression, while the emitter gives each op its own statement.
-    """
-    pragma = f"#pragma METAL fp contract({'fast' if fuse else 'off'})\n"
-    if pragma in msl:
-        return msl
-    at = msl.find(_MSL_PREAMBLE_END)
-    if at < 0:
-        raise RuntimeError(
-            "cannot honour enable_fp_fusion: no MSL preamble to anchor the "
-            "fp-contract pragma to")
-    at += len(_MSL_PREAMBLE_END)
-    return msl[:at] + pragma + msl[at:]
+def metal_language_version():
+    """Metal language standard for `metal` CLI compilation. Defaults to
+    metal3.2; TRITON_APPLE_METAL_VERSION=metal4.0 enables Metal 4 on Apple9+."""
+    req = os.environ.get('TRITON_APPLE_METAL_VERSION', '').strip()
+    if req:
+        if req == 'metal4.0' and apple_gpu_family() < 9:
+            return 'metal3.2'
+        return req
+    return 'metal3.2'
+
+
+@lru_cache(maxsize=1)
+def _metal_compiler_version():
+    try:
+        res = subprocess.run(
+            ['xcrun', '-sdk', 'macosx', 'metal', '--version'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return (res.stdout + res.stderr).strip()
+    except OSError:
+        return ''
 
 
 def _pmaybe_enable_debug(pm):
@@ -68,22 +103,40 @@ def _fp_fusion_enabled(requested):
     return language.default_fp_fusion if requested is None else requested
 
 
+@lru_cache(maxsize=1)
+def _metal_compiler_cmd():
+    """Resolve the `metal` binary once per process to avoid repeated xcrun overhead."""
+    try:
+        got = subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metal'],
+                             capture_output=True,
+                             text=True)
+        path = got.stdout.strip()
+        if got.returncode == 0 and path and os.path.isfile(path):
+            return [path]
+    except OSError:
+        pass
+    return ['xcrun', '-sdk', 'macosx', 'metal']
+
+
 def _metallib_from_source(msl):
     with tempfile.TemporaryDirectory() as d:
-        src = os.path.join(d, 'k.metal')
-        air = os.path.join(d, 'k.air')
         lib = os.path.join(d, 'k.metallib')
-        with open(src, 'w') as f:
-            f.write(msl)
-        for tool, args in (('metal', [
-                '-c', '-fmetal-math-mode=safe',
-                '-fmetal-math-fp32-functions=fast', src, '-o', air
-        ]), ('metallib', [air, '-o', lib])):
-            got = subprocess.run(['xcrun', '-sdk', 'macosx', tool, *args],
-                                 capture_output=True,
-                                 text=True)
-            if got.returncode != 0:
-                raise RuntimeError(f"{tool} failed: {got.stderr.strip()}")
+        # Pipe MSL directly into a single `metal` invocation (no .metal or .air
+        # temp files).
+        cmd = [
+            *_metal_compiler_cmd(),
+            f'-std={metal_language_version()}',
+            '-fmetal-math-mode=safe',
+            '-fmetal-math-fp32-functions=fast',
+            '-x',
+            'metal',
+            '-',
+            '-o',
+            lib,
+        ]
+        got = subprocess.run(cmd, input=msl, capture_output=True, text=True)
+        if got.returncode != 0:
+            raise RuntimeError(f"metal failed: {got.stderr.strip()}")
         with open(lib, 'rb') as f:
             return f.read()
 
@@ -104,7 +157,7 @@ class MetalOptions:
     # SIMD width is 32 on every Apple GPU family; the emitter hardcodes it.
     warp_size: int = _inert(_WARP_SIZE)
 
-    # Must equal kSgFragDim in MSLConstants.h.
+    # Must equal kSgFragDim in agpu/core/Units.h.
     simdgroup_m: int = _inert(_SG_FRAG_DIM)
     simdgroup_n: int = _inert(_SG_FRAG_DIM)
     simdgroup_k: int = _inert(_SG_FRAG_DIM)
@@ -112,6 +165,8 @@ class MetalOptions:
     debug: bool = False
     enable_fp_fusion: bool = False
     enable_reflect_ftz: bool = True
+    apple_fast_math: bool = field(default_factory=lambda: os.environ.get(
+        'TRITON_APPLE_FAST_MATH') == '1')
     launch_cooperative_grid: bool = _inert(False)
     instrumentation_mode: str = "none"
     fpsan_homomorphic_casts: bool = _inert(False)
@@ -182,7 +237,8 @@ class MetalBackend(BaseBackend):
         return {"min_dot_size": min_dot_size}
 
     def get_module_map(self):
-        return {}
+        from triton_apple_backend import libdevice_stubs
+        return {"triton.language.extra.libdevice": libdevice_stubs}
 
     def get_target_name(self, options) -> str:
         return _target_arch(options.arch)
@@ -190,11 +246,10 @@ class MetalBackend(BaseBackend):
     def load_dialects(self, ctx):
         ir.load_dialects(ctx)
 
-    # Environment gates that change emitted code and so must enter the cache
-    # key. Empty: every remaining gate only changes what is printed.
-    # `agpu/test/test_gates.cpp` reads this tuple as text and fails if any
-    # gate in `core/Gates.h` appears here.
-    CODEGEN_ENV = ()
+    # Environment gates that change emitted code/binaries and so must enter
+    # the cache key. `agpu/test/test_gates.cpp` reads this tuple as text and
+    # fails if any diagnostic gate in `core/Gates.h` appears here.
+    CODEGEN_ENV = ('TRITON_MSL_NO_COMPILE', )
 
     def hash(self):
         h = hashlib.sha256()
@@ -203,6 +258,9 @@ class MetalBackend(BaseBackend):
             # empty) must hash differently from unset.
             present = name in os.environ
             h.update(f"{name}={present}:{os.environ.get(name, '')}".encode())
+        h.update(_metal_compiler_version().encode())
+        h.update(f"gpu_family={apple_gpu_family()}:"
+                 f"metal_ver={metal_language_version()}".encode())
         if PLUGIN_LIBRARY is not None:
             st = PLUGIN_LIBRARY.stat()
             h.update(
@@ -220,7 +278,19 @@ class MetalBackend(BaseBackend):
                 pass
         return f"msl-v0.1-{h.hexdigest()[:16]}"
 
+    @staticmethod
+    def _stamp_module_attrs(mod, options):
+        b = ir.builder(mod.context)
+        mod.set_attr(_GPU_FAMILY_ATTR, b.get_int32_attr(apple_gpu_family()))
+        if options.enable_reflect_ftz:
+            mod.set_attr(_REFLECT_FTZ_ATTR, b.get_unit_attr())
+        if options.apple_fast_math:
+            mod.set_attr(_FAST_MATH_ATTR, b.get_unit_attr())
+        mod.set_attr(_FP_FUSION_ATTR,
+                     b.get_int32_attr(1 if options.enable_fp_fusion else 0))
+
     def make_ttir(self, mod, metadata, options):
+        self._stamp_module_attrs(mod, options)
         pm = ir.pass_manager(mod.context)
         _pmaybe_enable_debug(pm)
         passes.common.add_inliner(pm)
@@ -235,15 +305,15 @@ class MetalBackend(BaseBackend):
         _plugin.add_mask_select_arm_loads(pm)
         passes.common.add_cse(pm)
         pm.run(mod, 'make_ttir')
-        if options.enable_reflect_ftz:
-            mod.set_attr(_REFLECT_FTZ_ATTR,
-                         ir.builder(mod.context).get_unit_attr())
+        self._stamp_module_attrs(mod, options)
         return mod
 
     def make_ttgir(self, mod, metadata, options):
+        self._stamp_module_attrs(mod, options)
         pm = ir.pass_manager(mod.context)
         _pmaybe_enable_debug(pm)
 
+        _plugin.add_roll_batch_axis(pm, [str(options.num_warps)])
         passes.ttir.add_convert_to_ttgpuir(pm, _target_arch(options.arch),
                                            options.num_warps,
                                            options.warp_size, options.num_ctas)
@@ -290,47 +360,59 @@ class MetalBackend(BaseBackend):
                                         if not line.startswith('#loc'))
         with tempfile.NamedTemporaryFile(suffix='.metal', delete=False) as f:
             msl_path = f.name
+        mod.set_attr(
+            _GPU_FAMILY_ATTR,
+            ir.builder(mod.context).get_int32_attr(apple_gpu_family()))
         pm = ir.pass_manager(mod.context)
         _pmaybe_enable_debug(pm)
         _plugin.add_emit_msl(pm, [msl_path])
         try:
-            pm.run(mod, 'make_msl')
-        except Exception as e:
-            os.unlink(msl_path)
-            # The autotuner catches OutOfResources to prune a config that
-            # wants more threadgroup memory than the hardware has.
-            needed = mod.get_int_attr(_POOL_NEEDED_ATTR)
-            limit = mod.get_int_attr(_POOL_LIMIT_ATTR)
-            if needed and limit:
-                from triton.runtime.errors import OutOfResources
-                raise OutOfResources(needed, limit,
-                                     "MSL threadgroup memory") from e
-            raise
-        with open(msl_path, 'r') as f:
-            msl = f.read()
-        os.unlink(msl_path)
-        msl = _set_fp_contraction(msl, options.enable_fp_fusion)
+            try:
+                pm.run(mod, 'make_msl')
+            except Exception as e:
+                # The autotuner catches OutOfResources to prune a config that
+                # wants more threadgroup memory than the hardware has.
+                needed = mod.get_int_attr(_POOL_NEEDED_ATTR)
+                limit = mod.get_int_attr(_POOL_LIMIT_ATTR)
+                if needed and limit:
+                    from triton.runtime.errors import OutOfResources
+                    raise OutOfResources(needed, limit,
+                                         "MSL threadgroup memory") from e
+                raise
+            with open(msl_path, 'r') as f:
+                msl = f.read()
+        finally:
+            try:
+                os.unlink(msl_path)
+            except OSError:
+                pass
         if os.environ.get('TRITON_MSL_DEBUG'):
             print("=== emitted MSL ===")
             print(msl)
-        m = re.search(r'kernel void (\w+)\(', msl)
-        if not m:
-            raise RuntimeError("no 'kernel void' entry found in emitted MSL")
+        entry = mod.get_entry_func_name()
+        if entry:
+            # Matches agpu::kernelSymbol in agpu/core/Names.h.
+            kernel_name = entry if entry.startswith(
+                'triton_') else f'triton_{entry}'
+        else:
+            m = re.search(r'kernel void (\w+)\(', msl)
+            if not m:
+                raise RuntimeError(
+                    "no 'kernel void' entry found in emitted MSL")
+            kernel_name = m.group(1)
         if dump:
             if os.path.isdir(dump):
-                # Keyed on the input (ttgir + options), so two emitters' runs
-                # of one kernel get the same name.
-                import hashlib
+                # Keyed on the input (ttgir + options) for deterministic dump names.
                 key = hashlib.sha1((str(_ttgir_for_dump) +
                                     options.hash()).encode()).hexdigest()[:8]
-                dump = os.path.join(dump, f'{m.group(1)}.{key}')
+                dump = os.path.join(dump, f'{kernel_name}.{key}')
             else:
                 dump = os.path.splitext(dump)[0]
             for suffix, text in (('.metal', msl), ('.ttgir', _ttgir_for_dump)):
                 with open(dump + suffix, 'w') as df:
                     df.write(text)
-        metadata["name"] = m.group(1)
-        metadata["shared"] = 0
+        metadata["name"] = kernel_name
+        metadata["shared"] = int(mod.get_int_attr(_POOL_BYTES_ATTR) or 0)
         # Metal has no cooperative launch and does not preempt a spinning
         # threadgroup, so a grid wider than the co-resident capacity never
         # completes. The launcher rejects such a grid using this.
@@ -363,7 +445,6 @@ class MetalBackend(BaseBackend):
         try:
             return _metallib_from_source(msl)
         except Exception:
-            import hashlib
             os.makedirs(fail_dir, exist_ok=True)
             key = hashlib.sha1(msl.encode()).hexdigest()[:12]
             with open(os.path.join(fail_dir, key + '.metal'), 'w') as f:
@@ -372,6 +453,9 @@ class MetalBackend(BaseBackend):
 
     def gluon_to_ttgir(self, src, metadata, options):
         mod = src
+        mod.set_attr(
+            _GPU_FAMILY_ATTR,
+            ir.builder(mod.context).get_int32_attr(apple_gpu_family()))
         pm = ir.pass_manager(mod.context)
         _pmaybe_enable_debug(pm)
 
@@ -385,6 +469,7 @@ class MetalBackend(BaseBackend):
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
         pm.run(mod, 'gluon_to_ttgir')
+        self._stamp_module_attrs(mod, options)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 

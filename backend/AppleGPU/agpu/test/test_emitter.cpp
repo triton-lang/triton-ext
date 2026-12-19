@@ -216,52 +216,9 @@ int main() {
           out.find("kernel void entry"));
   }
 
-  CASE("the decline summary is gated and goes to its own stream");
-  {
-    Emitter e;
-    e.declines.record(Decision::declined("emitDot", "ragged k"),
-                      DeclineSite{"a.py:1", "w4"});
-
-    std::ostringstream diag;
-    e.printDeclineSummary(diag);
-    CHECK(diag.str().empty()); // gate is off by default
-
-    e.gates.set(Gate::LogReject);
-    std::ostringstream on;
-    e.printDeclineSummary(on);
-    CHECK(on.str().find("distinct rejects: 1") != std::string::npos);
-    CHECK(on.str().find("ragged k") != std::string::npos);
-  }
-
-  CASE("a vestigial op emits nothing and says nothing");
-  {
-    // A previous pass already consumed the information these ops carry.
-    Emitter e;
-    e.gates.set(Gate::LogReject);
-    e.site = DeclineSite{"kernel.py:41", "w4"};
-
-    CHECK(e.vestigial("scf.yield").ok());
-    CHECK(e.vestigial("ttg.local_dealloc").ok());
-    CHECK(e.declines.empty());
-
-    std::ostringstream os;
-    e.printDeclineSummary(os);
-    CHECK(os.str().empty());
-  }
-
-  CASE("an op outside the table keeps the caller looking");
-  {
-    Emitter e;
-    const Decision d = e.vestigial("tt.dot");
-    CHECK(d.keepLooking());
-    CHECK(!d.ok());
-    CHECK(e.declines.empty());
-  }
-
   CASE("an autotune sweep over one declining shape is one problem");
   {
     Emitter e;
-    e.gates.set(Gate::LogReject);
     for (const char *cfg : {"w1", "w2", "w4"}) {
       e.site = DeclineSite{"kernel.py:41", cfg};
       e.declines.record(Decision::declined("emitScan", "gapped lane ladder"),
@@ -277,14 +234,13 @@ int main() {
   CASE("f64 is spelled float and the user is told");
   {
     Emitter e;
-    e.gates.set(Gate::LogReject);
     e.site = DeclineSite{"model.py:7", "w4"};
 
     e.noteIfNarrowed(f64());
     CHECK(mslTypeOf(f64()) == mslTypeOf(f32()));
 
     std::ostringstream os;
-    e.printDeclineSummary(os);
+    e.declines.printSummary(os);
     const std::string out = os.str();
     CHECK_HAS(out, "f64");
     CHECK_HAS(out, "MSL-PLAN-SITE");
@@ -297,54 +253,6 @@ int main() {
     for (ElemType t : {f32(), f16(), bf16(), i32()})
       e.noteIfNarrowed(t);
     CHECK(e.declines.empty());
-  }
-
-  CASE("a rebinding renames registers and emits nothing");
-  {
-    Emitter e;
-    Rebind r;
-    r.from = {2, 0, 3, 1};
-    std::vector<msl::Str> out;
-    CHECK(e.rebindTo(r, {"a", "b", "c", "d"}, out).ok());
-    CHECK_EQ(out, (std::vector<msl::Str>{"c", "a", "d", "b"}));
-    CHECK(e.declines.empty());
-  }
-
-  CASE("layouts that disagree decline and the user hears about it");
-  {
-    // A result register with no source needs a data movement.
-    Emitter e;
-    e.gates.set(Gate::LogReject);
-    e.site = DeclineSite{"model.py:12", "w4"};
-    Rebind r;
-    r.from = {0, -1};
-    std::vector<msl::Str> out;
-    CHECK(e.rebindTo(r, {"a"}, out).isDecline());
-
-    std::ostringstream os;
-    e.printDeclineSummary(os);
-    CHECK(os.str().find("layouts disagree") != std::string::npos);
-    CHECK(os.str().find("model.py:12") != std::string::npos);
-  }
-
-  CASE("a source list shorter than the plan asserts as a caller bug");
-  {
-    Emitter e;
-    Rebind r;
-    r.from = {0, 1};
-    std::vector<msl::Str> out;
-    const Decision d = e.rebindTo(r, {"a"}, out);
-    CHECK(d.isBug());
-    CHECK(!d.isDecline());
-  }
-
-  CASE("a clean module prints no summary even with the gate on");
-  {
-    Emitter e;
-    e.gates.set(Gate::LogReject);
-    std::ostringstream os;
-    e.printDeclineSummary(os);
-    CHECK(os.str().empty());
   }
 
   return ::agpu_test::report("Emitter");

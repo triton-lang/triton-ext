@@ -70,5 +70,34 @@ int main() {
     CHECK(!certainlyGainsResidency(32768, 16384, 256));
   }
 
+  CASE("DeviceProfile parameterizes Apple7/8 vs Apple9+ Dynamic Caching");
+  {
+    const DeviceProfile m1 = DeviceProfile::forFamily(7);
+    const DeviceProfile m3Default = DeviceProfile::forFamily(9);
+    const DeviceProfile m3Wide = DeviceProfile::apple9(131072);
+    CHECK(!m1.dynamicCaching);
+    CHECK(m3Default.dynamicCaching);
+    CHECK(m3Default.hasMetal40);
+    // Default Apple9 keeps the measured 60 KiB budget so M4 Pro is never
+    // changed without measurement; an explicit wider budget relaxes the cliff.
+    CHECK_EQ(m3Default.tgCoreBudgetBytes, kTGCoreBudgetBytes);
+    CHECK(losesResidency(20480, 20736, 128, RegisterBand{}, m1));
+    CHECK(!losesResidency(20480, 20736, 128, RegisterBand{}, m3Wide));
+  }
+
+  CASE("RegisterBand::forFragments bounds lo by accumulator pressure");
+  {
+    // 128x128 tile = 256 fragments across 4 warps -> >= 128 regs per thread.
+    const RegisterBand big = RegisterBand::forFragments(256, 4);
+    CHECK_EQ(big.lo, 128);
+    CHECK_EQ(big.typical, 128);
+    // At 128 regs, 128 threads/TG gives regResidency == 3, so shrinking below
+    // 20480B cannot gain residency even optimistically.
+    CHECK(!gainsResidency(20480, 15360, 128, big));
+    const RegisterBand small = RegisterBand::forFragments(16, 4);
+    CHECK_EQ(small.lo, 8);
+    CHECK_EQ(small.typical, 67);
+  }
+
   return ::agpu_test::report("Occupancy");
 }

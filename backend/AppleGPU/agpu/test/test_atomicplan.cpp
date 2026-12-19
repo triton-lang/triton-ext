@@ -346,5 +346,23 @@ int main() {
     CHECK(planAtomic(f, MemOrder::Relaxed).decision(f).ok());
   }
 
+  CASE("sub-32-bit integer atomics and bitwise float atomics decline");
+  {
+    for (unsigned bits : {1u, 8u, 16u}) {
+      AtomicFacts f = intAtomic(RmwOp::Add, bits);
+      CHECK(strategyFor(f) == AtomicStrategy::Unsupported);
+      CHECK_EQ(std::string(declineReason(f)),
+               std::string("no sub-32-bit integer device atomic"));
+    }
+    for (RmwOp op : {RmwOp::And, RmwOp::Or, RmwOp::Xor}) {
+      for (unsigned bits : {16u, 32u}) {
+        AtomicFacts f = floatAtomic(op, bits);
+        CHECK(strategyFor(f) == AtomicStrategy::Unsupported);
+        CHECK_EQ(std::string(declineReason(f)),
+                 std::string("no bitwise float atomic"));
+      }
+    }
+  }
+
   return ::agpu_test::report("AtomicPlan");
 }

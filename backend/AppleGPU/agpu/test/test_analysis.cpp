@@ -474,5 +474,25 @@ int main() {
     CHECK_EQ(findDeadDecls(b).size(), 4u);
   }
 
+  CASE("a dead loop-header init or step is never condemned by findDeadDecls");
+  {
+    Context c;
+    Block b;
+    b.push_back(c.forStmt(
+        c.declStmt(Context::i32(), "k", c.lit(0)), c.litBool(false),
+        c.assign(c.var("k"), c.binary(BinOp::Add, c.var("k"), c.lit(1))),
+        Block{}));
+    CHECK_EQ(findDeadDecls(b).size(), 0u);
+  }
+
+  CASE("an array declaration with a side-effecting initialiser stays live");
+  {
+    Context c;
+    auto *arr = c.arrayDecl(Context::i32(), "a", 1);
+    arr->init.push_back(c.call("atomic_fetch_add", {}));
+    Block b{arr};
+    CHECK_EQ(findDeadDecls(b).size(), 0u);
+  }
+
   return ::agpu_test::report("Analysis");
 }

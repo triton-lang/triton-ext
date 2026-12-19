@@ -25,43 +25,27 @@ DotOperands AgpuEmitter::dotOperandsOf(const agpu::OpView &o) {
     return d;
   }
 
-  if (const Value res = mlirValueOf(o.results[0]))
+  triton::DotOp dotOp;
+  if (const Value res = mlirValueOf(o.results[0])) {
     d.op = res.getDefiningOp();
-
-  const agpu::ValueId ids[3] = {o.operands[0], o.operands[1], o.results[0]};
-  RankedTensorType *tys[3] = {&d.shape.aTy, &d.shape.bTy, &d.shape.cTy};
-  agpu::ElemType *elems[3] = {&d.shape.aElem, &d.shape.bElem, &d.shape.cElem};
-
-  for (int i = 0; i < 3; ++i) {
-    const Value v = mlirValueOf(ids[i]);
-    const agpu::ElemType *e = elemOf(ids[i]);
-    if (!v || !e) {
-      d.why = declined("tt.dot", "an operand's type was never recorded");
-      return d;
-    }
-    *tys[i] = dyn_cast<RankedTensorType>(v.getType());
-    *elems[i] = *e;
+    dotOp = dyn_cast_or_null<triton::DotOp>(d.op);
+  }
+  if (!dotOp) {
+    d.why = declined("tt.dot", "an operand's type was never recorded");
+    return d;
   }
 
-  if (!d.shape.aTy || !d.shape.bTy || !d.shape.cTy ||
-      d.shape.cTy.getRank() < 2 || d.shape.cTy.getRank() > 3 ||
+  d.shape = dotShapeOf(dotOp);
+  if (!d.shape.aTy || !d.shape.bTy || !d.shape.cTy) {
+    d.why = declined("tt.dot", "an operand's type was never recorded");
+    return d;
+  }
+  if (d.shape.cTy.getRank() < 2 || d.shape.cTy.getRank() > 3 ||
       d.shape.aTy.getRank() != d.shape.cTy.getRank() ||
       d.shape.bTy.getRank() != d.shape.cTy.getRank()) {
     d.why = declined("tt.dot", "operands are not 2-D or batched 3-D");
     return d;
   }
-
-  d.shape.aDevice = deviceTileOf(mlirValueOf(o.operands[0]));
-  if (d.op) {
-    d.shape.aShared = sharedTileOf(d.op, mlirValueOf(o.operands[0]));
-    d.shape.bShared = sharedTileOf(d.op, mlirValueOf(o.operands[1]));
-  }
-  d.shape.aRegsTy = dyn_cast<RankedTensorType>(
-      throughLayoutChange(mlirValueOf(o.operands[0])).getType());
-  d.shape.bRegsTy = dyn_cast<RankedTensorType>(
-      throughLayoutChange(mlirValueOf(o.operands[1])).getType());
-  d.shape.aRestagedEachTrip = directInvariantA_.count(d.op) != 0;
-  d.shape.aSeedGranted = aSeedGranted_.count(d.op) != 0;
 
   const agpu::ValueId ops[2] = {o.operands[0], o.operands[1]};
   agpu::ValueId *stage[2] = {&d.aStage, &d.bStage};
@@ -81,45 +65,30 @@ DotOperands AgpuEmitter::dotOperandsOf(const agpu::OpView &o) {
     }
   }
 
-  fillAccumulatorCarry(d.shape, mlirValueOf(o.operands[2]),
-                       mlirValueOf(o.results[0]));
-
   // Where the result lands: a single-use convert_layout or a fused loop's
   // scf.yield may absorb the readback instead.
   d.cOut = o.results[0];
   d.cOutTy = d.shape.cTy;
 
-  const bool fused =
-      d.shape.cCarried &&
-      agpu_.planFor(dotFactsOf(d.shape)).accumulatorsOutlivePass();
+  const bool fused = d.shape.cCarried &&
+                     cachedDotPlan(d.op, d.shape).accumulatorsOutlivePass();
 
   // A fused dot's fragments start at zero, so its incoming C is the loop init.
   const Value fusedInit = fused ? fusedInitOf(d.shape.cCarried) : Value();
   const bool addsC =
       fused ? !zeroSplat(fusedInit) : !isZeroTensor(o.operands[2]);
 
-  const auto landingTy = [&](Value v) -> RankedTensorType {
-    auto ty = v ? dyn_cast<RankedTensorType>(v.getType()) : RankedTensorType();
-    // `cIn` is indexed by register in C's layout, so a readback that adds
-    // needs an interchangeable layout.
-    if (ty && (int)coordSourceOf(ty).dims.size() == ty.getRank() &&
-        registerCoordAt(ty, 0) &&
-        (!addsC || layoutsInterchangeable(d.shape.cTy, ty)))
-      return ty;
-    return {};
-  };
-  if (fused) {
-    const Value afterLoop = convertAfter(d.shape.cCarried);
-    Value landing = afterLoop ? afterLoop : d.shape.cCarried;
-    if (landing && !landingTy(landing))
-      landing = d.shape.cCarried;
-    if (const RankedTensorType ty = landingTy(landing)) {
-      d.cOut = idOf(landing);
-      d.cOutTy = ty;
-    }
-  } else if (const Value landing = readbackLandingOf(d.shape)) {
+  if (const Value landing = readbackLandingOf(d.shape, fused)) {
     d.cOut = idOf(landing);
     d.cOutTy = cast<RankedTensorType>(landing.getType());
+  } else if (fused && d.shape.cCarried) {
+    auto ty = dyn_cast<RankedTensorType>(d.shape.cCarried.getType());
+    if (ty && (int)coordSourceOf(ty).dims.size() == ty.getRank() &&
+        registerCoordAt(ty, 0) &&
+        (!addsC || layoutsInterchangeable(d.shape.cTy, ty))) {
+      d.cOut = idOf(d.shape.cCarried);
+      d.cOutTy = ty;
+    }
   }
 
   if (addsC) {
@@ -166,6 +135,7 @@ DotShape AgpuEmitter::dotShapeOf(triton::DotOp dot) const {
   d.bElem = *bE;
   d.cElem = *cE;
   d.aDevice = deviceTileOf(dot.getA());
+  d.bDevice = deviceTileOf(dot.getB());
   d.aShared = sharedTileOf(dot, dot.getA());
   d.bShared = sharedTileOf(dot, dot.getB());
   d.aRegsTy =
@@ -178,10 +148,13 @@ DotShape AgpuEmitter::dotShapeOf(triton::DotOp dot) const {
   return d;
 }
 
-Value AgpuEmitter::readbackLandingOf(const DotShape &shape) {
-  if (!shape.cResult || !shape.cTy)
+Value AgpuEmitter::readbackLandingOf(const DotShape &shape, bool fused) {
+  if (!shape.cTy)
     return {};
-  const Value landing = convertAfter(shape.cResult);
+  const Value resultVal = fused ? shape.cCarried : shape.cResult;
+  if (!resultVal)
+    return {};
+  const Value landing = convertAfter(resultVal);
   auto ty = landing ? dyn_cast<RankedTensorType>(landing.getType())
                     : RankedTensorType();
   if (!ty || (int)coordSourceOf(ty).dims.size() != ty.getRank() ||
@@ -189,14 +162,16 @@ Value AgpuEmitter::readbackLandingOf(const DotShape &shape) {
     return {};
   // `cIn` is indexed by register in C's layout, so a readback that adds needs
   // an interchangeable layout.
-  const bool addsC = !isZeroTensor(idOf(shape.cInput));
+  const bool addsC = fused ? !zeroSplat(fusedInitOf(shape.cCarried))
+                           : !isZeroTensor(idOf(shape.cInput));
   if (addsC && !layoutsInterchangeable(shape.cTy, ty))
     return {};
   return landing;
 }
 
-RankedTensorType AgpuEmitter::renameLandingTypeOf(const DotShape &shape) {
-  const Value landing = readbackLandingOf(shape);
+RankedTensorType AgpuEmitter::renameLandingTypeOf(const DotShape &shape,
+                                                  bool fused) {
+  const Value landing = readbackLandingOf(shape, fused);
   if (!landing)
     return shape.cTy;
   const auto landTy = cast<RankedTensorType>(landing.getType());
@@ -233,6 +208,7 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
   // scatter every trip. The scalar integer dot reads by element, unbounded.
   f.aDirect = shape.aDevice.base && (!shape.aDevice.rowBound.present ||
                                      (shape.aRestagedEachTrip && !f.intAcc));
+  f.bDirect = shape.bDevice.base && !shape.bDevice.rowBound.present;
   f.aRestagedEachTrip = shape.aRestagedEachTrip;
   const auto stageDims = [&](RankedTensorType ty) {
     return ty && ty.getEncoding() ? coordSourceOf(ty).dims
@@ -240,10 +216,15 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
   };
   f.aStageDims = stageDims(shape.aRegsTy);
   f.bStageDims = stageDims(shape.bRegsTy);
-  if (!f.fusedAcc) {
-    const RankedTensorType renameTy = renameLandingTypeOf(shape);
+  {
+    const RankedTensorType renameTy = renameLandingTypeOf(shape, false);
     f.cDims = coordSourceOf(renameTy).dims;
     f.cRegs = registerCount(renameTy);
+    if (f.fusedAcc) {
+      const RankedTensorType fusedTy = renameLandingTypeOf(shape, true);
+      f.fusedCDims = coordSourceOf(fusedTy).dims;
+      f.fusedCRegs = registerCount(fusedTy);
+    }
   }
 
   // `cElem` is the fp32 accumulator. The tensor behind the store window may
@@ -271,7 +252,9 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
     return !splat || spelled(splat);
   };
   const auto windowSpelled = [&](const DrainAddend &a) {
-    return spelled(a.window.base) && spelled(a.window.baseOffset) &&
+    return spelled(a.window.base) &&
+           llvm::all_of(a.window.baseOffsets, spelled) &&
+           spelled(a.window.rowStartModVal) &&
            (a.form == DrainAddend::Form::Row ||
             a.form == DrainAddend::Form::Col || spelled(a.window.rowStride));
   };
@@ -298,13 +281,19 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
     }
     return false;
   };
+  const bool uniformBoundsSpelled = llvm::all_of(
+      shape.cUniformBounds,
+      [&](const WindowBounds::UniformBound &ub) { return spelled(ub.start); });
   const bool cDrainSpelled =
       (!shape.cDevice.base ||
        (spelled(shape.cDevice.base) && spelled(shape.cDevice.rowStride) &&
-        spelled(shape.cDevice.baseOffset) && spelled(shape.cDevice.rowStart) &&
+        llvm::all_of(shape.cDevice.baseOffsets, spelled) &&
+        spelled(shape.cDevice.rowStart) &&
+        spelled(shape.cDevice.rowStartModVal) &&
         spelled(shape.cDevice.colStart))) &&
       boundSpelled(shape.cRowBound) && boundSpelled(shape.cColBound) &&
-      spelled(shape.cUniformGuard) && llvm::all_of(shape.cSteps, stepSpelled);
+      spelled(shape.cUniformGuard) && uniformBoundsSpelled &&
+      llvm::all_of(shape.cSteps, stepSpelled);
 
   // `spelled` reads bindings, which only accumulate, so this answer moves as
   // emission proceeds. The first ask is scanPool's, before any binding
@@ -312,12 +301,19 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
   // the drain the dot takes cannot disagree. Pinning the scan's answer is
   // sound because bindings only accumulate: a scan-time true never turns
   // false at the dot.
+  // Sub-fragment static overhang (`raggedM`/`raggedN`) is not clipped by
+  // `cRowBound`/`cColBound`, so MLIR direct stores require whole-fragment
+  // tiles; runtime bounds are passed to `DotPlan` via `cBounded` so
+  // `edgeScratchFor` reserves per-warp scratch for edge tiles.
   const bool direct =
       shape.cStore && cStored && cDrainSpelled && !f.raggedM() && !f.raggedN();
   f.cDirect = shape.cStore &&
               cDirectOf_.try_emplace(shape.cStore, direct).first->second;
-  if (shape.aRegsTy && shape.aElem == agpu::f32() &&
-      shape.bElem == agpu::f32()) {
+  f.cBounded = shape.cRowBound.present || shape.cColBound.present;
+  const bool aSeedFloat = shape.aElem == agpu::f32() ||
+                          shape.aElem == agpu::f16() ||
+                          shape.aElem == agpu::bf16();
+  if (shape.aRegsTy && aSeedFloat && shape.aElem == shape.bElem) {
     f.aDims = coordSourceOf(shape.aRegsTy).dims;
     f.aRegs = registerCount(shape.aRegsTy);
   }
@@ -330,7 +326,7 @@ agpu::DotFacts AgpuEmitter::dotFactsOf(const DotShape &shape) {
 bool AgpuEmitter::initContinues(const DotShape &shape,
                                 const agpu::DotFacts &f) {
   const Value init = fusedInitOf(shape.cCarried);
-  const triton::DotOp from = fusedDotBehind(init);
+  triton::DotOp from = fusedDotBehind(init);
   if (!from || !init.hasOneUse())
     return false;
   const DotShape fromShape = dotShapeOf(from);

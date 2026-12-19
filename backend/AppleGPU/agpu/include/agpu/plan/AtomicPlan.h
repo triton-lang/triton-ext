@@ -3,6 +3,7 @@
 #define AGPU_ATOMIC_PLAN_H
 
 #include "agpu/core/Decline.h"
+#include "agpu/core/Units.h"
 #include "agpu/msl/Builtins.h"
 #include "agpu/plan/Elementwise.h"
 
@@ -74,8 +75,24 @@ inline constexpr AtomicRule kAtomicRules[] = {
      },
      "no 64-bit device atomic"},
 
+    {AtomicStrategy::Unsupported,
+     [](const AtomicFacts &f) {
+       return f.elem == ElemClass::Int && f.bits != 32;
+     },
+     "no sub-32-bit integer device atomic"},
+
     {AtomicStrategy::Native,
-     [](const AtomicFacts &f) { return f.elem == ElemClass::Int; }, ""},
+     [](const AtomicFacts &f) {
+       return f.elem == ElemClass::Int && f.bits == 32;
+     },
+     ""},
+
+    {AtomicStrategy::Unsupported,
+     [](const AtomicFacts &f) {
+       return f.elem == ElemClass::Float &&
+              (f.op == RmwOp::And || f.op == RmwOp::Or || f.op == RmwOp::Xor);
+     },
+     "no bitwise float atomic"},
 
     // Metal offers a native float atomic only for addition.
     {AtomicStrategy::Native,
@@ -228,10 +245,18 @@ struct ThreadElection {
   bool any() const { return needsLaneTest || needsWarpTest || firstThreadOnly; }
 
   // An excluded thread holds no result, so a use of one has to read the
-  // winner's. Thread 0 of the group is reachable only through threadgroup
-  // memory; a lane or warp election stays inside the warp, where a shuffle
-  // carries it.
-  bool crossesWarp() const { return firstThreadOnly; }
+  // winner's. Thread 0 or any warp-replicated election crosses warps and
+  // publishes through threadgroup memory; a lane-only election stays inside
+  // one warp, where `simd_shuffle` carries it.
+  bool crossesWarp() const { return firstThreadOnly || needsWarpTest; }
+
+  // Threadgroup broadcast slots needed for a cross-warp election, or 0 when
+  // the election stays inside a warp (or no election is needed).
+  int64_t broadcastSlots(int64_t numWarps) const {
+    if (!crossesWarp())
+      return 0;
+    return firstThreadOnly ? 1 : threadsFor(numWarps);
+  }
 };
 
 inline ThreadElection electFor(const AddressSpread &s) {

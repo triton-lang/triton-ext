@@ -78,6 +78,17 @@ agpu::Decision AgpuEmitter::emitForOp(scf::ForOp forOp) {
   b.step = agpu_.context().var(*st);
 
   stageResidentOperands(forOp);
+  Operation *dbDot = planDoubleBuffer(forOp);
+  am::Str dbVar;
+  if (dbDot) {
+    dbVar = body_.doubleBuf[dbDot].ppVar;
+    am::Context &mc = agpu_.context();
+    cur_->push_back(mc.declStmt(am::Context::i32(), dbVar, mc.lit(0)));
+    // One pre-loop epoch barrier ensures any prior pool consumer finished
+    // before iteration 0 writes slot 0; pruneRedundantBarriers removes it when
+    // no prior pool write exists.
+    cur_->push_back(mc.barrier());
+  }
   body_.anchorAccs.clear();
   const int64_t poolFloor = body_.poolFloor;
 
@@ -88,6 +99,10 @@ agpu::Decision AgpuEmitter::emitForOp(scf::ForOp forOp) {
   std::vector<FusedDot> enclosing;
   enclosing.swap(body_.fusedDots);
   const agpu::Decision bodyDone = walkRegion(forOp.getRegion(), body, [&] {
+    if (!dbVar.empty()) {
+      am::Context &mc = agpu_.context();
+      body.push_back(mc.assignOp(am::BinOp::Xor, mc.var(dbVar), mc.lit(1)));
+    }
     auto y = dyn_cast<scf::YieldOp>(forOp.getBody(0)->getTerminator());
     if (!y || y.getNumOperands() != n)
       return declined("scf.for",
@@ -112,6 +127,8 @@ agpu::Decision AgpuEmitter::emitForOp(scf::ForOp forOp) {
   std::vector<FusedDot> fused;
   fused.swap(body_.fusedDots);
   body_.fusedDots.swap(enclosing);
+  if (dbDot)
+    body_.doubleBuf.erase(dbDot);
   body_.anchorAccs.clear();
   body_.poolFloor = poolFloor;
   if (!bodyDone.ok())
@@ -196,15 +213,22 @@ bool AgpuEmitter::keepsOperandsApart(Operation *dot) {
     return true;
   auto func = dot->getParentOfType<triton::FuncOp>();
   int64_t planned = 0;
-  func.walk([&](Operation *o) {
-    if (o != func.getOperation())
-      planned = std::max(planned, poolNeedOf(o).bytes());
-  });
+  if (auto it = funcPeakPool_.find(func.getOperation());
+      it != funcPeakPool_.end()) {
+    planned = it->second;
+  } else {
+    func.walk([&](Operation *o) {
+      if (o != func.getOperation())
+        planned = std::max(planned, poolNeedOf(o).bytes());
+    });
+    funcPeakPool_[func.getOperation()] = planned;
+  }
   const int64_t live = agpu_.pool.plan().live.count();
   const int64_t apart = end + after + live;
   if (apart > agpu::kTGResidentBudgetBytes ||
-      agpu::cost::losesResidency(planned + live, apart,
-                                 agpu::threadsFor(numWarps())))
+      agpu::cost::losesResidency(
+          planned + live, apart, agpu::threadsFor(numWarps()),
+          agpu::cost::RegisterBand{}, agpu_.deviceProfile))
     return false;
   body_.poolFloor = end;
   return true;
@@ -230,7 +254,7 @@ bool AgpuEmitter::continuesInto(scf::ForOp forOp, const FusedDot &fd) {
     const DotShape shape = dotShapeOf(dot);
     if (!shape.aTy)
       return false;
-    if (!fragmentsCarryOver(fd.plan, agpu_.planFor(dotFactsOf(shape))))
+    if (!fragmentsCarryOver(fd.plan, cachedDotPlan(dot, shape)))
       return false;
     body_.continuedFrom[idOf(next.getResult(i))] =
         agpu::fusedAccNames(fd.plan, fd.names);
@@ -332,14 +356,21 @@ agpu::Decision AgpuEmitter::emitWhileOp(scf::WhileOp wh) {
     return declined("scf.while", "the condition has no emitted name");
 
   agpu::Carried forwarded;
-  for (std::size_t i = 0; i < results.size(); ++i) {
-    const agpu::Result<agpu::CarriedValue> cv =
-        carriedFrom(condOp.getArgs()[i], results[i], "scf.while",
-                    "a forwarded value has no register names");
-    if (!cv.ok())
-      return cv.why;
-    forwarded.push_back(cv.value);
-    bindCarried(wh.getAfterArguments()[i], cv.value);
+  {
+    // Any narrowing or pointer-address materialisation for condition args
+    // belongs inside the before-region, where those values are defined.
+    const CurBlock here(*this, beforeArm);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      const agpu::Result<agpu::CarriedValue> cv =
+          carriedFrom(condOp.getArgs()[i], results[i], "scf.while",
+                      "a forwarded value has no register names");
+      if (!cv.ok())
+        return cv.why;
+      forwarded.push_back(cv.value);
+      bindCarried(wh.getAfterArguments()[i], cv.value);
+      if (cv.value.elem.isPointer())
+        markBasePointer(idOf(wh.getAfterArguments()[i]));
+    }
   }
 
   agpu::Carried yielded;

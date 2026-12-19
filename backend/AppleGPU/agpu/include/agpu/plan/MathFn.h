@@ -35,6 +35,9 @@ enum class MathFn {
   Atan,
   Sinh,
   Cosh,
+  Asinh,
+  Acosh,
+  Atanh,
   // Round and RoundEven are different functions: half away from zero versus
   // half to even.
   Round,
@@ -128,6 +131,12 @@ inline constexpr MathSpelling kMathSpellings[] = {
     {MathFn::Atan, spell(msl::builtin::accuracy::Atan, Accuracy::Exact), true},
     {MathFn::Sinh, spell(msl::builtin::accuracy::Sinh, Accuracy::Exact), true},
     {MathFn::Cosh, spell(msl::builtin::accuracy::Cosh, Accuracy::Exact), true},
+    {MathFn::Asinh, spell(msl::builtin::accuracy::Asinh, Accuracy::Exact),
+     true},
+    {MathFn::Acosh, spell(msl::builtin::accuracy::Acosh, Accuracy::Exact),
+     true},
+    {MathFn::Atanh, spell(msl::builtin::accuracy::Atanh, Accuracy::Exact),
+     true},
     {MathFn::Round, msl::builtin::math::Round, true},
     {MathFn::RoundEven, msl::builtin::math::RoundEven, true},
     {MathFn::Trunc, msl::builtin::math::Trunc, true},

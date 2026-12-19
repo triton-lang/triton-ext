@@ -11,60 +11,36 @@ import warnings
 
 import sys as _sys
 import sysconfig as _sysconfig
-import importlib.abc as _importlib_abc
-import importlib.util as _importlib_util
 from pathlib import Path as _Path
 
 # An editable install serves this file from the source tree while cmake
-# installs the library into site-packages, so both are searched.
+# installs the library into platlib/purelib, so search local, platlib, then
+# purelib, accepting either .dylib or .so.
 PLUGIN_DIR = _Path(__file__).resolve().parent
 PLUGIN_SUFFIX = ".dylib" if _sys.platform == "darwin" else ".so"
 PLUGIN_NAME = "libapplegpu_backend" + PLUGIN_SUFFIX
-PLUGIN_LIBRARY = next(
-    (p for p in (PLUGIN_DIR / PLUGIN_NAME,
-                 _Path(_sysconfig.get_paths()["purelib"]) / PLUGIN_DIR.name /
-                 PLUGIN_NAME) if p.exists()), None)
-
-# An in-tree backend ships triton/language/extra/<name>/ and that package's own
-# scan finds it (see cuda/ and hip/). An out-of-tree plugin cannot put files
-# there so the stubs go in through an import hook. It must run before user code
-# caches a reference to the module.
 
 
-class _LibdevicePatchFinder(_importlib_abc.MetaPathFinder):
-
-    def find_spec(self, fullname, path, target=None):
-        if fullname != 'triton.language.extra.libdevice':
-            return None
-        _sys.meta_path.remove(self)
-        spec = _importlib_util.find_spec(fullname)
-        if spec is None:
-            return None
-        orig_loader = spec.loader
-
-        class _PatchingLoader:
-
-            @staticmethod
-            def create_module(spec):
-                return (orig_loader.create_module(spec) if hasattr(
-                    orig_loader, 'create_module') else None)
-
-            @staticmethod
-            def exec_module(module):
-                orig_loader.exec_module(module)
-                import triton.language as tl
-                from triton_apple_backend.libdevice_stubs import ALL_STUBS
-                for name, fn in ALL_STUBS.items():
-                    if hasattr(module, name):
-                        setattr(module, name, fn)
-                    if not hasattr(tl.math, name):
-                        setattr(tl.math, name, fn)
-
-        spec.loader = _PatchingLoader()
-        return spec
+def _find_plugin_library():
+    paths = _sysconfig.get_paths()
+    search_dirs = [PLUGIN_DIR]
+    for key in ("platlib", "purelib"):
+        d = paths.get(key)
+        if d:
+            cand = _Path(d) / PLUGIN_DIR.name
+            if cand not in search_dirs:
+                search_dirs.append(cand)
+    suffixes = (".dylib", ".so") if _sys.platform == "darwin" else (".so",
+                                                                    ".dylib")
+    for directory in search_dirs:
+        for suf in suffixes:
+            p = directory / ("libapplegpu_backend" + suf)
+            if p.exists():
+                return p
+    return None
 
 
-_sys.meta_path.insert(0, _LibdevicePatchFinder())
+PLUGIN_LIBRARY = _find_plugin_library()
 
 if PLUGIN_LIBRARY is not None:
     import triton._C.libtriton as _libtriton

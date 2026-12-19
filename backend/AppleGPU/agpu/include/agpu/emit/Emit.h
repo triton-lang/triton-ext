@@ -101,7 +101,11 @@ inline msl::Expr *offsetExprOf(msl::Context &c, const TileView &v, int reg,
                            c.binary(msl::BinOp::Mul, swizzled, c.lit(sw.vec)),
                            modBy(c, within, sw.vec));
         const int64_t step = sw.tileStride > 0 ? sw.tileStride : width;
-        if (width >= v.extentAt(sw.groupDim) && sw.tileStride == 0)
+        const int64_t gShift =
+            v.shifted() && (std::size_t)sw.groupDim < v.shift().size()
+                ? v.shift()[(std::size_t)sw.groupDim]
+                : 0;
+        if (width >= v.extentAt(sw.groupDim) + gShift && sw.tileStride == 0)
           return inTile;
         msl::Expr *tile =
             c.binary(msl::BinOp::Mul, divBy(c, g, width), c.lit(step));

@@ -41,20 +41,9 @@ AgpuEmitter::carriedFrom(Value v, const agpu::CarriedValue &like,
   const bool isPtr = like.elem.isPointer();
   for (std::size_t r = 0; r < like.regs.size(); ++r) {
     const am::Str name = inIrType(idOf(v), from.at((int64_t)r));
-    const auto off = isPtr ? body_.offsetOf.find({idOf(v), (int64_t)r})
-                           : body_.offsetOf.end();
-    if (off == body_.offsetOf.end()) {
-      out.regs.push_back(name);
-      continue;
-    }
-    const am::Str addr = "pa" + std::to_string(idOf(v)) + "_" +
-                         std::to_string(r) + "_" +
-                         std::to_string(body_.tempSeq++);
-    cur_->push_back(agpu_.context().declStmt(
-        agpu::mslTypeOf(like.elem), addr,
-        agpu_.context().binary(am::BinOp::Add, agpu_.context().var(name),
-                               agpu_.context().var(off->second.name))));
-    out.regs.push_back(addr);
+    out.regs.push_back(
+        isPtr ? materializePointerAt(idOf(v), (int64_t)r, like.elem, name)
+              : name);
   }
   return R::of(std::move(out));
 }
@@ -80,8 +69,15 @@ AgpuEmitter::carriedOperands(Operation *term, const agpu::Carried &like,
 
 void AgpuEmitter::bindCarried(Value v, const agpu::CarriedValue &cv) {
   body_.sym.bindRegs(idOf(v), cv.regs);
+  body_.declaredFor.erase(idOf(v));
   valueFor_[idOf(v)] = v;
-  elemFor_[idOf(v)] = cv.elem;
+  // elemFor_ stores the pointee type for pointers, never Kind::Pointer.
+  if (cv.elem.isPointer()) {
+    if (const std::optional<agpu::ElemType> pt = elemTypeOf(v.getType()))
+      elemFor_[idOf(v)] = *pt;
+  } else {
+    elemFor_[idOf(v)] = cv.elem;
+  }
 }
 
 agpu::Decision AgpuEmitter::walkRegion(Region &region, am::Block &into) {

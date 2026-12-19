@@ -242,7 +242,7 @@ int main() {
     };
     const std::string f = folded(Combiner::MaxF, f32());
     CHECK_HAS(f, "__agpu_f32_unkey(simd_max(metal::isnan(");
-    CHECK_HAS(f, "? -2147483647 : __agpu_f32_key(");
+    CHECK_HAS(f, "? (-2147483647 - 1) : __agpu_f32_key(");
     CHECK_HAS(folded(Combiner::MinF, f32()), "? 2147483647 :");
     CHECK_LACKS(folded(Combiner::MaxF, f16()), "__agpu_f32_key");
     CHECK_LACKS(folded(Combiner::MaxS, i32()), "__agpu_f32_key");

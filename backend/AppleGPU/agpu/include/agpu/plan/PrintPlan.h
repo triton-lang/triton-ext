@@ -157,10 +157,7 @@ inline constexpr struct {
 inline msl::Str printLayoutText(const PrintPlan &plan) {
   msl::Str out = recordLayoutHeader(
       kPrintLayoutTag, printHeaderWord(PrintHeader::Head), plan.capacity());
-
-  for (const auto &f : kPrintFieldNames)
-    out += msl::Str(kPrintLayoutTag) + " field." + f.name + "=" +
-           std::to_string(printFieldWord(f.field)) + "\n";
+  appendRecordFields(out, kPrintLayoutTag, kPrintFieldNames);
 
   const struct {
     const char *name;
@@ -171,17 +168,19 @@ inline msl::Str printLayoutText(const PrintPlan &plan) {
       {"float", PrintType::Float},
   };
   for (const auto &t : types)
-    out += msl::Str(kPrintLayoutTag) + " type." + t.name + "=" +
-           std::to_string(static_cast<std::int32_t>(t.type)) + "\n";
+    appendRecordLine(out, kPrintLayoutTag, msl::Str("type.") + t.name,
+                     std::to_string(static_cast<std::int32_t>(t.type)));
 
-  out += msl::Str(kPrintLayoutTag) +
-         " sites=" + std::to_string(plan.siteCount()) + "\n";
+  appendRecordLine(out, kPrintLayoutTag, "sites",
+                   std::to_string(plan.siteCount()));
   for (const PrintSite &s : plan.sites()) {
     // Operand count: the host labels values only when there is more than one.
-    out += msl::Str(kPrintLayoutTag) + " nops." + std::to_string(s.site) + "=" +
-           std::to_string(s.operands.size()) + "\n";
-    out += msl::Str(kPrintLayoutTag) + " site." + std::to_string(s.site) + "." +
-           (s.hex ? "hex" : "dec") + "=" + escapeLayoutLine(s.prefix) + "\n";
+    const msl::Str at = std::to_string(s.site);
+    appendRecordLine(out, kPrintLayoutTag, "nops." + at,
+                     std::to_string(s.operands.size()));
+    appendRecordLine(out, kPrintLayoutTag,
+                     "site." + at + "." + (s.hex ? "hex" : "dec"),
+                     escapeLayoutLine(s.prefix));
   }
   return out;
 }

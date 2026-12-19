@@ -10,22 +10,29 @@
 #include "agpu/msl/Printer.h"
 #include "agpu/plan/AssertPlan.h"
 
+#include <optional>
 #include <ostream>
 
 namespace agpu {
 
-inline void printModuleHeader(std::ostream &os) {
+inline void printModuleHeader(std::ostream &os,
+                              std::optional<bool> fpContract = std::nullopt) {
   os << "#include <metal_stdlib>\n"
      << "#include <metal_simdgroup_matrix>\n"
-     << "using namespace metal;\n\n";
+     << "using namespace metal;\n";
+  if (fpContract.has_value())
+    os << "#pragma METAL fp contract(" << (*fpContract ? "fast" : "off")
+       << ")\n";
+  os << "\n";
 }
 
 // `header` is on by default; a caller emitting several kernels into one file
 // passes false after the first.
 inline void printPrelude(std::ostream &os, const HelperSet &h,
-                         bool header = true) {
+                         bool header = true,
+                         std::optional<bool> fpContract = std::nullopt) {
   if (header)
-    printModuleHeader(os);
+    printModuleHeader(os, fpContract);
 
   for (unsigned i = 0; i < unsigned(Helper::Count); ++i) {
     const Helper which = Helper(i);
@@ -72,8 +79,9 @@ inline void printModule(std::ostream &os, const ModuleResult &r,
 // As above, plus the layout the host needs to read the debug buffers back.
 inline void printModule(std::ostream &os, const ModuleResult &r,
                         const HelperSet &helpers, const PrintPlan &prints,
-                        const AssertPlan &asserts) {
-  printPrelude(os, helpers);
+                        const AssertPlan &asserts,
+                        std::optional<bool> fpContract = std::nullopt) {
+  printPrelude(os, helpers, /*header=*/true, fpContract);
   // As comments: this is a .metal file.
   if (prints.prints())
     os << "/*\n" << printLayoutText(prints) << "*/\n\n";
@@ -85,10 +93,11 @@ inline void printModule(std::ostream &os, const ModuleResult &r,
 inline ModuleResult emitModule(msl::Context &c, ModuleFacts &m,
                                HelperSet &helpers, PrintPlan &prints,
                                AssertPlan &asserts, std::ostream &os,
-                               const DeviceFnNames &dnm = {}) {
+                               const DeviceFnNames &dnm = {},
+                               std::optional<bool> fpContract = std::nullopt) {
   ModuleResult r = emitModule(c, m, dnm);
   if (r.ok())
-    printModule(os, r, helpers, prints, asserts);
+    printModule(os, r, helpers, prints, asserts, fpContract);
   return r;
 }
 

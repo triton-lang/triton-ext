@@ -66,6 +66,21 @@ int main() {
     CHECK(stridesFormLadder(facts({{0, 1}, {1, 1}, {2, 2}})));
   }
 
+  CASE("inverted lane/warp strides and out-of-range warp bits are declined");
+  {
+    CHECK(!stridesFormLadder(facts({{0, 2}, {1, 1}})));
+    CHECK(!stridesFormLadder(facts({{0, 2}}, {{0, 1}}, 2)));
+    CHECK(scanDecline(facts({{0, 1}}, {{1, 2}}, /*numWarps=*/2)).isDecline());
+
+    ScanFacts interleaved;
+    interleaved.laneBits = {{0, 1}};
+    interleaved.regBits = {{0, 2}};
+    interleaved.warpBits = {{0, 4}};
+    interleaved.numWarps = 2;
+    interleaved.regCount = 2;
+    CHECK(scanDecline(interleaved).isDecline());
+  }
+
   CASE("an empty axis is trivially fine");
   {
     ScanFacts f = facts({});
@@ -139,7 +154,7 @@ int main() {
     f.regBits = {{0, 16}};
     f.numWarps = 4;
     f.regCount = 2;
-    CHECK_EQ(spreadReach(f), 8);
+    CHECK_EQ(reachOf(f), 8);
     CHECK_EQ((int)localRegBits(f), 0);
     CHECK_EQ(planScan(f).windowRegs, 1);
 
@@ -150,7 +165,7 @@ int main() {
     both.regBits = {{0, 1}, {1, 2}, {2, 512}};
     both.numWarps = 4;
     both.regCount = 8;
-    CHECK_EQ(spreadReach(both), 256);
+    CHECK_EQ(reachOf(both), 256);
     CHECK_EQ((int)localRegBits(both), 2);
     CHECK_EQ(planScan(both).windowRegs, 4);
     CHECK(planScan(both).usable);
@@ -158,7 +173,7 @@ int main() {
     ScanFacts alone;
     alone.regBits = {{0, 1}, {1, 2}};
     alone.regCount = 4;
-    CHECK_EQ(spreadReach(alone), 0);
+    CHECK_EQ(reachOf(alone), 0);
     CHECK_EQ((int)localRegBits(alone), 2);
   }
 

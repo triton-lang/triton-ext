@@ -57,32 +57,39 @@ struct ShuffleNames : ThreadNames {
 
 // Linear permutations become an XOR chain over the set bits of the lane id;
 // anything else needs a lookup table, since there is no closed form.
-inline msl::Expr *srcLaneExpr(msl::Context &c, const ShufflePlan &p,
-                              const ShuffleNames &nm) {
-  if (!p.linearLanePerm)
-    return c.subscript(c.var(nm.table), c.var(nm.laneId));
+inline msl::Expr *srcLaneExprFor(msl::Context &c, const ShufflePerm &sp,
+                                 const msl::Str &tableName,
+                                 const msl::Str &laneId) {
+  if (!sp.linear)
+    return c.subscript(c.var(tableName), c.var(laneId));
 
-  msl::Expr *acc = p.laneOffset ? c.lit((int64_t)p.laneOffset) : nullptr;
+  msl::Expr *acc = sp.offset ? c.lit((int64_t)sp.offset) : nullptr;
 
-  bool identityBasis = p.laneBasis.size() > 0;
-  for (std::size_t b = 0; b < p.laneBasis.size(); ++b)
-    identityBasis = identityBasis && p.laneBasis[b] == (int32_t)(1u << b);
+  bool identityBasis = sp.basis.size() > 0;
+  for (std::size_t b = 0; b < sp.basis.size(); ++b)
+    identityBasis = identityBasis && sp.basis[b] == (int32_t)(1u << b);
   if (identityBasis)
-    return acc ? c.binary(msl::BinOp::Xor, c.var(nm.laneId), acc)
-               : (msl::Expr *)c.var(nm.laneId);
+    return acc ? c.binary(msl::BinOp::Xor, c.var(laneId), acc)
+               : (msl::Expr *)c.var(laneId);
 
-  for (std::size_t b = 0; b < p.laneBasis.size(); ++b) {
-    if (p.laneBasis[b] == 0)
+  for (std::size_t b = 0; b < sp.basis.size(); ++b) {
+    if (sp.basis[b] == 0)
       continue;
-    msl::Expr *bit =
-        c.binary(msl::BinOp::And,
-                 c.binary(msl::BinOp::Shr, c.var(nm.laneId), c.lit((int64_t)b)),
-                 c.lit(1));
+    msl::Expr *bit = c.binary(
+        msl::BinOp::And,
+        c.binary(msl::BinOp::Shr, c.var(laneId), c.lit((int64_t)b)), c.lit(1));
     msl::Expr *term =
-        c.binary(msl::BinOp::Mul, bit, c.lit((int64_t)p.laneBasis[b]));
+        c.binary(msl::BinOp::Mul, bit, c.lit((int64_t)sp.basis[b]));
     acc = acc ? c.binary(msl::BinOp::Xor, acc, term) : term;
   }
   return acc ? acc : c.lit(0);
+}
+
+inline msl::Expr *srcLaneExpr(msl::Context &c, const ShufflePlan &p,
+                              const ShuffleNames &nm) {
+  if (p.perms.empty())
+    return c.var(nm.laneId);
+  return srcLaneExprFor(c, p.perms.front(), nm.table, nm.laneId);
 }
 
 // Returns the names holding the result. A pure rebind returns the source names
@@ -102,20 +109,25 @@ emitShuffle(msl::Context &c, msl::Block &body, const ShufflePlan &p,
     return out;
   }
 
-  // `usable()` admits at most one distinct permutation among the shuffling
-  // registers, so one table and one lane index serve all of them.
-  const std::vector<int32_t> *perm = p.shufflePerm();
-  if (!perm)
-    return out;
-  if (!p.linearLanePerm) {
-    msl::SmallVec<msl::Expr *, 4> lanes;
-    for (int32_t l : *perm)
-      lanes.push_back(c.lit((int64_t)l));
-    body.push_back(
-        c.arrayDecl(msl::Context::i32(), nm.table, std::move(lanes)));
+  // One lane index (and table, if non-linear) per unique permutation.
+  std::vector<msl::Str> laneVars;
+  laneVars.reserve(p.perms.size());
+  for (std::size_t pi = 0; pi < p.perms.size(); ++pi) {
+    const ShufflePerm &sp = p.perms[pi];
+    const msl::Str suffix = pi == 0 ? msl::Str() : "_" + std::to_string(pi);
+    const msl::Str tabName = nm.table + suffix;
+    const msl::Str slName = nm.srcLane + suffix;
+    if (!sp.linear) {
+      msl::SmallVec<msl::Expr *, 4> lanes;
+      for (int32_t l : sp.lanes)
+        lanes.push_back(c.lit((int64_t)l));
+      body.push_back(
+          c.arrayDecl(msl::Context::i32(), tabName, std::move(lanes)));
+    }
+    body.push_back(c.declStmt(msl::Context::i32(), slName,
+                              srcLaneExprFor(c, sp, tabName, nm.laneId)));
+    laneVars.push_back(slName);
   }
-  body.push_back(
-      c.declStmt(msl::Context::i32(), nm.srcLane, srcLaneExpr(c, p, nm)));
 
   for (std::size_t r = 0; r < p.steps.size(); ++r) {
     const ShuffleStep &s = p.steps[r];
@@ -123,10 +135,11 @@ emitShuffle(msl::Context &c, msl::Block &body, const ShufflePlan &p,
       out.push_back(srcNames[s.srcReg]);
       continue;
     }
-    body.push_back(
-        c.declStmt(mslTypeOf(elem), dstNames[r],
-                   shuffleOf(c, msl::builtin::simd::Shuffle, elem,
-                             srcNames[s.srcReg], c.var(nm.srcLane))));
+    const int pi = s.permIndex >= 0 ? s.permIndex : 0;
+    body.push_back(c.declStmt(mslTypeOf(elem), dstNames[r],
+                              shuffleOf(c, msl::builtin::simd::Shuffle, elem,
+                                        srcNames[s.srcReg],
+                                        c.var(laneVars[(std::size_t)pi]))));
     out.push_back(dstNames[r]);
   }
   return out;

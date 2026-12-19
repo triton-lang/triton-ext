@@ -3,6 +3,7 @@
 #define AGPU_EMIT_ATOMIC_H
 
 #include "agpu/core/Names.h"
+#include "agpu/core/Units.h"
 #include "agpu/emit/EmitElection.h"
 #include "agpu/emit/Prelude.h"
 #include "agpu/msl/Builtins.h"
@@ -84,25 +85,21 @@ inline void emitAtomicBody(msl::Context &c, msl::Block &body,
 }
 
 // The excluded threads still hold their initialiser, so a reader of the
-// result would see zero. The winner publishes and every thread reads back.
-// Both barriers sit outside the election: a threadgroup_barrier under
-// divergent control flow is undefined in Metal.
+// result would see zero. A lane-only election broadcasts inside the warp via
+// `simd_shuffle`; a warp-crossing election publishes through threadgroup
+// scratch with barriers outside the election.
 inline void emitElectedBroadcast(msl::Context &c, msl::Block &body,
                                  const AtomicPlan &p, const AtomicNames &nm) {
-  if (nm.scratch.empty() || !p.election.crossesWarp())
+  if (!p.election.any())
     return;
-  msl::Expr *slot = c.subscript(c.var(nm.scratch), c.lit(0));
-  // Leading barrier so a reader still on the previous round has finished
-  // with the slot before the winner overwrites it.
-  body.push_back(c.barrier());
-  msl::Block publish;
-  publish.push_back(c.assign(slot, c.var(nm.result)));
-  c.guardedInto(body, electionExpr(c, p.election, nm), std::move(publish));
-  body.push_back(c.barrier());
-  body.push_back(c.assign(c.var(nm.result), slot));
-  // Closes the scratch epoch: the pool overlays this slot with other regions,
-  // so a later write there must not overtake this read.
-  body.push_back(c.barrier());
+  if (!p.election.crossesWarp()) {
+    const bool isBf16 = p.resultIsElement() && p.packedElem == bf16();
+    emitLaneBroadcast(c, body, p.election, nm.result, isBf16, nm);
+    return;
+  }
+  if (nm.scratch.empty())
+    return;
+  emitElectedScratchBroadcast(c, body, p.election, nm.scratch, nm.result, nm);
 }
 
 // `cond` is ANDed with the election: a masked atomic on a replicated address
@@ -113,11 +110,13 @@ inline void emitAtomic(msl::Context &c, msl::Block &body, const AtomicPlan &p,
   if (!p.usable())
     return;
   // A device seq_cst fence inside the election crashes the AGX3 compiler, and
-  // a barrier there would be divergent: both sit outside it.
-  if (p.fences.before || p.fresh)
-    body.push_back(deviceFence(c));
+  // a barrier there would be divergent: both sit outside it. Under Release,
+  // the threadgroup Device barrier runs before the fence so sibling threads'
+  // prior device writes are ordered before the elected thread publishes them.
   if (p.fences.before)
     body.push_back(c.barrier(msl::Barrier::Scope::Device));
+  if (p.fences.before || p.fresh)
+    body.push_back(deviceFence(c));
   msl::Block inner;
   emitAtomicBody(c, inner, p, ptr, value, nm);
   c.guardedInto(body, c.allOf(cond, electionExpr(c, p.election, nm)),

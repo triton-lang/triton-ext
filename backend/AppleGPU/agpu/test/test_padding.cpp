@@ -53,7 +53,7 @@ int main() {
     const TileView v = stagedTileView(128, 32, 4, true, colRuns);
     CHECK_EQ(v.strideAt(0), 38);
     CHECK_EQ(stagedTileBytes(128, 32, 4, true, colRuns).count(),
-             v.cosizeElems() * 4);
+             alignPoolBytes(v.cosizeElems() * 4));
   }
 
   CASE("a pitch that saves store passes only as fast as it adds read passes "
@@ -100,7 +100,7 @@ int main() {
     f.aStageDims = {basis({1, 2, 0, 0}, {4, 8, 16, 32, 64}),
                     basis({0, 0, 8, 16}, {0, 0, 0, 0, 0})};
     const StageBytes s = planStageBytes(f);
-    CHECK_EQ(s.a.count(), (127 * 38 + 32) * 4);
+    CHECK_EQ(s.a.count(), alignPoolBytes((127 * 38 + 32) * 4));
     CHECK(stagedAView(f) == stagedTileView(128, 32, 4, true,
                                            {f.aStageDims, f.numWarps,
                                             stagedFragmentReads(f, true)}));

@@ -36,61 +36,43 @@ inline msl::BinOp epilogueOperator(EpilogueBinOp op) {
   return msl::BinOp::Add;
 }
 
-// One step applied to `acc`, or null when the op is not an epilogue op.
-inline msl::Expr *epilogueExpr(msl::Context &c, const EpilogueStep &step,
-                               msl::Expr *acc, ElemType elem = f32()) {
-  if (!acc)
+// Typed epilogue step renderer: no string table lookups during emission.
+inline msl::Expr *epilogueExpr(msl::Context &c, EpilogueOp op, msl::Expr *rhs,
+                               msl::Expr *acc, ElemType elem = f32(),
+                               MathPolicy policy = MathPolicy::Strict) {
+  if (!acc || !op.valid())
     return nullptr;
 
-  if (EpilogueBinOp bin; epilogueBinOpOf(step.op, bin)) {
-    if (!step.rhs)
+  if (op.isBinary()) {
+    if (!rhs)
       return nullptr;
-    switch (bin) {
+    switch (op.bin) {
+    case EpilogueBinOp::PreciseDiv:
+      return mathExpr(c, MathFn2::Divide, elem, acc, rhs, MathPolicy::Strict);
+    case EpilogueBinOp::Div:
+      return mathExpr(c, MathFn2::Divide, elem, acc, rhs, policy);
     case EpilogueBinOp::Max:
     case EpilogueBinOp::MaxPropagate:
-      return minMaxExprOf(c, MathFn2::Max, elem, acc, step.rhs,
-                          bin == EpilogueBinOp::MaxPropagate);
+      return minMaxExprOf(c, MathFn2::Max, elem, acc, rhs,
+                          op.bin == EpilogueBinOp::MaxPropagate, policy);
     case EpilogueBinOp::Min:
     case EpilogueBinOp::MinPropagate:
-      return minMaxExprOf(c, MathFn2::Min, elem, acc, step.rhs,
-                          bin == EpilogueBinOp::MinPropagate);
+      return minMaxExprOf(c, MathFn2::Min, elem, acc, rhs,
+                          op.bin == EpilogueBinOp::MinPropagate, policy);
     default:
       break;
     }
-    return c.binary(epilogueOperator(bin), acc, step.rhs);
+    return c.binary(epilogueOperator(op.bin), acc, rhs);
   }
 
-  if (MathFn fn; epilogueUnaryFnOf(step.op, fn))
-    return mathExpr(c, fn, elem, acc);
-
-  return nullptr;
+  return mathExpr(c, op.unary, elem, acc, policy);
 }
 
-// A whole chain, applied in order: each step consumes the previous result.
-inline msl::Expr *epilogueChain(msl::Context &c,
-                                const std::vector<EpilogueStep> &steps,
-                                msl::Expr *acc) {
-  msl::Expr *cur = acc;
-  for (const EpilogueStep &s : steps) {
-    cur = epilogueExpr(c, s, cur);
-    if (!cur)
-      return nullptr;
-  }
-  return cur;
-}
-
-// Whether a chain can be folded into the fragment loop. A transcendental is
-// correct to fold but costly: inside a K loop it runs once per step rather
-// than once per output.
-inline Decision epilogueDecision(const std::vector<EpilogueStep> &steps) {
-  for (const EpilogueStep &s : steps) {
-    if (!isEpilogueOp(s.op))
-      return Decision::declined("epilogue", "operation cannot be fused");
-    if (!isEpilogueBinary(s.op) && !isEpilogueUnary(s.op, /*fusableOnly=*/true))
-      return Decision::declined("epilogue",
-                                "operation is too costly to fold per step");
-  }
-  return Decision::emitted();
+// One step applied to `acc`, or null when the op is not an epilogue op.
+inline msl::Expr *epilogueExpr(msl::Context &c, const EpilogueStep &step,
+                               msl::Expr *acc, ElemType elem = f32(),
+                               MathPolicy policy = MathPolicy::Strict) {
+  return epilogueExpr(c, epilogueOpOf(step.op), step.rhs, acc, elem, policy);
 }
 
 } // namespace agpu

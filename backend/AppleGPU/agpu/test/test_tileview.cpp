@@ -195,5 +195,40 @@ int main() {
     CHECK_EQ(bCol.cosizeElems(), K * N);
   }
 
+  CASE("cosizeElems scales tileStride by groupDim stride and checks padding");
+  {
+    agpu::Swizzle sw;
+    sw.vec = 2;
+    sw.perPhase = 1;
+    sw.maxPhase = 4;
+    sw.phaseDim = 1;
+    sw.groupDim = 0;
+    sw.groupExtent = 8;
+    sw.tileStride = 8;
+    // Transposed: groupDim=0 has stride 16, tiles=2 across extent 16.
+    TileView t({16, 16}, {16, 1}, sw);
+    int64_t maxOff = 0;
+    for (int64_t r = 0; r < 16; ++r)
+      for (int64_t c = 0; c < 16; ++c)
+        maxOff = std::max(maxOff, t.offsetOf({r, c}));
+    CHECK(t.cosizeElems() > maxOff);
+
+    // originAt on a padded view subtracts the unpadded linear offset.
+    TileView padded = TileView::rowMajor({16, 16});
+    agpu::Padding pad;
+    pad.rules.push_back({16, 4});
+    padded.setPadding(pad);
+    TileView shifted = padded.originAt({1, 0});
+    CHECK_EQ(shifted.offsetOf({1, 0}), 0);
+    CHECK_EQ(shifted.offsetOf({1, 1}), 1);
+
+    // operator== distinguishes padding and swizzle extent/tileStride.
+    CHECK(padded != TileView::rowMajor({16, 16}));
+    TileView t2 = t;
+    sw.tileStride = 16;
+    t2.setSwizzle(sw);
+    CHECK(t != t2);
+  }
+
   return ::agpu_test::report("TileView");
 }

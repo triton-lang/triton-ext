@@ -16,10 +16,14 @@ namespace mlir::triton::applegpu::bridge {
 namespace am = agpu::msl;
 
 void PoolLedger::carve(const PoolNeed &need, int64_t floor) {
+  auto alignUp = [](int64_t x, int64_t a) { return ((x + a - 1) / a) * a; };
   current_.clear();
-  int64_t at = floor;
+  const int64_t alignedFloor = alignUp(floor, agpu::kTGPoolAlignBytes);
+  int64_t at = alignedFloor;
   for (const PoolNeed::Region &r : need.regions) {
-    const int64_t offset = r.atBase ? floor : at;
+    const int64_t align = r.alignment();
+    const int64_t offset =
+        r.atBase ? alignUp(alignedFloor, align) : alignUp(at, align);
     std::size_t found = regions_.size();
     bool nameTaken = false;
     for (std::size_t i = 0; i < regions_.size(); ++i) {
@@ -45,7 +49,7 @@ void PoolLedger::carve(const PoolNeed &need, int64_t floor) {
     }
     current_[r.name] = found;
     if (!r.atBase)
-      at += r.alignedBytes();
+      at = offset + r.alignedBytes();
   }
 }
 
@@ -98,8 +102,8 @@ static llvm::ArrayRef<int32_t> transposeOrderOf(Operation *op) {
 PoolNeed AgpuEmitter::dotPoolNeed(Operation *dot, const DotShape &shape,
                                   const agpu::DotFacts &f) {
   PoolNeed need;
-  // Through the emitter's own planFor, so the carve and the handler plan
-  // against one budget.
+  // Through the emitter's own planFor (without poisoning `dotPlanCache` during
+  // `scanPool` or pre-loop queries before operand scalars are bound).
   const agpu::Plan plan = agpu_.planFor(f);
   const agpu::MmaNames mnm;
 
@@ -123,11 +127,24 @@ PoolNeed AgpuEmitter::dotPoolNeed(Operation *dot, const DotShape &shape,
 
   // Otherwise the plan's numbers: staged operands with bank pad and fragment
   // alignment, and C's reservation, a whole tile when it fits and a band when
-  // it does not.
-  if (plan.stage.a > agpu::Bytes(0) && !body_.residentBuf.count({dot, 0}))
-    need.add(mnm.poolA, aElem, plan.stage.a.count());
-  if (plan.stage.b > agpu::Bytes(0) && !body_.residentBuf.count({dot, 1}))
-    need.add(mnm.poolB, bElem, plan.stage.b.count());
+  // it does not. When ping-pong double buffering is active for this K-loop
+  // dot, double each per-iteration staged operand buffer so consecutive trips
+  // write disjoint TG slots with 1 barrier per K-step.
+  const auto dbIt = body_.doubleBuf.find(dot);
+  const BodyState::DoubleBufState *db =
+      dbIt != body_.doubleBuf.end() ? &dbIt->second : nullptr;
+  if (plan.stage.a > agpu::Bytes(0) && !body_.residentBuf.count({dot, 0})) {
+    const int64_t bytes = (db && db->stageA)
+                              ? db->aElems * agpu::byteWidthOf(aElem) * 2
+                              : plan.stage.a.count();
+    need.add(mnm.poolA, aElem, bytes);
+  }
+  if (plan.stage.b > agpu::Bytes(0) && !body_.residentBuf.count({dot, 1})) {
+    const int64_t bytes = (db && db->stageB)
+                              ? db->bElems * agpu::byteWidthOf(bElem) * 2
+                              : plan.stage.b.count();
+    need.add(mnm.poolB, bElem, bytes);
+  }
   // Size and placement both come from the plan: a fused C overlays the
   // operands at the pool's base.
   const agpu::Plan::CPoolRegion cRegion = plan.cPoolRegion();
@@ -135,7 +152,8 @@ PoolNeed AgpuEmitter::dotPoolNeed(Operation *dot, const DotShape &shape,
     need.add(mnm.poolC, plan.cPoolElem(), cRegion.bytes,
              cRegion.overlaysOperands);
   if (plan.edgeScratch > agpu::Bytes(0))
-    need.add(mnm.poolE, agpu::f32(), plan.edgeScratch.count());
+    need.add(mnm.poolE, agpu::f32(), plan.edgeScratch.count(),
+             /*atBase=*/true);
   return need;
 }
 
@@ -245,31 +263,140 @@ PoolNeed AgpuEmitter::poolNeedOf(Operation *op) {
 
 // Clamping a window's start moves the whole tile only when nothing else
 // carries the row it came from: `start` must be `x * c` with the multiply
-// the only use of `x`. Otherwise part of the tile keeps the unclamped row
-// and the overlap it stores twice differs.
-static bool clampShiftsWholeTile(Value start) {
+// the only use of `x`, the epilogue must not read any device window (which
+// would race/double-accumulate on overlapping in-place RMW such as C += A@B),
+// and `start` must not feed any side-effecting op outside this dot's store.
+static bool epilogueHasWindowRead(const DotShape &shape) {
+  for (const DrainStepFact &s : shape.cSteps) {
+    if (s.kind == DrainStepFact::Operand::Window)
+      return true;
+    for (const DrainBranchLinkFact &l : s.branch)
+      if (l.kind == DrainBranchLinkFact::Operand::Window)
+        return true;
+  }
+  return false;
+}
+
+static bool clampShiftsWholeTile(Value start, Operation *allowedStore) {
   auto mul = start ? start.getDefiningOp<arith::MulIOp>() : arith::MulIOp{};
   if (!mul)
     return false;
   for (Value x : {mul.getLhs(), mul.getRhs()})
     if (!matchPattern(x, m_Constant()) && !x.hasOneUse())
       return false;
+  llvm::SmallVector<Value, 8> work{start};
+  llvm::DenseSet<Operation *> seen;
+  while (!work.empty()) {
+    Value cur = work.pop_back_val();
+    for (Operation *u : cur.getUsers()) {
+      if (!seen.insert(u).second)
+        continue;
+      if (u == allowedStore)
+        continue;
+      if (isa<triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+              triton::AtomicStoreOp, triton::PrintOp, triton::AssertOp,
+              triton::CallOp>(u))
+        return false;
+      if (u->getNumRegions() > 0)
+        return false;
+      for (Value res : u->getResults())
+        work.push_back(res);
+    }
+  }
   return true;
 }
 
 void AgpuEmitter::scanPool(triton::FuncOp func) {
   // The scan plans the unrolled build; a rolled rebuild replans its own dots.
   rollK_ = false;
+
+  // Record static live threadgroup allocations first so dot planning
+  // (`clampOf_` and `planResidentOperands`) sees the real remaining budget.
+  func.walk([&](gpu::LocalAllocOp a) {
+    auto mt = cast<gpu::MemDescType>(a.getResult().getType());
+    const std::optional<agpu::ElemType> e = elemTypeOf(mt.getElementType());
+    int64_t elems = 0;
+    if (const std::optional<agpu::TileView> view = tileViewOfMemDesc(mt)) {
+      elems = view->cosizeElems();
+    } else {
+      elems = 1;
+      for (int64_t d : mt.getShape())
+        elems *= d;
+    }
+    agpu_.pool.live(agpu::Bytes(elems * (e ? agpu::byteWidthOf(*e) : 1)));
+  });
+
+  // `liveBuffer` deduplicates atomic/CAS broadcast scratch per `(name, type)`
+  // by taking the max slot count; mirror that here instead of summing per op.
+  struct LiveScratchKey {
+    std::string name;
+    agpu::ElemType elem;
+    int64_t slots = 0;
+  };
+  std::vector<LiveScratchKey> sharedScratch;
+  const auto recordSharedScratch = [&](std::string_view name,
+                                       agpu::ElemType elem, int64_t slots) {
+    if (slots <= 0)
+      return;
+    for (LiveScratchKey &entry : sharedScratch) {
+      if (entry.name == name && entry.elem == elem) {
+        entry.slots = std::max(entry.slots, slots);
+        return;
+      }
+    }
+    sharedScratch.push_back(LiveScratchKey{std::string(name), elem, slots});
+  };
+
+  func.walk([&](triton::AtomicRMWOp rmw) {
+    const std::optional<agpu::ElemType> e =
+        elemTypeOf(rmw.getResult().getType());
+    const agpu::ThreadElection elect = agpu::electFor(spreadOf(rmw.getPtr()));
+    if (e)
+      recordSharedScratch(agpu::atomicScratchKey(), *e,
+                          elect.broadcastSlots(numWarps()));
+  });
+
+  func.walk([&](triton::AtomicCASOp cas) {
+    const std::optional<agpu::ElemType> e =
+        elemTypeOf(cas.getResult().getType());
+    const agpu::ThreadElection elect = agpu::electFor(spreadOf(cas.getPtr()));
+    if (e)
+      recordSharedScratch("casscr", *e, elect.broadcastSlots(numWarps()));
+  });
+
+  for (const LiveScratchKey &entry : sharedScratch)
+    agpu_.pool.live(agpu::Bytes(entry.slots * agpu::byteWidthOf(entry.elem)));
+
+  // Timeout polls with a uniform pointer emit one `threadgroup bool` per
+  // unique (non-replica) register into `body_.liveDecls`.
+  func.walk([&](triton::AtomicPollOp poll) {
+    if (!poll.getTimeout() || !spreadOf(poll.getPtr()).uniformPtr)
+      return;
+    int64_t flags = 1;
+    if (auto ptrTy = dyn_cast<RankedTensorType>(poll.getPtr().getType())) {
+      agpu::ReplicaMap replicas;
+      replicas.regFree = freeBitsOf(gpu::toLinearLayout(ptrTy),
+                                    ptrTy.getContext(), lldim::Register);
+      flags = 0;
+      for (int64_t r = 0, n = registerCount(ptrTy); r < n; ++r)
+        if (!replicas.isReplica((int)r))
+          ++flags;
+    }
+    if (flags > 0)
+      agpu_.pool.live(agpu::Bytes(flags));
+  });
+
   // Recorded in the pre-pass because the scalar's definition is emitted before
   // the walk reaches the dot.
   func.walk([&](triton::DotOp dot) {
     const DotShape shape = dotShapeOf(dot);
     if (!agpu_.planFor(dotFactsOf(shape)).storesCDirect())
       return;
+    const bool hasWindow = epilogueHasWindowRead(shape);
     for (const WindowBounds::Clamp &cl : shape.cClamps) {
       if (clampPoison_.count(cl.start))
         continue;
-      if (!clampShiftsWholeTile(cl.start)) {
+      if (hasWindow || !clampShiftsWholeTile(cl.start, shape.cStore)) {
         clampOf_.erase(cl.start);
         clampPoison_.insert(cl.start);
         continue;
@@ -284,30 +411,24 @@ void AgpuEmitter::scanPool(triton::FuncOp func) {
     }
   });
 
-  // A ttg.local_alloc coexists with every operation's pool use, so its bytes
-  // go through the plan's live channel.
-  func.walk([&](gpu::LocalAllocOp a) {
-    auto mt = cast<gpu::MemDescType>(a.getResult().getType());
-    const std::optional<agpu::ElemType> e = elemTypeOf(mt.getElementType());
-    int64_t elems = 1;
-    for (int64_t d : mt.getShape())
-      elems *= d;
-    agpu_.pool.live(agpu::Bytes(elems * (e ? agpu::byteWidthOf(*e) : 1)));
-  });
-
-  func.walk([&](triton::AtomicRMWOp rmw) {
-    const std::optional<agpu::ElemType> e =
-        elemTypeOf(rmw.getResult().getType());
-    if (e && agpu::electFor(spreadOf(rmw.getPtr())).crossesWarp())
-      agpu_.pool.live(agpu::Bytes(agpu::byteWidthOf(*e)));
-  });
-
   planResidentOperands(func);
 }
 
 void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
   if (!func.isPublic())
     return;
+  // Re-planning for a different `rollK_` replaces this function's resident
+  // entries and live-byte contribution rather than stacking on top of them.
+  llvm::erase_if(residents_, [&](const ResidentOperand &r) {
+    return r.dot && r.dot->getParentOfType<triton::FuncOp>() == func;
+  });
+  if (auto prevIt = funcResidentLive_.find(func.getOperation());
+      prevIt != funcResidentLive_.end()) {
+    const int64_t curLive = agpu_.pool.plan().live.count();
+    agpu_.pool.setLive(
+        agpu::Bytes(std::max<int64_t>(0, curLive - prevIt->second)));
+    prevIt->second = 0;
+  }
   directInvariantA_.clear();
   planSeedGrants(func);
   std::vector<ResidentOperand> found;
@@ -326,7 +447,7 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
       return;
     const bool pad = plan.padStagedOperands();
     for (int which = 0; which < 2; ++which) {
-      if (which == 0 && f.aDirect)
+      if ((which == 0 && f.aDirect) || (which == 1 && f.bDirect))
         continue;
       const agpu::Bytes stage = which == 0 ? plan.stage.a : plan.stage.b;
       const Value source = throughLayoutChange(dot->getOperand(which));
@@ -450,8 +571,9 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
   for (ResidentOperand r : found)
     perLoop[r.loop.getOperation()].insert(r.buffer);
   std::vector<ResidentOperand> chosen = fit(found);
-  if (!agpu::cost::gainsResidency(peakWith(found, 0) + live,
-                                  peakWith(chosen, buffers) + live, threads)) {
+  if (!agpu::cost::gainsResidency(
+          peakWith(found, 0) + live, peakWith(chosen, buffers) + live, threads,
+          agpu::cost::RegisterBand{}, agpu_.deviceProfile)) {
     llvm::erase_if(found, [&](ResidentOperand r) {
       return perLoop[r.loop.getOperation()].size() < 2;
     });
@@ -482,9 +604,9 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
     llvm::erase_if(without, [&](const ResidentOperand &c) {
       return c.buffer == r.buffer;
     });
-    if (agpu::cost::gainsResidency(peakWhere(chosen, {}) + live,
-                                   peakWhere(without, readers) + live,
-                                   threads)) {
+    if (agpu::cost::gainsResidency(
+            peakWhere(chosen, {}) + live, peakWhere(without, readers) + live,
+            threads, agpu::cost::RegisterBand{}, agpu_.deviceProfile)) {
       chosen = std::move(without);
       directInvariantA_.insert(readers.begin(), readers.end());
     }
@@ -507,17 +629,23 @@ void AgpuEmitter::planResidentOperands(triton::FuncOp func) {
           }))
         readers.insert(c.dot);
     if (!readers.empty() &&
-        agpu::cost::gainsResidency(peakWhere(chosen, {}) + live,
-                                   peakWhere(chosen, readers) + live, threads))
+        agpu::cost::gainsResidency(
+            peakWhere(chosen, {}) + live, peakWhere(chosen, readers) + live,
+            threads, agpu::cost::RegisterBand{}, agpu_.deviceProfile))
       directInvariantA_.insert(readers.begin(), readers.end());
   }
 
   std::set<int> reserved;
+  int64_t addedLive = 0;
   for (const ResidentOperand &r : chosen) {
-    if (reserved.insert(r.buffer).second)
+    if (reserved.insert(r.buffer).second) {
       agpu_.pool.live(agpu::Bytes(r.bytes));
+      addedLive += r.bytes;
+    }
     residents_.push_back(r);
   }
+  funcResidentLive_[func.getOperation()] = addedLive;
+  funcPeakPool_.erase(func.getOperation());
 }
 
 // Before residency, so resident operands are planned against the pool the
@@ -567,7 +695,8 @@ void AgpuEmitter::planSeedGrants(triton::FuncOp func) {
           n = g.need;
       peak = std::max(peak, n);
     }
-    return agpu::cost::certainResidency(peak + live, threads);
+    return agpu::cost::certainResidency(
+        peak + live, threads, agpu::cost::RegisterBand{}, agpu_.deviceProfile);
   };
   const int64_t without = residency();
   for (const Grant &g : offers)
@@ -636,6 +765,101 @@ void AgpuEmitter::stageResidentOperands(scf::ForOp loop) {
   cur_->push_back(mc.barrier());
 }
 
+// Single-barrier ping-pong TG double-buffering for a K-loop whose sole pool
+// consumer is one Fused dot. Doubles the per-iteration staged operand
+// buffer(s) when doing so fits within the TG budget and preserves residency.
+Operation *AgpuEmitter::planDoubleBuffer(scf::ForOp loop) {
+  if (!body_.declaresThreadgroup)
+    return nullptr;
+
+  Block *blk = loop.getBody();
+  triton::DotOp soloDot;
+  for (Operation &op : *blk) {
+    if (auto d = dyn_cast<triton::DotOp>(&op)) {
+      if (soloDot)
+        return nullptr;
+      soloDot = d;
+      continue;
+    }
+    // Any nested control flow or other pool user in the loop could share the
+    // pool floor and clobber the ping-pong slots.
+    if (op.getNumRegions() > 0 || !poolNeedOf(&op).regions.empty())
+      return nullptr;
+  }
+  if (!soloDot)
+    return nullptr;
+
+  const DotShape shape = dotShapeOf(soloDot);
+  if (!shape.aTy)
+    return nullptr;
+  const agpu::Plan plan = agpu_.planFor(dotFactsOf(shape));
+  if (plan.kind != agpu::Plan::Kind::Fused)
+    return nullptr;
+
+  const bool stageA =
+      plan.stage.a > agpu::Bytes(0) && !body_.residentBuf.count({soloDot, 0});
+  const bool stageB =
+      plan.stage.b > agpu::Bytes(0) && !body_.residentBuf.count({soloDot, 1});
+  if (!stageA && !stageB)
+    return nullptr;
+
+  const auto alignUp = [](int64_t x, int64_t a) {
+    return ((x + a - 1) / a) * a;
+  };
+  const bool stagePad = plan.padStagedOperands();
+  const agpu::ElemType aElem = stagedElemOf(plan, shape.aElem);
+  const agpu::ElemType bElem = stagedElemOf(plan, shape.bElem);
+  const int64_t aElemBytes = agpu::byteWidthOf(aElem);
+  const int64_t bElemBytes = agpu::byteWidthOf(bElem);
+  const int64_t aAlignElems =
+      std::max<int64_t>(1, agpu::kTGPoolAlignBytes / aElemBytes);
+  const int64_t bAlignElems =
+      std::max<int64_t>(1, agpu::kTGPoolAlignBytes / bElemBytes);
+
+  const int64_t aElems =
+      stageA ? alignUp(agpu::stagedAView(plan.facts, stagePad).cosizeElems(),
+                       aAlignElems)
+             : 0;
+  const int64_t bElems =
+      stageB ? alignUp(agpu::stagedBView(plan.facts, stagePad).cosizeElems(),
+                       bAlignElems)
+             : 0;
+
+  const int64_t singleAB =
+      (stageA ? alignUp(plan.stage.a.count(), agpu::kTGPoolAlignBytes) : 0) +
+      (stageB ? alignUp(plan.stage.b.count(), agpu::kTGPoolAlignBytes) : 0);
+  const int64_t doubleAB =
+      (stageA ? alignUp(aElems * aElemBytes * 2, agpu::kTGPoolAlignBytes) : 0) +
+      (stageB ? alignUp(bElems * bElemBytes * 2, agpu::kTGPoolAlignBytes) : 0);
+
+  const int64_t cOverlay = plan.cPoolRegion().bytes;
+  const int64_t edgeBytes = plan.edgeScratch.count();
+  const int64_t floor = alignUp(body_.poolFloor, agpu::kTGPoolAlignBytes);
+  const int64_t singlePeak = floor + std::max({singleAB, cOverlay, edgeBytes});
+  const int64_t doublePeak = floor + std::max({doubleAB, cOverlay, edgeBytes});
+  const int64_t live = agpu_.pool.plan().live.count();
+
+  if (doublePeak + live > agpu::kTGResidentBudgetBytes)
+    return nullptr;
+
+  const auto band = agpu::cost::RegisterBand::forFragments(plan.facts.nFrag(),
+                                                           plan.facts.numWarps);
+  if (agpu::cost::losesResidency(singlePeak + live, doublePeak + live,
+                                 agpu::threadsFor(numWarps()), band,
+                                 agpu_.deviceProfile))
+    return nullptr;
+
+  BodyState::DoubleBufState st;
+  st.ppVar = "pp" + std::to_string(body_.ppSeq++) + body_.scope;
+  st.stageA = stageA;
+  st.stageB = stageB;
+  st.aElems = aElems;
+  st.bElems = bElems;
+  st.totalBytes = doublePeak;
+  body_.doubleBuf[soloDot.getOperation()] = std::move(st);
+  return soloDot.getOperation();
+}
+
 // `threadgroup T *name = (threadgroup T *)(pool + off);` per used region.
 am::Block AgpuEmitter::poolDecls() {
   am::Context &mc = agpu_.context();
@@ -653,23 +877,36 @@ am::Block AgpuEmitter::poolDecls() {
   return out;
 }
 
-am::Str AgpuEmitter::liveBuffer(const am::Str &name, agpu::ElemType elem) {
+am::Str AgpuEmitter::liveBuffer(const am::Str &name, agpu::ElemType elem,
+                                int64_t count) {
   if (!body_.declaresThreadgroup)
     return {};
+  const int64_t need = std::max<int64_t>(1, count);
   const am::Type ty =
       agpu::mslTypeOf(elem).inAddrSpace(am::AddrSpace::Threadgroup);
   bool nameTaken = false;
-  for (const LiveBuffer &b : body_.liveBuffers) {
+  for (std::size_t i = 0; i < body_.liveBuffers.size(); ++i) {
+    LiveBuffer &b = body_.liveBuffers[i];
     if (b.name != name)
       continue;
-    if (b.elem == ty)
+    if (b.elem == ty) {
+      if (need > b.count) {
+        b.count = need;
+        for (am::Stmt *s : body_.liveDecls)
+          if (s && s->kind == am::StmtKind::ArrayDecl) {
+            auto *ad = static_cast<am::ArrayDecl *>(s);
+            if (ad->name == b.decl)
+              ad->count = need;
+          }
+      }
       return b.decl;
+    }
     nameTaken = true;
   }
   const am::Str decl =
       nameTaken ? name + "_" + std::to_string(body_.liveBuffers.size()) : name;
-  body_.liveDecls.push_back(agpu_.context().arrayDecl(ty, decl, 1));
-  body_.liveBuffers.push_back({name, ty, decl});
+  body_.liveDecls.push_back(agpu_.context().arrayDecl(ty, decl, need));
+  body_.liveBuffers.push_back({name, ty, need, decl});
   return decl;
 }
 

@@ -36,11 +36,21 @@ inline bool provablySame(const CoordSet &a, const CoordSet &b) {
          a.base == b.base;
 }
 
-// An offset overlapping the free mask invalidates.
+// An additive offset `k` stays exact in the bit-mask lattice when `k` touches
+// no free bits and no carry from `base + k` can enter or cross `freeMask`.
 inline CoordSet offsetBy(const CoordSet &s, int32_t k) {
   if (!s.valid || (k & s.freeMask))
     return unknownCoords();
-  return CoordSet{s.base ^ k, s.freeMask, true};
+  const uint32_t base = static_cast<uint32_t>(s.base);
+  const uint32_t uk = static_cast<uint32_t>(k);
+  const uint32_t freeM = static_cast<uint32_t>(s.freeMask);
+  // Any carry into a free bit (or out of a free bit when its lower bits add)
+  // makes the shifted set non-affine in the bit-mask lattice.
+  const uint32_t sum = base + uk;
+  const uint32_t sumHi = (base | freeM) + uk;
+  if (((sum ^ sumHi) & ~freeM) != 0 || ((sum ^ base ^ uk) & freeM) != 0)
+    return unknownCoords();
+  return CoordSet{static_cast<int32_t>(sum), s.freeMask, true};
 }
 
 // Over-approximated to the smallest lattice element containing both.

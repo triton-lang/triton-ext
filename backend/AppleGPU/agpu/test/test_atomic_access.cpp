@@ -183,7 +183,7 @@ int main() {
     const std::string out = render(body);
     CHECK_HAS(out, "atomic_compare_exchange_weak_explicit");
     CHECK_HAS(out, "while (");
-    CHECK_HAS(out, "~(255 << sh)");
+    CHECK_HAS(out, "~(255u << sh)");
   }
 
   CASE("a 64-bit store assigns through the volatile pointer");
@@ -194,8 +194,18 @@ int main() {
         accessOf(intOf(64), AtomicAccess::Store), MemOrder::Relaxed);
     emitAtomicStoreValue(c, body, p, "p", "v", nm);
     const std::string out = render(body);
-    CHECK_HAS(out, "*p = v");
+    CHECK_HAS(out, "*p = (ulong)v");
     CHECK_LACKS(out, "atomic_store_explicit");
+  }
+
+  CASE("a 64-bit float store bitcasts through ulong for volatile ulong*");
+  {
+    msl::Context c;
+    msl::Block body;
+    AtomicAccessPlan p = planAtomicAccess(accessOf(f64(), AtomicAccess::Store),
+                                          MemOrder::Relaxed);
+    emitAtomicStoreValue(c, body, p, "p", "v", nm);
+    CHECK_HAS(render(body), "*p = as_type<ulong>(v)");
   }
 
   return ::agpu_test::report("AtomicAccess");

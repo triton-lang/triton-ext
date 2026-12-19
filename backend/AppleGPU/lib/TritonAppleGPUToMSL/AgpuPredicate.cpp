@@ -117,7 +117,7 @@ void AgpuEmitter::planPredicatedArms(Block &block) {
     if (!isa<RankedTensorType>(cond.getType()) ||
         !isSimdgroupUniform(axisInfo(), cond))
       continue;
-    PredicatedArms p;
+    BodyState::PredicatedArms p;
     for (unsigned arm : {1u, 2u})
       p.cones[arm - 1] = armCone(&op, arm, claimed);
     if (p.cones[0].empty() && p.cones[1].empty())
@@ -125,14 +125,14 @@ void AgpuEmitter::planPredicatedArms(Block &block) {
     for (const std::vector<Operation *> &cone : p.cones)
       for (Operation *o : cone) {
         claimed.insert(o);
-        deferred_.insert(o);
+        body_.deferred.insert(o);
       }
-    predicated_[&op] = std::move(p);
+    body_.predicated[&op] = std::move(p);
   }
 }
 
 agpu::Decision AgpuEmitter::emitPredicatedSelect(Operation *sel) {
-  const PredicatedArms &p = predicated_.find(sel)->second;
+  const BodyState::PredicatedArms &p = body_.predicated.find(sel)->second;
   am::Context &c = agpu_.context();
 
   std::vector<am::Str> conds;

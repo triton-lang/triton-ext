@@ -19,10 +19,8 @@ int main() {
     CHECK(p.kind == ConvertKind::None);
 
     msl::Context c;
-    msl::Block body;
-    auto out = emitConvert(c, body, p, {"v0", "v1"}, {"d0", "d1"}, f32());
-    CHECK_EQ(body.size(), 0u);
-    CHECK_EQ(out[0], std::string("v0"));
+    msl::Expr *v = c.var("v0");
+    CHECK(convertExpr(c, p, v, f32()) == v);
   }
 
   CASE("a widening conversion is a plain cast");
@@ -32,9 +30,7 @@ int main() {
     CHECK(!p.needsHelper());
 
     msl::Context c;
-    msl::Block body;
-    emitConvert(c, body, p, {"v0"}, {"d0"}, f32());
-    CHECK_HAS(render(body), "(float)v0");
+    CHECK_HAS(render(convertExpr(c, p, c.var("v0"), f32())), "(float)v0");
   }
 
   CASE("an int-to-float conversion is a cast");
@@ -75,9 +71,8 @@ int main() {
     CHECK(p.needsHelper());
 
     msl::Context c;
-    msl::Block body;
-    emitConvert(c, body, p, {"v0"}, {"d0"}, f16());
-    CHECK_HAS(render(body), "__agpu_rtz_half(v0)");
+    CHECK_HAS(render(convertExpr(c, p, c.var("v0"), f16())),
+              "__agpu_rtz_half(v0)");
   }
 
   CASE("rounding only matters when the conversion narrows");
@@ -130,13 +125,14 @@ int main() {
     CHECK(!fp8KindOf(f32()));
 
     msl::Context c;
-    msl::Block a, b;
-    emitConvert(c, a, planConvert(f32(), e4m3(), Rounding::Default), {"v"},
-                {"d"}, e4m3());
-    emitConvert(c, b, planConvert(f32(), e5m2(), Rounding::Default), {"v"},
-                {"d"}, e5m2());
-    CHECK_HAS(render(a), "__agpu_f32_to_e4m3");
-    CHECK_HAS(render(b), "__agpu_f32_to_e5m2");
+    CHECK_HAS(
+        render(convertExpr(c, planConvert(f32(), e4m3(), Rounding::Default),
+                           c.var("v"), e4m3())),
+        "__agpu_f32_to_e4m3");
+    CHECK_HAS(
+        render(convertExpr(c, planConvert(f32(), e5m2(), Rounding::Default),
+                           c.var("v"), e5m2())),
+        "__agpu_f32_to_e5m2");
   }
 
   CASE("the bias variants are their own distinct encodings");
@@ -149,13 +145,14 @@ int main() {
     CHECK(!(e5b16() == e5m2()));
 
     msl::Context c;
-    msl::Block a, b;
-    emitConvert(c, a, planConvert(f32(), e4b8(), Rounding::Default), {"v"},
-                {"d"}, e4b8());
-    emitConvert(c, b, planConvert(e5b16(), f32(), Rounding::Default), {"v"},
-                {"d"}, f32());
-    CHECK_HAS(render(a), "__agpu_f32_to_e4b8");
-    CHECK_HAS(render(b), "__agpu_e5b16_to_f32");
+    CHECK_HAS(
+        render(convertExpr(c, planConvert(f32(), e4b8(), Rounding::Default),
+                           c.var("v"), e4b8())),
+        "__agpu_f32_to_e4b8");
+    CHECK_HAS(
+        render(convertExpr(c, planConvert(e5b16(), f32(), Rounding::Default),
+                           c.var("v"), f32())),
+        "__agpu_e5b16_to_f32");
   }
 
   CASE("each fp8 encoding pulls in its own helper and no other");
@@ -310,6 +307,22 @@ int main() {
     std::ostringstream os;
     printPrelude(os, h);
     CHECK(os.str().find(convertHelperName(p)) != std::string::npos);
+  }
+
+  CASE("integer-to-bf16 stays a direct cast (no f32 double rounding), while "
+       "float-to-bf16 uses the RTNE helper");
+  {
+    CHECK(planConvert(i64(), bf16(), Rounding::Default).kind ==
+          ConvertKind::Cast);
+    ElemType u64Ty = i64();
+    u64Ty.isUnsigned = true;
+    CHECK(planConvert(u64Ty, bf16(), Rounding::Default).kind ==
+          ConvertKind::Cast);
+    CHECK(planConvert(i32(), bf16(), Rounding::Default).kind ==
+          ConvertKind::Cast);
+    const ConvertPlan h2b = planConvert(f16(), bf16(), Rounding::Default);
+    CHECK(h2b.kind == ConvertKind::NarrowRtne);
+    CHECK(h2b.widensOperand);
   }
 
   return ::agpu_test::report("Convert");

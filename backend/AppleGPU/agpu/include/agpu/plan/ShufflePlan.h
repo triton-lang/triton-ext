@@ -21,6 +21,7 @@ namespace agpu {
 struct ShuffleStep {
   int srcReg = 0;
   std::vector<int32_t> srcLane; // indexed by destination lane
+  int permIndex = -1; // index into ShufflePlan::perms, or -1 if identity
 
   // A plain register rebind: every lane reads its own.
   bool identity() const {
@@ -29,6 +30,14 @@ struct ShuffleStep {
         return false;
     return true;
   }
+};
+
+// One distinct non-identity lane permutation shared by the steps that use it.
+struct ShufflePerm {
+  std::vector<int32_t> lanes;
+  bool linear = false;
+  std::vector<int32_t> basis;
+  int32_t offset = 0;
 };
 
 // Whether one permutation is linear over GF(2): `srcLane[l]` is the xor of
@@ -64,33 +73,18 @@ inline bool permIsLinear(const std::vector<int32_t> &perm,
 
 struct ShufflePlan {
   std::vector<ShuffleStep> steps;
+  std::vector<ShufflePerm> perms;
   bool linearLanePerm = false;
   std::vector<int32_t> laneBasis;
   int32_t laneOffset = 0; // where lane 0 lands
 
-  // The lane index is built once, so every shuffling register must want the
-  // same permutation. Identity steps emit no shuffle and never read it.
-  bool usable() const {
-    if (steps.empty())
-      return false;
-    const std::vector<int32_t> *perm = nullptr;
-    for (const ShuffleStep &s : steps) {
-      if (s.identity())
-        continue;
-      if (perm && *perm != s.srcLane)
-        return false;
-      perm = &s.srcLane;
-    }
-    return true;
-  }
+  // Any non-empty in-warp plan is usable: each distinct non-identity lane
+  // permutation gets its own lane index variable.
+  bool usable() const { return !steps.empty(); }
 
-  // The permutation the shuffling registers read, or null when none does.
-  // Not `steps[0]`: it may be an identity step.
+  // The first non-identity permutation, or null when every step is identity.
   const std::vector<int32_t> *shufflePerm() const {
-    for (const ShuffleStep &s : steps)
-      if (!s.identity())
-        return &s.srcLane;
-    return nullptr;
+    return perms.empty() ? nullptr : &perms.front().lanes;
   }
 
   // Every step reads its own lane: the conversion is a rename.
@@ -126,11 +120,31 @@ planShuffle(const std::vector<int> &srcRegs,
     for (int32_t l : laneMaps[r])
       if (l < 0 || l >= (int32_t)kWarpSize)
         return ShufflePlan();
-    p.steps.push_back(ShuffleStep{srcRegs[r], laneMaps[r]});
+    ShuffleStep st{srcRegs[r], laneMaps[r], -1};
+    if (!st.identity()) {
+      int pi = -1;
+      for (std::size_t i = 0; i < p.perms.size(); ++i)
+        if (p.perms[i].lanes == st.srcLane) {
+          pi = (int)i;
+          break;
+        }
+      if (pi < 0) {
+        ShufflePerm sp;
+        sp.lanes = st.srcLane;
+        sp.linear = permIsLinear(sp.lanes, sp.basis, sp.offset);
+        pi = (int)p.perms.size();
+        p.perms.push_back(std::move(sp));
+      }
+      st.permIndex = pi;
+    }
+    p.steps.push_back(std::move(st));
   }
 
-  if (const std::vector<int32_t> *perm = p.shufflePerm())
-    p.linearLanePerm = permIsLinear(*perm, p.laneBasis, p.laneOffset);
+  if (!p.perms.empty()) {
+    p.linearLanePerm = p.perms.front().linear;
+    p.laneBasis = p.perms.front().basis;
+    p.laneOffset = p.perms.front().offset;
+  }
   return p;
 }
 

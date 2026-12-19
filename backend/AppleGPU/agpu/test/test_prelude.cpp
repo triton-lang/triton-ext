@@ -163,7 +163,7 @@ int main() {
     CHECK(out.find("while ((m & 0x8u) == 0u)") != std::string::npos);
   }
 
-  CASE("e4m3 saturates below its NaN slot, e5m2 to its infinity");
+  CASE("e4m3 and e5m2 saturate overflow and infinity to their largest finite");
   {
     HelperSet h;
     h.add(Helper::Fp8PackE4M3);
@@ -171,7 +171,10 @@ int main() {
     const std::string out = prelude(h);
     CHECK_HAS(out, "ex >= 16 || ex == 15 && mant > 0x600000u");
     CHECK_HAS(out, "sgn | 0x7eu");
-    CHECK_HAS(out, "sgn | 0x7cu");
+    CHECK_HAS(out, "ex >= 31 || ex == 30 && mant > 0x600000u");
+    CHECK_HAS(out, "sgn | 0x7bu");
+    CHECK_HAS(out, "mant ? 0x7fu : 0x7eu");
+    CHECK_HAS(out, "mant ? 0x7eu : 0x7bu");
   }
 
   CASE("round-toward-zero saturates to the largest finite half");
@@ -401,14 +404,19 @@ int main() {
     const std::string body = helperSource(Helper::DivF);
     CHECK_HAS(body, "a / b");
     CHECK_HAS(body, helperName(Helper::SoftDivF));
-    CHECK_HAS(body, "metal::min3");
+    CHECK_HAS(body, "0x7fffffu");
+    CHECK_HAS(body, "0x800000u");
     CHECK_HAS(body, "__builtin_expect(near, 0)");
 
     const std::string soft = helperSource(Helper::SoftDivF);
+    CHECK_HAS(soft, "__attribute__((noinline))");
     CHECK_HAS(soft, "fa / fb");
     CHECK_HAS(soft, "metal::fma(-q, fb, fa)");
     CHECK_HAS(soft, "0x3f800000u");
     CHECK_LACKS(soft, "ulong");
+
+    const std::string sfma = helperSource(Helper::SoftFma);
+    CHECK_HAS(sfma, "__attribute__((noinline))");
   }
 
   CASE("an f32 or bf16 relation pulls in its key; half and NaN tests do not");
@@ -426,18 +434,23 @@ int main() {
     CHECK(!other.any());
   }
 
-  CASE("a key is the magnitude, negated under the sign bit");
+  CASE("a key is the magnitude, negated branchlessly under the sign bit");
   {
     const std::string f = helperSource(Helper::F32Key);
     CHECK_HAS(f, "as_type<uint>(x)");
     CHECK_HAS(f, "0x7fffffff");
-    CHECK_HAS(f, "0x80000000");
-    CHECK_HAS(f, "-m");
+    CHECK_HAS(f, "u >> 31u");
+    CHECK_HAS(f, "(m ^ s) - s");
 
     const std::string b = helperSource(Helper::Bf16Key);
     CHECK_HAS(b, "as_type<ushort>(x)");
     CHECK_HAS(b, "0x7fff");
-    CHECK_HAS(b, "0x8000");
+    CHECK_HAS(b, "u >> 15u");
+    CHECK_HAS(b, "(m ^ s) - s");
+
+    const std::string mn = helperSource(Helper::F32MaxNan);
+    CHECK_HAS(mn, "__agpu_f32_max_nan");
+    CHECK_HAS(mn, "metal::isnan(a) || metal::isnan(b)");
   }
 
   CASE("sqrt is the precise one, with a soft path for subnormals");
@@ -494,6 +507,115 @@ int main() {
     CHECK_HAS(mx, "__agpu_f32_key(a) >= __agpu_f32_key(b) ? a : b");
     CHECK_HAS(helperSource(Helper::Bf16Min),
               "__agpu_bf16_key(a) <= __agpu_bf16_key(b) ? a : b");
+  }
+
+  CASE("cbrt guards infinities so the Newton step does not yield NaN");
+  {
+    const std::string body = helperSource(Helper::Cbrt);
+    CHECK_HAS(body, "metal::isinf(a)");
+  }
+
+  CASE("rtz bfloat quiets low-payload NaNs so they do not become inf");
+  {
+    const std::string body = helperSource(Helper::RtzBfloat);
+    CHECK_HAS(body, "0x7fffffffu");
+    CHECK_HAS(body, "0x7f800000u");
+    CHECK_HAS(body, "0x40u");
+  }
+
+  CASE("every helper in Helpers.def renders non-empty balanced MSL, caches, "
+       "and declares all callees in order");
+  {
+    HelperSet all;
+    for (int i = 0; i < (int)Helper::Count; ++i) {
+      const Helper h = static_cast<Helper>(i);
+      all.add(h);
+      const std::string &s1 = helperSource(h);
+      const std::string &s2 = helperSource(h);
+      CHECK(&s1 == &s2); // cached by identity
+      CHECK(!s1.empty());
+      CHECK_HAS(s1, helperName(h));
+      int depth = 0;
+      for (char ch : s1) {
+        if (ch == '{')
+          ++depth;
+        else if (ch == '}')
+          --depth;
+      }
+      CHECK_EQ(depth, 0);
+      // Every other helper referenced in `s1` must be pulled in by
+      // `HelperSet::add(h)` and must precede `h` in emission order.
+      HelperSet single;
+      single.add(h);
+      for (int j = 0; j < (int)Helper::Count; ++j) {
+        if (j == i)
+          continue;
+        const std::string callee =
+            std::string(helperName(static_cast<Helper>(j))) + "(";
+        if (s1.find(callee) != std::string::npos) {
+          CHECK(single.has(static_cast<Helper>(j)));
+          CHECK(j < i);
+        }
+      }
+    }
+    static constexpr std::uint64_t kSnapshots[] = {
+        0x5f1e4c42c7a01c99ull, // 0 __agpu_atomic_rmw_f32
+        0x9a427a0a609552acull, // 1 __agpu_erf
+        0x7690571c4d362d57ull, // 2 __agpu_cbrt
+        0x9c5afd715d37c9bcull, // 3 __agpu_rtne_int_half
+        0xe6246a639a00e1c7ull, // 4 __agpu_rtne_int_bfloat
+        0xf1b49f16ec11010dull, // 5 __agpu_rtne_half
+        0xeb3cb6400002e3cbull, // 6 __agpu_rtne_bfloat
+        0xbc91849e9cd886bcull, // 7 __agpu_rtz_half
+        0x2e5f3a966cd426e3ull, // 8 __agpu_rtz_bfloat
+        0x8f9cae44f156ede0ull, // 9 __agpu_atomic_rmw_packed16
+        0x3f63bc7ddc57e1b9ull, // 10 __agpu_f32_to_e4m3
+        0x2d6ad4bde1be22e4ull, // 11 __agpu_e4m3_to_f32
+        0xbddc847b6dd50f4full, // 12 __agpu_f32_to_e5m2
+        0x6b63556bf1ad5d5bull, // 13 __agpu_e5m2_to_f32
+        0x7201d6028f2a6899ull, // 14 __agpu_f32_to_e4b8
+        0x13e7da1913d39faeull, // 15 __agpu_e4b8_to_f32
+        0xef29cd8e5eda5673ull, // 16 __agpu_f32_to_e5b16
+        0x450e59489271dc92ull, // 17 __agpu_e5b16_to_f32
+        0xde8271ceef554936ull, // 18 __agpu_e2m1_to_f32
+        0x1ab95f42d01badc3ull, // 19 __agpu_print_append
+        0x4d2be968ee0a16caull, // 20 __agpu_assert_record
+        0x914209e10ac5d8b2ull, // 21 __agpu_f64_to_f32
+        0xcea9c0ae84eb84eaull, // 22 __agpu_soft_fma
+        0x093e5f02a347a161ull, // 23 __agpu_fma
+        0xe0684f1ca568d11bull, // 24 __agpu_soft_div
+        0xb5c0036da7fd22e7ull, // 25 __agpu_div
+        0x67e6d0e752c2792aull, // 26 __agpu_sqrt
+        0xf2d90484f33246ccull, // 27 __agpu_soft_mul
+        0x6a6274b2377cd9d8ull, // 28 __agpu_bf16_soft_mul
+        0x7027ca456911ef23ull, // 29 __agpu_f32_key
+        0x453f6840a19e4068ull, // 30 __agpu_bf16_key
+        0x7137cf02cd567900ull, // 31 __agpu_f32_unkey
+        0x6914ba8362f8f483ull, // 32 __agpu_f32_min
+        0x6255255fa2fae95bull, // 33 __agpu_f32_max
+        0x8ad7836684a52b23ull, // 34 __agpu_bf16_min
+        0xe4f065836344b47full, // 35 __agpu_bf16_max
+        0x9987bdaef978cba0ull, // 36 __agpu_f32_min_nan
+        0xbd2087af1c2eeb4cull, // 37 __agpu_f32_max_nan
+        0x41383828506d1e58ull, // 38 __agpu_bf16_min_nan
+        0x08baf56e1367a0bcull, // 39 __agpu_bf16_max_nan
+    };
+    static_assert(sizeof(kSnapshots) / sizeof(kSnapshots[0]) ==
+                  static_cast<std::size_t>(Helper::Count));
+    for (int i = 0; i < (int)Helper::Count; ++i) {
+      std::uint64_t hash = 0xcbf29ce484222325ull;
+      for (unsigned char ch : helperSource(static_cast<Helper>(i))) {
+        hash ^= ch;
+        hash *= 0x100000001b3ull;
+      }
+      CHECK_EQ(hash, kSnapshots[i]);
+    }
+    std::ostringstream os;
+    printPrelude(os, all);
+    const std::string full = os.str();
+    CHECK(full.size() > 5000);
+    for (int i = 0; i < (int)Helper::Count; ++i)
+      CHECK_HAS(full, helperName(static_cast<Helper>(i)));
   }
 
   return ::agpu_test::report("Prelude");

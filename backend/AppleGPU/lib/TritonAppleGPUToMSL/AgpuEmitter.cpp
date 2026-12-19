@@ -1,9 +1,12 @@
 #include "AgpuEmitter.h"
+#include "AgpuEnums.h"
 #include "AgpuLog.h"
+#include "AgpuOpTables.h"
 
 #include "agpu/core/Names.h"
 #include "agpu/emit/EmitPrune.h"
 #include "agpu/msl/Printer.h"
+#include "agpu/msl/ShuffleSelect.h"
 #include "agpu/msl/ValueNumber.h"
 #include "agpu/plan/Vestigial.h"
 
@@ -56,20 +59,89 @@ std::vector<ConstantValue> constantsOf(arith::ConstantOp k) {
 }
 } // namespace
 
-void AgpuEmitter::registerHandlers() {
-  registerArithHandlers();
-  registerValueHandlers();
-  registerRebindHandler();
-  registerCallHandler();
-  registerTileHandlers();
-  registerInterleaveHandler();
-  registerDotHandler();
-  registerRangeHandler();
-  registerAddPtrHandler();
-  registerAtomicHandlers();
-  registerMemoryHandler();
-  registerMemDescHandler();
-  registerBarrierHandler();
+agpu::Decision AgpuEmitter::dispatchOp(Operation *op,
+                                       const agpu::OpView &view) {
+  // Typed MLIR op dispatch: O(1) TypeSwitch + constexpr table probes,
+  // avoiding runtime DispatchTable registration and linear predicate scans.
+  const agpu::Decision typed =
+      llvm::TypeSwitch<Operation *, agpu::Decision>(op)
+          .Case<arith::CmpIOp>([&](auto) { return emitCompareOp(view); })
+          .Case<arith::CmpFOp>([&](auto) { return emitCompareFOp(view); })
+          .Case<arith::SelectOp>([&](auto) { return emitSelectOp(view); })
+          .Case<arith::NegFOp>([&](auto) { return emitNegateOp(view); })
+          .Case<arith::ConstantOp>([&](auto) { return emitConstantOp(view); })
+          .Case<triton::ElementwiseInlineAsmOp>(
+              [&](auto) { return emitLibdeviceFmaOp(view); })
+          .Case<triton::GetProgramIdOp, triton::GetNumProgramsOp>(
+              [&](auto) { return emitGridQueryOp(view); })
+          .Case<triton::SplatOp>([&](auto) { return emitSplatOp(view); })
+          .Case<triton::MakeRangeOp>(
+              [&](auto) { return emitMakeRangeOp(view); })
+          .Case<triton::ExpandDimsOp, triton::BroadcastOp, gpu::ConvertLayoutOp,
+                triton::TransOp, triton::ReshapeOp>(
+              [&](auto) { return emitRebindOp(view); })
+          .Case<triton::UnsplatOp>([&](auto) { return emitUnsplatOp(view); })
+          .Case<gpu::Fp4ToFpOp>([&](auto) { return emitFp4ToFpOp(view); })
+          .Case<triton::JoinOp, triton::SplitOp>(
+              [&](auto) { return emitJoinSplitOp(view); })
+          .Case<triton::CallOp>([&](auto) { return emitCallOp(view); })
+          .Case<triton::HistogramOp>(
+              [&](auto) { return emitHistogramOp(view); })
+          .Case<triton::GatherOp>([&](auto) { return emitGatherOp(view); })
+          .Case<triton::DotOp>([&](auto) { return emitDotOp(view); })
+          .Case<triton::AddPtrOp>([&](auto) { return emitAddPtrOp(view); })
+          .Case<triton::LoadOp, triton::StoreOp>(
+              [&](auto) { return emitMemoryOp(view); })
+          .Case<gpu::BarrierOp>([&](auto) { return emitBarrierOp(view); })
+          .Case<triton::AtomicRMWOp>(
+              [&](auto) { return emitAtomicRmwOp(view); })
+          .Case<triton::AtomicLoadOp>([&](auto) {
+            return emitAtomicAccessOp(view, agpu::AtomicAccess::Load);
+          })
+          .Case<triton::AtomicStoreOp>([&](auto) {
+            return emitAtomicAccessOp(view, agpu::AtomicAccess::Store);
+          })
+          .Case<triton::AtomicCASOp>(
+              [&](auto) { return emitAtomicCasOp(view); })
+          .Case<triton::AtomicPollOp>(
+              [&](auto) { return emitAtomicPollOp(view); })
+          .Case<gpu::LocalAllocOp>([&](auto) {
+            return view.results.size() != 1
+                       ? declined("ttg.local_alloc", "expected one result")
+                       : emitLocalAlloc(view);
+          })
+          .Case<gpu::LocalLoadOp>([&](auto) {
+            return (view.operands.size() != 1 || view.results.size() != 1)
+                       ? declined("ttg.local_load",
+                                  "unexpected operand or result count")
+                       : emitLocalLoad(view);
+          })
+          .Case<gpu::LocalStoreOp>([&](auto) {
+            return view.operands.size() != 2
+                       ? declined("ttg.local_store", "unexpected operand count")
+                       : emitLocalStore(view);
+          })
+          .Case<gpu::MemDescSubsliceOp, gpu::MemDescIndexOp>(
+              [&](auto) { return emitMemDescViewOp(view); })
+          .Default([](auto) { return agpu::Decision::notMine(); });
+  if (!typed.keepLooking())
+    return typed;
+
+  if (view.name == "ub.poison")
+    return emitPoisonOp(view);
+  if (view.name == kBarrier)
+    return emitBarrierOp(view);
+  if (agpu::EwOp ew; ewOpFor(view.name, ew))
+    return emitElementwiseOp(view);
+  if (agpu::MathFn fn; mathFnFor(view.name, fn))
+    return emitMath1Op(view);
+  if (math2For(view.name))
+    return emitMath2Op(view);
+  if (math3For(view.name))
+    return emitMath3Op(view);
+  if (castFor(view.name))
+    return emitCastOp(view);
+  return agpu::Decision::notMine();
 }
 
 int64_t AgpuEmitter::numWarps() const {
@@ -199,8 +271,7 @@ agpu::Decision AgpuEmitter::walkOp(Operation *op) {
   if (agpu_.gates.on(agpu::Gate::TraceOps))
     traceOp(op, view);
 
-  std::string who;
-  return emitted(table_.runNamed(view, who), op, view.name);
+  return emitted(dispatchOp(op, view), op, view.name);
 }
 
 agpu::OpView AgpuEmitter::opViewOf(Operation *op) {
@@ -298,10 +369,10 @@ agpu::Decision AgpuEmitter::walkBlock(Block &block, am::Block &out) {
   for (Operation &op : block) {
     // By name: `hasTrait` compares a TypeID the plugin and the host generate
     // separately, so it answers false wherever they do not share one.
-    if (agpu::isTerminator(opName(&op)) || deferred_.count(&op))
+    if (agpu::isTerminator(opName(&op)) || body_.deferred.count(&op))
       continue;
     const agpu::Decision d =
-        predicated_.count(&op) ? emitPredicatedSelect(&op) : walkOp(&op);
+        body_.predicated.count(&op) ? emitPredicatedSelect(&op) : walkOp(&op);
     if (!d.ok())
       return d;
   }
@@ -359,17 +430,37 @@ agpu::BuiltBody AgpuEmitter::buildKernelBody(Region &region) {
   for (am::Stmt *s : body)
     out.push_back(s);
 
-  am::reuseEqualValues(out);
+  // Seed kernel builtin params so pure calls reading tid/tgid/tgcount/etc.
+  // participate in value numbering and CSE.
+  const agpu::KernelNames knm;
+  const am::Type u3 = am::Type::vector(am::Scalar::U32, 3);
+  const am::Type u16 = am::Type::scalar(am::Scalar::U16);
+  const std::vector<std::pair<am::Str, am::Type>> kernelParams = {
+      {knm.threadgroupPos, u3},
+      {knm.threadId, u3},
+      {knm.gridSize, u3},
+      {knm.simdLaneId, u16},
+      {knm.simdGroupId, u16},
+      {knm.laneId, am::Context::i32()},
+      {knm.warpId, am::Context::i32()},
+  };
+  am::reuseEqualValues(agpu_.context(), out, kernelParams);
+  if (am::collapseMaskedShuffleSums(agpu_.context(), out, knm.laneId))
+    am::reuseEqualValues(agpu_.context(), out, kernelParams);
   // A convert_layout absorbed by a later dot leaves its scatter-barrier-gather
   // emitted but unread. Metal drops the dead registers but not the barriers.
   agpu::pruneDead(out);
-  agpu::pruneRedundantBarriers(out);
-  return agpu::BuiltBody{std::move(out), body_.pool.usedBytes()};
+  agpu::pruneRedundantBarriers(out, kernelParams);
+  return agpu::BuiltBody{std::move(out), body_.pool.usedBytes(),
+                         agpu_.pool.plan().live.count()};
 }
 
 LogicalResult AgpuEmitter::emit() {
   appendLog(agpu::Gate::DeclineLog, "(enter)\temit\n");
-  registerHandlers();
+
+  if (auto fam = mod_->getAttrOfType<IntegerAttr>(agpu::kGpuFamilyAttr))
+    agpu_.deviceProfile =
+        agpu::cost::DeviceProfile::forFamily((int)fam.getInt());
 
   llvm::DenseSet<StringRef> callTargets;
   mod_.walk([&](triton::CallOp call) {
@@ -380,6 +471,8 @@ LogicalResult AgpuEmitter::emit() {
   clampPoison_.clear();
   cDirectOf_.clear();
   residents_.clear();
+  funcResidentLive_.clear();
+  funcPeakPool_.clear();
   for (auto func : mod_.getOps<triton::FuncOp>())
     scanPool(func);
 
@@ -401,7 +494,10 @@ LogicalResult AgpuEmitter::emit() {
       return failure();
     }
     facts.numWarps = numWarps();
-    facts.debug.print = printBindingOf(func);
+    facts.profile = agpu_.deviceProfile;
+    facts.coreBudget = agpu_.deviceProfile.tgCoreBudgetBytes;
+    facts.debug.print = agpu_.prints.prints() ? agpu::DebugBinding::Bound
+                                              : printBindingOf(func);
     // A callee's assert reaches the buffer through this kernel's parameter, so
     // the binding follows the module and not this body alone.
     facts.debug.assertion = agpu_.asserts.asserts() ? agpu::DebugBinding::Bound
@@ -428,8 +524,9 @@ LogicalResult AgpuEmitter::emit() {
     Block &entry = func.getBody().front();
 
     agpu_.addKernel(facts,
-                    [this, afterArgs, argPtrs, &entry, coherent = coherentArgs_,
-                     atomic = atomicArgs_,
+                    [this, func, afterArgs, argPtrs, &entry,
+                     coherent = coherentArgs_, atomic = atomicArgs_,
+                     plannedRollK = false,
                      declineMark = std::optional<std::size_t>(),
                      printMark = std::optional<std::size_t>(),
                      assertMark = std::optional<std::size_t>()](
@@ -437,6 +534,10 @@ LogicalResult AgpuEmitter::emit() {
                       coherentArgs_ = coherent;
                       atomicArgs_ = atomic;
                       rollK_ = rollK;
+                      if (rollK != plannedRollK) {
+                        planResidentOperands(func);
+                        plannedRollK = rollK;
+                      }
                       body_ = BodyState{afterArgs, argPtrs};
                       // Marking keeps earlier kernels' entries through this
                       // kernel's rebuild, and the second pass does not
@@ -464,8 +565,12 @@ LogicalResult AgpuEmitter::emit() {
     return failure();
   }
 
+  std::optional<bool> fpContract;
+  if (auto attr = mod_->getAttrOfType<IntegerAttr>(agpu::kFpFusionAttr))
+    fpContract = attr.getInt() != 0;
+
   std::ostringstream out;
-  const agpu::ModuleResult mr = agpu_.print(out);
+  const agpu::ModuleResult mr = agpu_.print(out, fpContract);
 
   if (agpu_.gates.on(agpu::Gate::FuncBudgetDebug)) {
     for (const agpu::KernelResult &kr : mr.kernels) {
@@ -503,6 +608,9 @@ LogicalResult AgpuEmitter::emit() {
     return failure();
   }
 
+  const auto i64 = mlir::IntegerType::get(mod_.getContext(), 64);
+  mod_->setAttr(agpu::kPoolBytesAttr,
+                mlir::IntegerAttr::get(i64, mr.pool.total().count()));
   os_ << out.str();
   return success();
 }

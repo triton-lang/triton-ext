@@ -89,30 +89,35 @@ inline void dropShadowingDecls(msl::Context &c, msl::Block &body,
 }
 
 // Sequential copies are wrong when a destination is also a source, e.g. a
-// self-branch with `(a, b) -> (b, a)`. The overlap test covers the whole edge,
-// since a cycle can be longer than two.
+// self-branch with `(a, b) -> (b, a)` or rebind-aliased variables sharing one
+// MSL name. Check overlap by MSL variable name across the whole edge.
 inline void emitEdgeCopies(msl::Context &c, msl::Block &body, const Edge &e,
                            const std::vector<ValueId> &params,
                            const RegionNames &nm, int &tmpCounter) {
-  bool overlaps = false;
-  for (ValueId src : e.args)
-    if (detail::contains(params, src))
-      overlaps = true;
+  msl::PtrSet<msl::Str> dstNames;
+  for (std::size_t i = 0; i < e.args.size() && i < params.size(); ++i)
+    for (const msl::Str &d : nm.namesOf(params[i]))
+      dstNames.insert(d);
 
-  // One parameter/argument pair is N copies; the overlap decision is per
-  // value.
+  bool overlaps = false;
+  for (std::size_t i = 0; i < e.args.size() && i < params.size(); ++i)
+    for (const msl::Str &s : nm.namesOf(e.args[i]))
+      if (dstNames.count(s))
+        overlaps = true;
+
   if (!overlaps) {
-    for (std::size_t i = 0; i < e.args.size(); ++i) {
+    for (std::size_t i = 0; i < e.args.size() && i < params.size(); ++i) {
       const ValueNames dst = nm.namesOf(params[i]);
       const ValueNames src = nm.namesOf(e.args[i]);
       for (std::size_t r = 0; r < dst.size() && r < src.size(); ++r)
-        body.push_back(c.assign(c.var(dst[r]), c.var(src[r])));
+        if (dst[r] != src[r])
+          body.push_back(c.assign(c.var(dst[r]), c.var(src[r])));
     }
     return;
   }
 
   std::vector<ValueNames> tmps;
-  for (std::size_t i = 0; i < e.args.size(); ++i) {
+  for (std::size_t i = 0; i < e.args.size() && i < params.size(); ++i) {
     ValueNames held;
     for (const msl::Str &s : nm.namesOf(e.args[i])) {
       const msl::Str t = "__phi" + std::to_string(tmpCounter++);
@@ -121,7 +126,7 @@ inline void emitEdgeCopies(msl::Context &c, msl::Block &body, const Edge &e,
     }
     tmps.push_back(std::move(held));
   }
-  for (std::size_t i = 0; i < e.args.size(); ++i) {
+  for (std::size_t i = 0; i < e.args.size() && i < params.size(); ++i) {
     const ValueNames dst = nm.namesOf(params[i]);
     for (std::size_t r = 0; r < dst.size() && r < tmps[i].size(); ++r)
       body.push_back(c.assign(c.var(dst[r]), c.var(tmps[i][r])));
@@ -148,8 +153,10 @@ inline void emitTerminator(msl::Context &c, msl::Block &body,
                            msl::Expr *condition, int &tmpCounter) {
   switch (b.term) {
   case TermKind::Return:
-    // The loop's own test reads the state.
-    body.push_back(c.assign(c.var(nm.stateVar), c.lit(p.exitState)));
+    // If the block already ends in a `return` (e.g. a multi-return device fn),
+    // `state = exitState` would be unreachable.
+    if (body.empty() || body.back()->kind != msl::StmtKind::Return)
+      body.push_back(c.assign(c.var(nm.stateVar), c.lit(p.exitState)));
     return;
 
   case TermKind::Branch:

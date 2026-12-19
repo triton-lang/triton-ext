@@ -24,6 +24,9 @@ agpu::Decision AgpuEmitter::emitGatherOp(const agpu::OpView &o) {
   const int axis = (int)o.intAt(0);
   if (axis < 0 || axis >= srcTy.getRank())
     return declined("tt.gather", "the axis is out of range");
+  const int64_t axisExtent = srcTy.getShape()[axis];
+  if (axisExtent <= 0 || (axisExtent & (axisExtent - 1)) != 0)
+    return declined("tt.gather", "gather axis extent must be a power of two");
 
   const agpu::ElemType *elemP = elemOf(o.results[0]);
   if (!elemP)
@@ -49,7 +52,7 @@ agpu::Decision AgpuEmitter::emitGatherOp(const agpu::OpView &o) {
     cur_->push_back(mc.assign(
         mc.subscript(mc.var(buf),
                      agpu::offsetExprOf(mc, srcView, (int)r, srcCoords)),
-        mc.var(src.ops[0].at(r))));
+        mc.var(inIrType(o.operands[0], src.ops[0].at(r)))));
   cur_->push_back(mc.hardBarrier());
 
   const agpu::CoordSource resCoords = coordSourceOf(resTy);
@@ -90,6 +93,8 @@ agpu::Decision AgpuEmitter::emitGatherOp(const agpu::OpView &o) {
     bound.push_back(name);
   }
   agpu::emitGather(mc, *cur_, buf, offsets, outNames, *elemP);
+  // Close the read epoch so a later pool writer cannot race with slow warps.
+  cur_->push_back(mc.hardBarrier());
   body_.sym.bindRegs(o.results[0], std::move(bound));
   return agpu::Decision::emitted();
 }
@@ -108,10 +113,14 @@ agpu::Decision AgpuEmitter::emitHistogramOp(const agpu::OpView &o) {
     return declined("tt.histogram", "operand or result is not a tensor");
 
   // Threads differing only in bits that do not move the source index hold
-  // the same element; counting per thread would multiply every bin.
+  // the same element; counting per thread or per replica register would
+  // multiply every bin.
   const agpu::AddressSpread spread = spreadOf(src);
-  const agpu::HistogramPlan plan = agpu::planHistogram(
-      tileElemCount(resTy), numWarps(), spread.laneFree, spread.warpFree);
+  const unsigned regFree = freeBitsOf(gpu::toLinearLayout(srcTy),
+                                      srcTy.getContext(), lldim::Register);
+  const agpu::HistogramPlan plan =
+      agpu::planHistogram(tileElemCount(resTy), numWarps(), spread.laneFree,
+                          spread.warpFree, regFree);
 
   agpu::HistogramNames hnm;
   const am::Str region = body_.pool.use(hnm.bins);
@@ -120,7 +129,9 @@ agpu::Decision AgpuEmitter::emitHistogramOp(const agpu::OpView &o) {
 
   const am::Type binPtr =
       am::atomicPtr(am::Scalar::U32, am::AddrSpace::Threadgroup);
-  hnm.bins = region + "_a";
+  const std::string tag = std::to_string(o.results[0]) + body_.scope;
+  hnm.bins = region + "_a" + tag;
+  hnm.zi = "zi" + tag;
   cur_->push_back(
       mc.declStmt(binPtr, hnm.bins, mc.cast(binPtr, mc.var(region))));
 
@@ -159,28 +170,18 @@ agpu::Decision AgpuEmitter::emitHistogramOp(const agpu::OpView &o) {
   for (int64_t r = 0, n = registerCount(resTy); r < n; ++r) {
     const am::Str name = nameFor('h', o.results[0], r);
     am::Expr *idx = agpu::offsetExprOf(mc, resView, (int)r, resCoords);
+    // emitHistogramCount closed the atomic-increment epoch with a hardBarrier,
+    // so plain threadgroup loads from `region` are race-free and cheaper.
     cur_->push_back(mc.declStmt(
         agpu::mslTypeOf(*elemP), name,
-        mc.cast(agpu::mslTypeOf(*elemP),
-                mc.call(am::builtin::atomic::Load,
-                        {mc.addrOf(mc.subscript(mc.var(hnm.bins), idx)),
-                         mc.var(am::builtin::order::Relaxed)}))));
+        mc.cast(agpu::mslTypeOf(*elemP), mc.subscript(mc.var(region), idx))));
     names.push_back(name);
   }
+  // Close the bin-read epoch so subsequent pool writers cannot race with slow
+  // warps reading the histogram result.
+  cur_->push_back(mc.hardBarrier());
   body_.sym.bindRegs(o.results[0], std::move(names));
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerTileHandlers() {
-  table_.add("histogram",
-             agpu::forOps({"tt.histogram"}, [this](const agpu::OpView &o) {
-               return emitHistogramOp(o);
-             }));
-
-  table_.add("gather",
-             agpu::forOps({"tt.gather"}, [this](const agpu::OpView &o) {
-               return emitGatherOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

@@ -8,9 +8,17 @@ namespace mlir::triton::applegpu::bridge {
 namespace am = agpu::msl;
 
 static am::Expr *windowRowStartExpr(am::Context &c, const am::Str &name,
-                                    int64_t mod) {
+                                    int64_t mod,
+                                    const am::Str *modName = nullptr,
+                                    bool wideIndex = false) {
   am::Expr *e = c.var(name);
-  return mod ? c.binary(am::BinOp::Rem, e, c.lit(mod)) : e;
+  if (modName)
+    e = c.binary(am::BinOp::Rem, e, c.var(*modName));
+  else if (mod)
+    e = c.binary(am::BinOp::Rem, e, c.lit(mod));
+  if (wideIndex)
+    e = c.cast(am::Type::scalar(am::Scalar::I64), e);
+  return e;
 }
 
 agpu::Decision AgpuEmitter::baseOffsetExpr(const DeviceTile &t,
@@ -21,13 +29,15 @@ agpu::Decision AgpuEmitter::baseOffsetExpr(const DeviceTile &t,
   if (const auto off = body_.offsetOf.find({idOf(t.base), 0});
       off != body_.offsetOf.end())
     out = mc.var(off->second.name);
-  if (!t.baseOffset)
-    return agpu::Decision::emitted();
-  const am::Str *n = body_.sym.scalarName(idOf(t.baseOffset));
-  if (!n)
-    return declined("tt.dot",
-                    std::string(which) + "'s window base offset has no name");
-  out = out ? mc.binary(am::BinOp::Add, out, mc.var(*n)) : mc.var(*n);
+  for (Value bo : t.baseOffsets) {
+    if (!bo)
+      continue;
+    const am::Str *n = body_.sym.scalarName(idOf(bo));
+    if (!n)
+      return declined("tt.dot",
+                      std::string(which) + "'s window base offset has no name");
+    out = out ? mc.binary(am::BinOp::Add, out, mc.var(*n)) : mc.var(*n);
+  }
   return agpu::Decision::emitted();
 }
 
@@ -45,111 +55,127 @@ agpu::Decision AgpuEmitter::strideOf(const DeviceTile &t, const char *which,
   return agpu::Decision::emitted();
 }
 
-agpu::Decision AgpuEmitter::readADirect(const DotOperands &ops,
-                                        agpu::DotInputs &in) {
-  const am::Str *base = body_.sym.scalarName(idOf(ops.shape.aDevice.base));
+agpu::Decision AgpuEmitter::readOperandDirect(
+    const DeviceTile &tile, const agpu::ElemType &elem, Value operandVal,
+    const char *which, const char *ptrTag, agpu::OperandSource &out) {
+  const am::Str *base = body_.sym.scalarName(idOf(tile.base));
   if (!base)
-    return declined("tt.dot", "A is device-resident but its base has no name");
-  const agpu::Decision strideOk =
-      strideOf(ops.shape.aDevice, "A", in.a.leadingDim);
+    return declined("tt.dot",
+                    std::string(which) +
+                        " is device-resident but its base has no name");
+  const agpu::Decision strideOk = strideOf(tile, which, out.leadingDim);
   if (!strideOk.ok())
     return strideOk;
 
-  in.a.buffer = *base;
-  in.a.space = am::AddrSpace::Device;
+  out.buffer = *base;
+  out.space = am::AddrSpace::Device;
+  out.transpose = tile.transposed;
 
   // Window starting past the tensor corner: point one fresh pointer at it, so
   // the offset does not enter every fragment load.
   am::Expr *baseOff = nullptr;
-  if (const agpu::Decision d = baseOffsetExpr(ops.shape.aDevice, "A", baseOff);
-      !d.ok())
+  if (const agpu::Decision d = baseOffsetExpr(tile, which, baseOff); !d.ok())
     return d;
 
-  if (baseOff || ops.shape.aDevice.rowStart || ops.shape.aDevice.colStart) {
+  if (baseOff || tile.rowStart || tile.colStart) {
     am::Expr *off = baseOff;
-    if (ops.shape.aDevice.rowStart) {
-      const am::Str *rs =
-          body_.sym.scalarName(idOf(ops.shape.aDevice.rowStart));
+    if (tile.rowStart) {
+      const am::Str *rs = body_.sym.scalarName(idOf(tile.rowStart));
       if (!rs)
-        return declined("tt.dot", "A's window row offset has no name");
-      am::Expr *row = in.a.leadingDim.scale(
-          agpu_.context(), windowRowStartExpr(agpu_.context(), *rs,
-                                              ops.shape.aDevice.rowStartMod));
+        return declined("tt.dot", std::string(which) +
+                                      "'s window row offset has no name");
+      const am::Str *modName = nullptr;
+      if (tile.rowStartModVal) {
+        modName = body_.sym.scalarName(idOf(tile.rowStartModVal));
+        if (!modName)
+          return declined("tt.dot", std::string(which) +
+                                        "'s window row modulus has no name");
+      }
+      am::Expr *rowVal = windowRowStartExpr(
+          agpu_.context(), *rs, tile.rowStartMod, modName, tile.wideIndex);
+      am::Expr *row = tile.transposed
+                          ? rowVal
+                          : out.leadingDim.scale(agpu_.context(), rowVal);
       off = off ? agpu_.context().binary(am::BinOp::Add, off, row) : row;
     }
-    if (ops.shape.aDevice.colStart) {
-      const am::Str *cs =
-          body_.sym.scalarName(idOf(ops.shape.aDevice.colStart));
+    if (tile.colStart) {
+      const am::Str *cs = body_.sym.scalarName(idOf(tile.colStart));
       if (!cs)
-        return declined("tt.dot", "A's window column offset has no name");
-      am::Expr *col = agpu_.context().var(*cs);
+        return declined("tt.dot", std::string(which) +
+                                      "'s window column offset has no name");
+      am::Expr *colVal = agpu_.context().var(*cs);
+      if (tile.wideIndex)
+        colVal =
+            agpu_.context().cast(am::Type::scalar(am::Scalar::I64), colVal);
+      am::Expr *col = tile.transposed
+                          ? out.leadingDim.scale(agpu_.context(), colVal)
+                          : colVal;
       off = off ? agpu_.context().binary(am::BinOp::Add, off, col) : col;
     }
-    in.a.buffer = derivedDevicePointer(*base, off, ops.shape.aElem,
-                                       "pAdev" + std::to_string(body_.dotSeq));
-    in.a.space = am::AddrSpace::Device;
+    out.buffer = derivedDevicePointer(
+        *base, off, elem, std::string(ptrTag) + std::to_string(body_.dotSeq));
+    out.space = am::AddrSpace::Device;
   }
 
   // Counted from the window's first row, which the pointer above starts at.
-  const AxisBound &bound = ops.shape.aDevice.rowBound;
+  const AxisBound &bound = tile.rowBound;
   if (bound.present) {
     am::Context &mc = agpu_.context();
     const am::Str *l =
         bound.limit ? body_.sym.scalarName(idOf(bound.limit)) : nullptr;
     if (bound.limit && !l)
-      return declined("tt.dot", "A's row bound has no name");
+      return declined("tt.dot",
+                      std::string(which) + "'s row bound has no name");
     const am::Str *rs =
-        ops.shape.aDevice.rowStart
-            ? body_.sym.scalarName(idOf(ops.shape.aDevice.rowStart))
-            : nullptr;
-    if (ops.shape.aDevice.rowStart && !rs)
-      return declined("tt.dot", "A's window row offset has no name");
-    const auto limit = [&]() -> am::Expr * {
-      if (l)
-        return mc.var(*l);
-      return mc.lit(bound.constant);
-    };
+        tile.rowStart ? body_.sym.scalarName(idOf(tile.rowStart)) : nullptr;
+    if (tile.rowStart && !rs)
+      return declined("tt.dot",
+                      std::string(which) + "'s window row offset has no name");
     const auto fromWindow = [&](am::Expr *row) -> am::Expr * {
       if (rs)
         return mc.binary(am::BinOp::Sub, row, mc.var(*rs));
       return row;
     };
-    // A lane past the bound reads the last row in bounds, or the tensor's
-    // first when no row is: never outside the tensor.
-    in.a.rowsLeft = "rowsA" + std::to_string(body_.dotSeq);
-    in.a.lastRow = "lastA" + std::to_string(body_.dotSeq);
-    cur_->push_back(
-        mc.declStmt(am::Context::i32(), in.a.rowsLeft, fromWindow(limit())));
+    const bool wideBound = (bound.limit && elemOf(idOf(bound.limit)) &&
+                            elemOf(idOf(bound.limit))->bits > 32) ||
+                           (tile.rowStart && elemOf(idOf(tile.rowStart)) &&
+                            elemOf(idOf(tile.rowStart))->bits > 32);
+    const am::Type idxTy =
+        wideBound ? am::Type::scalar(am::Scalar::I64) : am::Context::i32();
+    const auto limitTyped = [&]() -> am::Expr * {
+      if (l)
+        return mc.var(*l);
+      return mc.lit(bound.constant, idxTy);
+    };
+    out.wideBound = wideBound;
+    out.rowsLeft = "rows" + std::string(which) + std::to_string(body_.dotSeq);
+    out.lastRow = "last" + std::string(which) + std::to_string(body_.dotSeq);
+    cur_->push_back(mc.declStmt(idxTy, out.rowsLeft, fromWindow(limitTyped())));
     cur_->push_back(mc.declStmt(
-        am::Context::i32(), in.a.lastRow,
-        fromWindow(mc.call(
-            am::builtin::math::Max,
-            {mc.binary(am::BinOp::Sub, limit(), mc.lit(1)), mc.lit(0)}))));
-    in.a.fill = ops.shape.aDevice.fill;
+        idxTy, out.lastRow,
+        fromWindow(
+            mc.call(am::builtin::math::Max,
+                    {mc.binary(am::BinOp::Sub, limitTyped(), mc.lit(1, idxTy)),
+                     mc.lit(0, idxTy)}))));
+    out.fill = tile.fill;
 
-    // The load's own pointer says whether each row starts on an even
-    // element; the fragment's column offsets are even.
-    auto load = throughLayoutChange(cast<triton::DotOp>(ops.op).getA())
-                    .getDefiningOp<triton::LoadOp>();
+    auto load = throughLayoutChange(operandVal).getDefiningOp<triton::LoadOp>();
     const agpu::PtrDims dims =
-        load ? ptrDimsOf(load.getPtr(), ops.shape.aElem) : agpu::PtrDims{};
-    in.a.pairAligned =
+        load ? ptrDimsOf(load.getPtr(), elem) : agpu::PtrDims{};
+    out.pairAligned =
         dims.size() == 2 && dims[1].alignment % 2 == 0 &&
         dims[1].contiguity % 2 == 0 &&
-        (ops.shape.aElem == agpu::f32() || ops.shape.aElem == agpu::f16());
+        (elem == agpu::f32() || elem == agpu::f16() || elem == agpu::bf16());
   }
   return agpu::Decision::emitted();
 }
 
 agpu::Decision AgpuEmitter::resolveDrainSteps(const DotOperands &ops,
                                               agpu::DotInputs &in) {
-  // A splat constant carries no type of its own, and an f32 literal beside a
-  // narrowed accumulator makes `metal::max` ambiguous.
-  const agpu::ElemType splatElem =
-      elemTypeOf(ops.shape.cDevice.base.getType()).value_or(agpu::f32());
-
-  // Resolve one folded operand to names the drain can spell.
-  const auto resolveOperand = [&](const auto &sf,
+  // Resolve one folded operand to names the drain can spell. Format splat
+  // constants in the step's own compute element (so an f32 epilogue step does
+  // not truncate its constant to a narrowed f16/bf16 store type).
+  const auto resolveOperand = [&](const auto &sf, agpu::ElemType opElem,
                                   agpu::DrainOperand &od) -> agpu::Decision {
     using K = std::decay_t<decltype(sf.kind)>;
     switch (sf.kind) {
@@ -158,7 +184,7 @@ agpu::Decision AgpuEmitter::resolveDrainSteps(const DotOperands &ops,
     case K::Splat: {
       if (!sf.splat) {
         od.kind = agpu::DrainOperand::Kind::Splat;
-        od.splat = agpu_.context().litF(sf.splatConst, mslTypeOf(splatElem));
+        od.splat = agpu_.context().litF(sf.splatConst, mslTypeOf(opElem));
         break;
       }
       const am::Str *n = body_.sym.scalarName(idOf(sf.splat));
@@ -190,6 +216,7 @@ agpu::Decision AgpuEmitter::resolveDrainSteps(const DotOperands &ops,
           !d.ok())
         return d;
       od.baseOffset = opBaseOff;
+      od.transposed = sf.addend.window.transposed;
       switch (sf.addend.form) {
       case DrainAddend::Form::Row:
         od.kind = agpu::DrainOperand::Kind::Row;
@@ -211,43 +238,65 @@ agpu::Decision AgpuEmitter::resolveDrainSteps(const DotOperands &ops,
     return agpu::Decision::emitted();
   };
 
-  // A folded unary may need a prelude helper (erf has no Metal spelling).
-  // The op's own handler never runs once the drain absorbs it.
-  const auto requireHelperFor = [&](Operation *op) {
-    const auto name = op->getName().getStringRef();
+  // A folded unary/binary may need a prelude helper (erf, divf, precise_divf,
+  // bf16 min/max, bf16 RTNE). The op's own handler never runs once absorbed.
+  const agpu::MathPolicy policy = mathPolicy();
+  const auto requireHelperForName = [&](std::string_view name,
+                                        agpu::ElemType stepElem) {
     agpu::MathFn fn;
-    if (agpu::epilogueUnaryFnOf({name.data(), name.size()}, fn))
-      agpu_.helpers.require(fn);
-    // A step evaluates at f32 or, past a rounding, at C's stored type.
+    if (agpu::epilogueUnaryFnOf(name, fn))
+      agpu_.helpers.require(fn, stepElem, policy);
     agpu::EpilogueBinOp bin;
-    agpu::MathFn2 mm;
-    if (agpu::epilogueBinOpOf({name.data(), name.size()}, bin) &&
-        agpu::epilogueMinMaxOf(bin, mm)) {
-      agpu_.helpers.require(mm, agpu::f32());
-      if (ops.shape.cDevice.base)
-        if (const std::optional<agpu::ElemType> ce =
-                elemTypeOf(ops.shape.cDevice.base.getType()))
-          agpu_.helpers.require(mm, *ce);
+    if (agpu::epilogueBinOpOf(name, bin)) {
+      if (bin == agpu::EpilogueBinOp::PreciseDiv)
+        agpu_.helpers.require(agpu::MathFn2::Divide, stepElem, false,
+                              agpu::MathPolicy::Strict);
+      else if (bin == agpu::EpilogueBinOp::Div)
+        agpu_.helpers.require(agpu::MathFn2::Divide, stepElem, false, policy);
+      agpu::MathFn2 mm;
+      if (agpu::epilogueMinMaxOf(bin, mm)) {
+        const bool propNan = bin == agpu::EpilogueBinOp::MaxPropagate ||
+                             bin == agpu::EpilogueBinOp::MinPropagate;
+        agpu_.helpers.require(mm, stepElem, propNan, policy);
+        if (ops.shape.cDevice.base)
+          if (const std::optional<agpu::ElemType> ce =
+                  elemTypeOf(ops.shape.cDevice.base.getType()))
+            agpu_.helpers.require(mm, *ce, propNan, policy);
+      }
     }
+  };
+  const auto requireHelperFor = [&](Operation *op, agpu::ElemType stepElem) {
+    const auto name = op->getName().getStringRef();
+    requireHelperForName({name.data(), name.size()}, stepElem);
   };
 
   for (const DrainStepFact &sf : ops.shape.cSteps) {
     agpu::DrainStep step;
-    step.op = sf.op->getName().getStringRef().str();
+    step.op = sf.opOverride.empty() ? sf.op->getName().getStringRef().str()
+                                    : sf.opOverride;
+    step.resolvedOp = agpu::epilogueOpOf(step.op);
     step.roundBefore = sf.roundBefore;
-    requireHelperFor(sf.op);
+    step.roundBeforeTo = sf.roundBeforeTo;
+    step.stepElem = sf.stepElem;
+    if (sf.roundBeforeTo && *sf.roundBeforeTo == agpu::bf16())
+      agpu_.helpers.add(agpu::Helper::RtneBfloat);
+    requireHelperForName(step.op, sf.stepElem);
     if (sf.kind == DrainStepFact::Operand::AccChain) {
       step.operand.kind = agpu::DrainOperand::Kind::AccChain;
       step.branchBase = sf.branchBase;
       for (const DrainBranchLinkFact &lf : sf.branch) {
         agpu::DrainBranchLink link;
         link.op = lf.op->getName().getStringRef().str();
-        requireHelperFor(lf.op);
-        if (const agpu::Decision d = resolveOperand(lf, link.operand); !d.ok())
+        link.resolvedOp = agpu::epilogueOpOf(link.op);
+        requireHelperFor(lf.op, agpu::f32());
+        if (const agpu::Decision d =
+                resolveOperand(lf, agpu::f32(), link.operand);
+            !d.ok())
           return d;
         step.branch.push_back(std::move(link));
       }
-    } else if (const agpu::Decision d = resolveOperand(sf, step.operand);
+    } else if (const agpu::Decision d =
+                   resolveOperand(sf, sf.stepElem, step.operand);
                !d.ok()) {
       return d;
     }
@@ -267,9 +316,13 @@ agpu::Decision AgpuEmitter::resolveDirectCStore(const DotOperands &ops,
       !d.ok())
     return d;
   in.cStore.base = *base;
+  in.cStore.transposed = ops.shape.cDevice.transposed;
   if (const std::optional<agpu::ElemType> ce =
-          elemTypeOf(ops.shape.cDevice.base.getType()))
+          elemTypeOf(ops.shape.cDevice.base.getType())) {
     in.cStore.elem = *ce;
+    if (*ce == agpu::bf16())
+      agpu_.helpers.add(agpu::Helper::RtneBfloat);
+  }
 
   // Not a derived pointer: a fused drain stores after the loop this dot sits
   // in, outside any block declared here.
@@ -281,14 +334,24 @@ agpu::Decision AgpuEmitter::resolveDirectCStore(const DotOperands &ops,
     const am::Str *rs = body_.sym.scalarName(idOf(ops.shape.cDevice.rowStart));
     if (!rs)
       return declined("tt.dot", "C's device window row offset has no name");
+    const am::Str *modName = nullptr;
+    if (ops.shape.cDevice.rowStartModVal) {
+      modName = body_.sym.scalarName(idOf(ops.shape.cDevice.rowStartModVal));
+      if (!modName)
+        return declined("tt.dot", "C's device window row modulus has no name");
+    }
     in.cStore.rowStart =
-        windowRowStartExpr(agpu_.context(), *rs, ops.shape.cDevice.rowStartMod);
+        windowRowStartExpr(agpu_.context(), *rs, ops.shape.cDevice.rowStartMod,
+                           modName, ops.shape.cDevice.wideIndex);
   }
   if (ops.shape.cDevice.colStart) {
     const am::Str *cs = body_.sym.scalarName(idOf(ops.shape.cDevice.colStart));
     if (!cs)
       return declined("tt.dot", "C's device window column offset has no name");
-    in.cStore.colStart = agpu_.context().var(*cs);
+    am::Expr *colVal = agpu_.context().var(*cs);
+    if (ops.shape.cDevice.wideIndex)
+      colVal = agpu_.context().cast(am::Type::scalar(am::Scalar::I64), colVal);
+    in.cStore.colStart = colVal;
   }
 
   const auto boundExpr = [&](const AxisBound &b, am::Expr *&out) -> bool {
@@ -322,14 +385,24 @@ agpu::Decision AgpuEmitter::resolveDirectCStore(const DotOperands &ops,
     return declined("tt.dot", "the store's mask bound has no emitted name");
   in.cStore.tileRows = plan.facts.M;
   in.cStore.tileCols = plan.facts.N;
+  in.cStore.mathPolicy = mathPolicy();
   if (plan.edgeScratchFits())
     in.cStore.edgeScratch = in.direct.poolE;
 
+  am::Context &mc = agpu_.context();
   if (ops.shape.cUniformGuard) {
     const am::Str *g = body_.sym.scalarName(idOf(ops.shape.cUniformGuard));
     if (!g)
       return declined("tt.dot", "the store's uniform mask has no emitted name");
-    in.cStore.uniformGuard = agpu_.context().var(*g);
+    in.cStore.uniformGuard = mc.var(*g);
+  }
+  for (const WindowBounds::UniformBound &ub : ops.shape.cUniformBounds) {
+    const am::Str *s = body_.sym.scalarName(idOf(ub.start));
+    if (!s)
+      return declined("tt.dot",
+                      "the store's tile bound start has no emitted name");
+    am::Expr *cond = mc.binary(am::BinOp::Lt, mc.var(*s), mc.lit(ub.limit));
+    in.cStore.uniformGuard = mc.allOf(in.cStore.uniformGuard, cond);
   }
 
   return resolveDrainSteps(ops, in);

@@ -40,6 +40,65 @@ bool DrainProof::spine(Operation *firstUser) {
   Value v = root_;
   while (!store_) {
     v = pastConverts(v, out_.chainOps);
+    // Match `select(cmpf(v > 0), v, 0)` / `select(cmpf(v < 0), 0, v)` ReLU
+    // idioms before the generic fan-out check (v has 2 uses: cmpf + select).
+    {
+      arith::CmpFOp cmpOp;
+      arith::SelectOp selOp;
+      int nUsers = 0;
+      for (Operation *u : v.getUsers()) {
+        ++nUsers;
+        if (auto c = dyn_cast<arith::CmpFOp>(u))
+          cmpOp = c;
+        else if (auto s = dyn_cast<arith::SelectOp>(u))
+          selOp = s;
+      }
+      if (nUsers == 2 && cmpOp && selOp && cmpOp.getResult().hasOneUse() &&
+          selOp.getCondition() == cmpOp.getResult()) {
+        const auto pred = cmpOp.getPredicate();
+        const bool vOnLhs = cmpOp.getLhs() == v;
+        const bool vOnRhs = cmpOp.getRhs() == v;
+        Value cmpZero = vOnLhs ? cmpOp.getRhs() : cmpOp.getLhs();
+        double z1 = 1.0, z2 = 1.0;
+        const bool gtZero = (vOnLhs && (pred == arith::CmpFPredicate::OGT ||
+                                        pred == arith::CmpFPredicate::OGE)) ||
+                            (vOnRhs && (pred == arith::CmpFPredicate::OLT ||
+                                        pred == arith::CmpFPredicate::OLE));
+        const bool ltZero = (vOnLhs && (pred == arith::CmpFPredicate::OLT ||
+                                        pred == arith::CmpFPredicate::OLE)) ||
+                            (vOnRhs && (pred == arith::CmpFPredicate::OGT ||
+                                        pred == arith::CmpFPredicate::OGE));
+        Value zeroVal;
+        if (gtZero && selOp.getTrueValue() == v &&
+            splatConstantOf(cmpZero, z1) && z1 == 0.0 &&
+            splatConstantOf(selOp.getFalseValue(), z2) && z2 == 0.0) {
+          zeroVal = selOp.getFalseValue();
+        } else if (ltZero && selOp.getFalseValue() == v &&
+                   splatConstantOf(cmpZero, z1) && z1 == 0.0 &&
+                   splatConstantOf(selOp.getTrueValue(), z2) && z2 == 0.0) {
+          zeroVal = selOp.getTrueValue();
+        }
+        if (zeroVal) {
+          auto sty = dyn_cast<RankedTensorType>(selOp.getType());
+          if (sty &&
+              (sty.getElementType().isF32() || sty.getElementType().isF16() ||
+               sty.getElementType().isBF16())) {
+            const agpu::ElemType stepElem =
+                sty.getElementType().isBF16()  ? agpu::bf16()
+                : sty.getElementType().isF16() ? agpu::f16()
+                                               : agpu::f32();
+            folded_.push_back({selOp.getOperation(), zeroVal, pendingRoundTo_,
+                               stepElem, "arith.maxnumf", false});
+            pendingRoundTo_.reset();
+            out_.chainOps.push_back(cmpOp.getOperation());
+            out_.chainOps.push_back(selOp.getOperation());
+            v = selOp.getResult();
+            continue;
+          }
+        }
+      }
+    }
+
     Operation *user = nullptr;
     if (v == root_ && firstUser) {
       user = firstUser;
@@ -73,7 +132,8 @@ bool DrainProof::spine(Operation *firstUser) {
           !(rty.getElementType().isF16() || rty.getElementType().isBF16()))
         return fail("the chain narrows to an element the drain cannot "
                     "store");
-      pendingRound_ = true;
+      pendingRoundTo_ =
+          rty.getElementType().isBF16() ? agpu::bf16() : agpu::f16();
       out_.chainOps.push_back(user);
       v = user->getResult(0);
       continue;
@@ -98,31 +158,37 @@ bool DrainProof::spine(Operation *firstUser) {
       return fail("the loop result's use is " + name.str());
 
     Value other;
+    bool selfCombine = false;
     if (agpu::isEpilogueBinary({name.data(), name.size()})) {
       const Value lhs = user->getOperand(0), rhs = user->getOperand(1);
       other = lhs == v ? rhs : lhs;
-      if (other == v)
-        return fail("the epilogue op combines the accumulator with itself");
-      // The drain renders `acc OP operand`; nothing implements the
-      // reversed rendering a non-commutative op would need.
-      if (lhs != v) {
+      if (other == v) {
+        selfCombine = true;
+      } else if (lhs != v) {
+        // The drain renders `acc OP operand`; nothing implements the
+        // reversed rendering a non-commutative op would need.
         agpu::EpilogueBinOp bin{};
         agpu::epilogueBinOpOf({name.data(), name.size()}, bin);
-        if (bin == agpu::EpilogueBinOp::Sub || bin == agpu::EpilogueBinOp::Div)
+        if (bin == agpu::EpilogueBinOp::Sub ||
+            bin == agpu::EpilogueBinOp::Div ||
+            bin == agpu::EpilogueBinOp::PreciseDiv)
           return fail("the accumulator is the right operand of a "
                       "non-commutative epilogue op");
       }
     }
-    folded_.push_back({user, other, pendingRound_});
-    // Every element the drain can spell now computes at f32, so no step
-    // rounds its own result.
     auto sty = dyn_cast<RankedTensorType>(user->getResult(0).getType());
     if (!sty ||
         !(sty.getElementType().isF32() || sty.getElementType().isF16() ||
           sty.getElementType().isBF16()))
       return fail("an epilogue op computes in an element the drain cannot "
                   "spell");
-    pendingRound_ = false;
+    const agpu::ElemType stepElem = sty.getElementType().isBF16() ? agpu::bf16()
+                                    : sty.getElementType().isF16()
+                                        ? agpu::f16()
+                                        : agpu::f32();
+    folded_.push_back(
+        {user, other, pendingRoundTo_, stepElem, {}, selfCombine});
+    pendingRoundTo_.reset();
     out_.chainOps.push_back(user);
     v = user->getResult(0);
   }
@@ -141,7 +207,7 @@ bool DrainProof::storeWindow() {
   // f32 or f16 only. An f32 chain still carrying a pending round has
   // nowhere to replay it.
   if (tileTy.getElementType().isF32()) {
-    if (pendingRound_)
+    if (pendingRoundTo_)
       return fail("the chain narrows and widens back with nothing between");
   } else if (!tileTy.getElementType().isF16() &&
              !tileTy.getElementType().isBF16()) {
@@ -159,6 +225,7 @@ bool DrainProof::storeWindow() {
     out_.rowBound = b.row;
     out_.colBound = b.col;
     out_.uniformGuard = b.uniform;
+    out_.uniformBounds = b.uniformBounds;
     out_.clamps = b.clamps;
   }
   return true;
@@ -187,8 +254,12 @@ std::string DrainProof::classifyOperand(Value operand, Target &target) {
       if (!lb.ok)
         return "a folded operand's mask is not the window's own bounds";
       if ((lb.row.present && !(lb.row == out_.rowBound)) ||
-          (lb.col.present && !(lb.col == out_.colBound)))
+          (lb.col.present && !(lb.col == out_.colBound)) ||
+          (lb.uniform && lb.uniform != out_.uniformGuard))
         return "a folded operand's mask is stricter than the store's";
+      for (const WindowBounds::UniformBound &ub : lb.uniformBounds)
+        if (!llvm::is_contained(out_.uniformBounds, ub))
+          return "a folded operand's mask is stricter than the store's";
     }
     target.kind = K::Window;
     target.addend = a;
@@ -235,7 +306,7 @@ bool DrainProof::accChain(Value operand,
     }
     // Kept inside `drainChainRootOf`'s depth so the pool pre-pass can
     // re-find the root from each folded op.
-    if (++length > 6)
+    if (++length > agpu::cost::kDrainChainMaxSteps)
       return cfail("a folded operand's chain is too long");
     const auto name = def->getName().getStringRef();
     if (!agpu::isEpilogueOp({name.data(), name.size()}) ||
@@ -258,7 +329,9 @@ bool DrainProof::accChain(Value operand,
       if (!lRooted) {
         agpu::EpilogueBinOp bin{};
         agpu::epilogueBinOpOf({name.data(), name.size()}, bin);
-        if (bin == agpu::EpilogueBinOp::Sub || bin == agpu::EpilogueBinOp::Div)
+        if (bin == agpu::EpilogueBinOp::Sub ||
+            bin == agpu::EpilogueBinOp::Div ||
+            bin == agpu::EpilogueBinOp::PreciseDiv)
           return cfail("the accumulator is the right operand of a "
                        "non-commutative epilogue op");
       }
@@ -275,24 +348,36 @@ bool DrainProof::accChain(Value operand,
 }
 
 bool DrainProof::foldSteps() {
-  for (const auto &[op, operand, roundBefore] : folded_) {
+  int stepIdx = 0;
+  for (const FoldedOp &f : folded_) {
     DrainStepFact step;
-    step.op = op;
-    step.roundBefore = roundBefore;
-    if (!operand) {
+    step.op = f.op;
+    step.roundBefore = f.roundBeforeTo.has_value();
+    step.roundBeforeTo = f.roundBeforeTo;
+    step.stepElem = f.stepElem;
+    step.opOverride = f.opOverride;
+    if (f.selfCombine) {
+      step.kind = DrainStepFact::Operand::AccChain;
+      step.branchBase = stepIdx;
       out_.steps.push_back(step);
+      ++stepIdx;
       continue;
     }
-    if (const std::string creason = classifyOperand(operand, step);
+    if (!f.operand) {
+      out_.steps.push_back(step);
+      ++stepIdx;
+      continue;
+    }
+    if (const std::string creason = classifyOperand(f.operand, step);
         !creason.empty()) {
       // Not a splat and not a window. If the accumulator feeds the
       // operand, it folds as a chain re-rendered from the element (gelu's
       // `(acc*0.5)*(1+erf(acc*0.7071))`).
-      if (!rootedAt(operand))
+      if (!rootedAt(f.operand))
         return fail(creason);
       agpu::msl::SmallVec<BranchLinkRaw, 4> raw;
       std::string breason;
-      if (!accChain(operand, raw, step.branchBase, breason))
+      if (!accChain(f.operand, raw, step.branchBase, breason))
         return fail(std::move(breason));
       step.kind = DrainStepFact::Operand::AccChain;
       for (const BranchLinkRaw &lk : raw) {
@@ -307,6 +392,7 @@ bool DrainProof::foldSteps() {
       }
     }
     out_.steps.push_back(step);
+    ++stepIdx;
   }
   return true;
 }
@@ -317,8 +403,8 @@ bool DrainProof::checkFanOut() {
   if (root_.hasOneUse() && !fanOut_)
     return true;
   llvm::SmallPtrSet<Operation *, 8> absorbed;
-  for (const auto &[op, operand, roundBefore] : folded_)
-    absorbed.insert(op);
+  for (const FoldedOp &f : folded_)
+    absorbed.insert(f.op);
   for (const DrainStepFact &s : out_.steps)
     for (const DrainBranchLinkFact &l : s.branch)
       absorbed.insert(l.op);
@@ -445,6 +531,7 @@ void fillFusedCStore(DotShape &d) {
   d.cColBound = drain.colBound;
   d.cClamps = drain.clamps;
   d.cUniformGuard = drain.uniformGuard;
+  d.cUniformBounds = drain.uniformBounds;
   d.cSteps = drain.steps;
   d.cChainOps = drain.chainOps;
 }

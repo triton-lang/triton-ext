@@ -4,21 +4,20 @@ layout comes from the ``AGPU-PRINT-LAYOUT`` block the emitter
 says whether a kernel prints.
 """
 
-import re as _re
 import struct as _struct
 
-_TAG = "AGPU-PRINT-LAYOUT"
-_LINE = _re.compile(r"^\s*" + _TAG + r"\s+([A-Za-z0-9_.]+)=(.*)$", _re.M)
+from .debug_layout import (
+    COMMON_REQUIRED,
+    RecordLayout,
+    extract_layout_text,
+    layout_line_regex,
+    parse_layout_nums,
+)
 
-_REQUIRED = (
-    "headerWords",
-    "headWord",
-    "recordWords",
-    "records",
-    "bytes",
-    "field.site",
-    "field.pid",
-    "field.tid",
+_TAG = "AGPU-PRINT-LAYOUT"
+_LINE = layout_line_regex(_TAG)
+
+_REQUIRED = COMMON_REQUIRED + (
     "field.index",
     "field.type",
     "field.value",
@@ -26,35 +25,17 @@ _REQUIRED = (
     "type.sint",
     "type.uint",
     "type.float",
-    "sites",
 )
 
 
-class PrintLayout:
+class PrintLayout(RecordLayout):
     """How to read one kernel's print buffer, as the emitter described it."""
 
     def __init__(self, nums, prefixes, hexflags, nops):
-        self._nums = nums
+        super().__init__(nums)
         self.prefixes = prefixes
         self.hexflags = hexflags
         self.nops = nops
-
-    @property
-    def nbytes(self):
-        return self._nums["bytes"]
-
-    @property
-    def capacity(self):
-        return self._nums["records"]
-
-    def head(self, words):
-        """How many records the kernel tried to write (may exceed capacity)."""
-        return words[self._nums["headWord"]]
-
-    def field(self, words, slot, name):
-        base = (self._nums["headerWords"] + slot * self._nums["recordWords"] +
-                self._nums["field." + name])
-        return words[base]
 
     def type_name(self, code):
         for name in ("sint", "uint", "float"):
@@ -65,34 +46,28 @@ class PrintLayout:
 
 def extract_print_layout_text(msl):
     """The layout block of an emitted module, or None if it has none."""
-    lines = [m.group(0).strip() for m in _LINE.finditer(msl)]
-    return "\n".join(lines) if lines else None
+    return extract_layout_text(msl, _LINE)
 
 
 def parse_print_layout(text):
     """Turn a layout block back into something that can decode a buffer."""
-    if not text:
-        return None
-    nums, prefixes, hexflags, nops = {}, {}, {}, {}
-    for key, value in _LINE.findall(text):
+    prefixes, hexflags, nops = {}, {}, {}
+
+    def _extra(key, value):
         if key.startswith("site."):
             _, idx, base = key.split(".", 2)
             prefixes[int(idx)] = value
             hexflags[int(idx)] = base == "hex"
-        elif key.startswith("nops."):
+            return True
+        if key.startswith("nops."):
             nops[int(key.split(".", 1)[1])] = int(value)
-        else:
-            nums[key] = int(value)
+            return True
+        return False
 
-    if not nums:
-        return None
-
-    missing = [k for k in _REQUIRED if k not in nums]
-    if missing:
-        raise RuntimeError(
-            f"emitted print layout is missing {missing}; the emitter and "
-            "this decoder are out of sync (see agpu/plan/PrintPlan.h)")
-    return PrintLayout(nums, prefixes, hexflags, nops)
+    nums = parse_layout_nums(text, _LINE, _REQUIRED, _extra, "print",
+                             "agpu/plan/PrintPlan.h")
+    return None if nums is None else PrintLayout(nums, prefixes, hexflags,
+                                                 nops)
 
 
 def _format_value(raw, kind, as_hex):
@@ -128,8 +103,8 @@ def _decode(layout, words):
     return out, attempted, stored
 
 
-def format_records(layout, words):
-    """The lines a user sees: `pid (X, 0, 0) idx (N)prefix value`, matching
+def format_records(layout, words, grid=None):
+    """The lines a user sees: `pid (X, Y, Z) idx (N)prefix value`, matching
     Triton's PrintOpToLLVM lowering.
 
     Sorted and deduplicated on (site, operand, pid, index, value): a layout
@@ -141,6 +116,9 @@ def format_records(layout, words):
     ordered = sorted((site, operand, pid, index, kind, raw)
                      for site, pid, _tid, index, kind, raw, operand in records)
 
+    gx = grid[0] if grid and grid[0] > 0 else None
+    gy = grid[1] if grid and len(grid) > 1 and grid[1] > 0 else 1
+
     seen = set()
     lines = []
     for key in ordered:
@@ -151,7 +129,14 @@ def format_records(layout, words):
         prefix = layout.prefixes.get(site, "")
         value = _format_value(raw, kind, layout.hexflags.get(site, False))
         tag = f" (operand {operand})" if layout.nops.get(site, 1) > 1 else ""
-        lines.append(f"pid ({pid}, 0, 0) idx ({index}){prefix}{tag}{value}")
+        if gx is not None:
+            px = pid % gx
+            py = (pid // gx) % gy
+            pz = pid // (gx * gy)
+        else:
+            px, py, pz = pid, 0, 0
+        lines.append(
+            f"pid ({px}, {py}, {pz}) idx ({index}){prefix}{tag}{value}")
 
     if attempted > stored:
         lines.append(

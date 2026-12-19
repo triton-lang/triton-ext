@@ -33,9 +33,11 @@ static bool isElementwise(Operation *op, Type selTy) {
   const StringRef n = op->getName().getStringRef();
   if (n.starts_with("arith.") || n.starts_with("math."))
     return true;
-  return llvm::is_contained({"tt.extern_elementwise", "tt.precise_divf",
-                             "tt.precise_sqrt", "tt.mulhiui", "tt.fp_to_fp",
-                             "tt.bitcast", "tt.clampf", "tt.addptr"},
+  if (n == "tt.extern_elementwise")
+    return isMemoryEffectFree(op);
+  return llvm::is_contained({"tt.precise_divf", "tt.precise_sqrt", "tt.mulhiui",
+                             "tt.fp_to_fp", "tt.bitcast", "tt.clampf",
+                             "tt.addptr"},
                             n);
 }
 
@@ -71,18 +73,39 @@ static SetVector<Operation *> exclusiveCone(arith::SelectOp sel, unsigned arm) {
   return cone;
 }
 
-// Moves the pure ops defining `v` above `pt` until `v` dominates it.
-static bool hoistAbove(Value v, Operation *pt, DominanceInfo &dom) {
+// Read-only dry run: whether the pure ops defining `v` can all be hoisted
+// above `pt` without leaving partial mutations on failure.
+static bool canHoistAbove(Value v, Operation *pt, DominanceInfo &dom,
+                          DenseSet<Operation *> &seen) {
   if (dom.properlyDominates(v, pt))
     return true;
   Operation *def = v.getDefiningOp();
   if (!def || def->getBlock() != pt->getBlock() || def->getNumRegions() ||
       !isMemoryEffectFree(def))
     return false;
+  if (!seen.insert(def).second)
+    return true;
   for (Value operand : def->getOperands())
-    if (!hoistAbove(operand, pt, dom))
+    if (!canHoistAbove(operand, pt, dom, seen))
       return false;
+  return true;
+}
+
+// Moves the pure ops defining `v` above `pt` until `v` dominates it.
+static void doHoistAbove(Value v, Operation *pt, DominanceInfo &dom) {
+  if (dom.properlyDominates(v, pt))
+    return;
+  Operation *def = v.getDefiningOp();
+  for (Value operand : def->getOperands())
+    doHoistAbove(operand, pt, dom);
   def->moveBefore(pt);
+}
+
+static bool hoistAbove(Value v, Operation *pt, DominanceInfo &dom) {
+  DenseSet<Operation *> seen;
+  if (!canHoistAbove(v, pt, dom, seen))
+    return false;
+  doHoistAbove(v, pt, dom);
   return true;
 }
 
@@ -99,25 +122,73 @@ public:
 
 private:
   void maskArm(arith::SelectOp sel, unsigned arm) {
+    SetVector<Operation *> cone = exclusiveCone(sel, arm);
     SmallVector<tt::LoadOp> loads;
-    for (Operation *op : exclusiveCone(sel, arm))
+    for (Operation *op : cone)
       if (auto load = dyn_cast<tt::LoadOp>(op))
         loads.push_back(load);
     if (loads.empty())
       return;
     DominanceInfo dom(getOperation());
     Value cond = sel.getCondition();
+
+    // Check which loads can safely be masked before mutating IR. If a feeder
+    // load supplies the address/index of a consumer load in the same cone that
+    // cannot be masked, do not mask the feeder load either (otherwise the
+    // unmasked consumer would dereference a zeroed address).
+    DenseSet<Operation *> maskable;
     for (tt::LoadOp load : loads) {
-      // A masked-off lane needs a value, and a loaded pointer has no zero.
-      TypedAttr zero;
       if (!load.getOther() &&
-          !(zero = Builder(load.getContext()).getZeroAttr(load.getType())))
+          !Builder(load.getContext()).getZeroAttr(load.getType()))
         continue;
       Type maskTy = tt::getI1SameShape(load.getType());
       bool splat = cond.getType() != maskTy;
       if (splat &&
           !(cond.getType().isInteger(1) && isa<RankedTensorType>(maskTy)))
         continue;
+      DenseSet<Operation *> seen;
+      if (!canHoistAbove(cond, load, dom, seen))
+        continue;
+      maskable.insert(load.getOperation());
+    }
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (tt::LoadOp load : loads) {
+        if (!maskable.contains(load.getOperation()))
+          continue;
+        // Walk forward inside `cone` from `load`: if it reaches an unmasked
+        // load, we must not zero `load`'s result on inactive lanes.
+        SmallVector<Operation *> work(load->getUsers().begin(),
+                                      load->getUsers().end());
+        DenseSet<Operation *> visited;
+        bool feedsUnmasked = false;
+        while (!work.empty() && !feedsUnmasked) {
+          Operation *u = work.pop_back_val();
+          if (!cone.contains(u) || !visited.insert(u).second)
+            continue;
+          if (isa<tt::LoadOp>(u) && !maskable.contains(u)) {
+            feedsUnmasked = true;
+            break;
+          }
+          for (Operation *uu : u->getUsers())
+            work.push_back(uu);
+        }
+        if (feedsUnmasked) {
+          maskable.erase(load.getOperation());
+          changed = true;
+        }
+      }
+    }
+
+    for (tt::LoadOp load : loads) {
+      if (!maskable.contains(load.getOperation()))
+        continue;
+      TypedAttr zero;
+      if (!load.getOther())
+        zero = Builder(load.getContext()).getZeroAttr(load.getType());
+      Type maskTy = tt::getI1SameShape(load.getType());
+      bool splat = cond.getType() != maskTy;
       if (!hoistAbove(cond, load, dom))
         continue;
       OpBuilder b(load);

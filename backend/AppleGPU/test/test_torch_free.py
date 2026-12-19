@@ -1,4 +1,4 @@
-"""The backend must import and dispatch on a box without torch. Torch is
+"""The backend must import and dispatch without torch installed. Torch is
 hidden from a subprocess with a meta-path finder that refuses it, which is
 what a real torch-less install looks like to Triton (no `torch` key in
 sys.modules)."""
@@ -227,6 +227,57 @@ def test_buffers_behind_addresses_without_torch():
                 assert np.all(np.frombuffer(d, dtype=np.float32)
                               == i + 1 + 10 * rep), (rep, i)
 
+        assert 'torch' not in sys.modules
+        print('ok')
+    """)
+    assert out.strip() == "ok"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
+@pytest.mark.skipif(
+    importlib.util.find_spec("triton_apple_backend.metal_native") is None,
+    reason="metal_native is not built")
+def test_cross_batch_ordering_and_offset_views_without_torch():
+    """Issue #192: back-to-back launches across coalesced command-buffer
+    boundaries must execute in strict order (via MTLEvent), and MetalBuffer.view
+    must bind sub-buffers at byte offsets without copying."""
+    out = _run_without_torch("""
+        import numpy as np
+        import triton
+        import triton.language as tl
+        from triton_apple_backend import metal_native
+
+        @triton.jit
+        def step_affine(x_ptr, y_ptr, n, add_val, BLOCK: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n
+            v = tl.load(x_ptr + offs, mask=mask)
+            tl.store(y_ptr + offs, ((v * 3) + add_val) & 0x3fffffff, mask=mask)
+
+        # 40 chained launches cross two 16-dispatch CB boundaries (16->17, 32->33).
+        # Non-commutative recurrence catches any overlap or reordering across batches.
+        n = 65536
+        slab = metal_native.alloc(2 * n * 4, np.dtype('int32'))
+        a = slab.view(0, n * 4, np.dtype('int32'))
+        b = slab.view(n * 4, n * 4, np.dtype('int32'))
+        assert a.offset == 0 and b.offset == n * 4
+        assert b.data_ptr() == a.data_ptr() + n * 4
+        assert b.gpu_address() == a.gpu_address() + n * 4
+
+        np.frombuffer(a, dtype=np.int32)[:] = 1
+        np.frombuffer(b, dtype=np.int32)[:] = 0
+
+        grid = (triton.cdiv(n, 256),)
+        expected = 1
+        src, dst = a, b
+        for step in range(40):
+            add_val = (step % 7) + 1
+            step_affine[grid](src, dst, n, add_val, BLOCK=256)
+            expected = ((expected * 3) + add_val) & 0x3fffffff
+            src, dst = dst, src
+
+        got = np.frombuffer(src, dtype=np.int32)
+        assert np.all(got == expected), (got[:4], expected)
         assert 'torch' not in sys.modules
         print('ok')
     """)

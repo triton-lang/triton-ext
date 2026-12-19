@@ -154,6 +154,55 @@ void visitBlock(const Block &b, StmtFn onStmt, ExprFn onExpr) {
     visitStmts(s, onStmt, onExpr);
 }
 
+// Mutable expression-slot traversal, generated from Nodes.def so AST passes
+// can replace child expressions in place without per-node switch boilerplate.
+#define EXPR_NODE(Name, Class)                                                 \
+  template <class F>                                                           \
+  inline void exprSlotsOf([[maybe_unused]] Class *n, [[maybe_unused]] F &fn) {
+#define EXPR_CHILD(Class, field)                                               \
+  if (n->field)                                                                \
+    fn(n->field);
+#define EXPR_CHILD_LIST(Class, field)                                          \
+  for (Expr * &c : n->field)                                                   \
+    if (c)                                                                     \
+      fn(c);
+#define STMT_NODE(Name, Class)                                                 \
+  template <class F>                                                           \
+  inline void exprSlotsOf([[maybe_unused]] Class *n, [[maybe_unused]] F &fn) {
+#define STMT_CHILD_EXPR(Class, field)                                          \
+  if (n->field)                                                                \
+    fn(n->field);
+#define STMT_CHILD_EXPR_LIST(Class, field)                                     \
+  for (Expr * &c : n->field)                                                   \
+    if (c)                                                                     \
+      fn(c);
+#define NODE_END }
+#include "NodesClosed.def"
+
+template <class F> void forEachChildExprRef(Expr *e, F fn) {
+  if (!e)
+    return;
+  switch (e->kind) {
+#define EXPR_NODE(Name, Class)                                                 \
+  case ExprKind::Name:                                                         \
+    exprSlotsOf(static_cast<Class *>(e), fn);                                  \
+    return;
+#include "Nodes.def"
+  }
+}
+
+template <class F> void forEachOwnExprRef(Stmt *s, F fn) {
+  if (!s)
+    return;
+  switch (s->kind) {
+#define STMT_NODE(Name, Class)                                                 \
+  case StmtKind::Name:                                                         \
+    exprSlotsOf(static_cast<Class *>(s), fn);                                  \
+    return;
+#include "Nodes.def"
+  }
+}
+
 template <class F> void visitStmtsOnly(Stmt *s, F fn) {
   if (!s)
     return;

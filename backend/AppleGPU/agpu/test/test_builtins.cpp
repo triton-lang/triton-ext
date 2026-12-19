@@ -227,10 +227,9 @@ int main() {
     CHECK(has(out, bi::order::SeqCst));
   }
 
-  CASE("a simdgroup load and store name the table's intrinsics");
+  CASE("a simdgroup store and mma name the table's intrinsics");
   {
     msl::Context c;
-    CHECK(has(render(sgLoad(c, "f", "buf", c.lit(0), 8)), bi::sg::Load));
     CHECK(has(render(sgStore(c, "f", "buf", c.lit(0), 8)), bi::sg::Store));
     CHECK(has(render(sgMma(c, "acc", "a", "b")), bi::sg::MultiplyAccumulate));
   }

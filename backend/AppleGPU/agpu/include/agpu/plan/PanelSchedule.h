@@ -177,11 +177,10 @@ inline void forEachPanelTile(const DotFacts &f, const Panel &p, Fn &&fn) {
             resK = k0;
           }
           fn(t);
-          // C shares the pool's bytes with the operands, which is sound
-          // only because every tile stages what it reads after the
-          // previous tile's readback. A drain therefore forfeits the
-          // resident B: its bytes now hold C.
-          if (t.finalK)
+          // C shares the pool's bytes with the operands only when it drains
+          // through poolC. A renamed C stays in registers and leaves poolB
+          // intact for subsequent M tiles at the same (batch, n, k).
+          if (t.finalK && !t.renameC)
             resB = resN = resK = -1;
         }
 }
@@ -238,8 +237,8 @@ inline WarpGrid panelWarpGrid(const PanelTile &t, int64_t numWarps,
   WarpGrid g;
   g.mT = t.mFrags();
   g.nT = t.nFrags();
-  g.numWarps = numWarps;
-  g.hwWarps = hwWarps;
+  g.numWarps = effectiveWarps(numWarps, g.nFrag());
+  g.hwWarps = hwWarps ? hwWarps : numWarps;
   g.cover = t.cover;
   return g;
 }

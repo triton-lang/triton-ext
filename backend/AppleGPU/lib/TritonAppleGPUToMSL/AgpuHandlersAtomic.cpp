@@ -33,6 +33,20 @@ bool AgpuEmitter::declarePacked16Word(am::Expr *addr, const am::Str &wordName,
   return true;
 }
 
+bool AgpuEmitter::declareAtomicWordPtr(am::Expr *addr, bool packed16,
+                                       const am::Type &wordPtr,
+                                       const am::Str &wordName,
+                                       const am::Str &highName) {
+  if (!addr)
+    return false;
+  if (packed16)
+    return declarePacked16Word(addr, wordName, highName);
+  am::Context &c = agpu_.context();
+  cur_->push_back(
+      c.declStmt(wordPtr, wordName, c.cast(wordPtr, c.addrOf(addr))));
+  return true;
+}
+
 // A byte or half is reached through its containing word: mask the pointer to
 // the word and shift by the offset the address had within it.
 bool AgpuEmitter::declareSubWord(am::Expr *addr, agpu::SubWord sub,
@@ -107,6 +121,9 @@ agpu::Decision AgpuEmitter::emitAtomicPollOp(const agpu::OpView &o) {
   spread.laneFree = 0;
   spread.warpFree = 0;
   const agpu::ThreadElection election = agpu::electFor(spread);
+  if (!plan.spins && election.any() && !body_.declaresThreadgroup)
+    return declined("tt.atomic_poll",
+                    "a device function cannot declare the poll broadcast slot");
 
   agpu::PollNames nm;
   const std::string tag = std::to_string(o.results[0]) + body_.scope;
@@ -129,16 +146,11 @@ agpu::Decision AgpuEmitter::emitAtomicPollOp(const agpu::OpView &o) {
       return declined("tt.atomic_poll", "pointer has no recorded offset");
 
     const am::Str pn = nm.ptr + "_" + std::to_string(r);
-    am::Str isHigh;
-    if (plan.load == agpu::PollLoad::PackedHalf) {
-      isHigh = "hi" + tag + "_" + std::to_string(r);
-      if (!declarePacked16Word(addr, pn, isHigh))
-        return declined("tt.atomic_poll", "pointer has no recorded offset");
-    } else {
-      const am::Type wordPtr = agpu::pollPtrType(plan);
-      cur_->push_back(
-          mc.declStmt(wordPtr, pn, mc.cast(wordPtr, mc.addrOf(addr))));
-    }
+    const bool packed16 = plan.load == agpu::PollLoad::PackedHalf;
+    const am::Str isHigh = packed16 ? "hi" + tag + "_" + std::to_string(r) : "";
+    if (!declareAtomicWordPtr(addr, packed16, agpu::pollPtrType(plan), pn,
+                              isHigh))
+      return declined("tt.atomic_poll", "pointer has no recorded offset");
 
     const am::Str en = nm.expected + "_" + std::to_string(r);
     cur_->push_back(mc.declStmt(wantTy, en, mc.var(expected.at(r))));
@@ -150,7 +162,8 @@ agpu::Decision AgpuEmitter::emitAtomicPollOp(const agpu::OpView &o) {
 
   const am::SmallVec<am::Str, 8> outs = agpu::emitPollTensor(
       mc, *cur_, plan, nm, ptrs, expecteds, replicas, election, highs,
-      [&](int64_t) { return agpu::electionExpr(mc, election, nm); });
+      [&](int64_t) { return agpu::electionExpr(mc, election, nm); },
+      &body_.liveDecls);
   if (outs.size() != (std::size_t)regs)
     return declined("tt.atomic_poll", "the emitter refused the plan");
 
@@ -177,19 +190,25 @@ agpu::Decision AgpuEmitter::emitAtomicCasOp(const agpu::OpView &o) {
     return declined("tt.atomic_cas", "result type was never recorded");
 
   const Value ptrV = mlirValueOf(o.operands[0]);
+  auto ptrTy =
+      ptrV ? dyn_cast<RankedTensorType>(ptrV.getType()) : RankedTensorType();
+  const agpu::AddressSpread spread = spreadOf(ptrV);
   agpu::CasFacts f;
   f.elem = elemP->kind == agpu::ElemType::Kind::Float ? agpu::ElemClass::Float
                                                       : agpu::ElemClass::Int;
   f.bits = elemP->bits;
   f.order = memOrderOf((triton::MemSemantic)o.intAt(0));
-  f.uniformPtr = spreadOf(ptrV).uniformPtr;
+  f.uniformPtr = spread.uniformPtr;
+  f.laneFree = spread.laneFree;
+  f.warpFree = spread.warpFree;
+  if (ptrTy)
+    f.regFree = freeBitsOf(gpu::toLinearLayout(ptrTy), ptrTy.getContext(),
+                           lldim::Register);
 
   const agpu::CasPlan plan = agpu::planCas(f);
   if (!plan.usable())
     return casDecision(plan);
 
-  auto ptrTy =
-      ptrV ? dyn_cast<RankedTensorType>(ptrV.getType()) : RankedTensorType();
   const int64_t regs = ptrTy ? registerCount(ptrTy) : 1;
   const Ready ready =
       readyForCounted(o, 1, 3, regs, "an operand has no register names");
@@ -198,37 +217,51 @@ agpu::Decision AgpuEmitter::emitAtomicCasOp(const agpu::OpView &o) {
   const Operand &cmp = ready.ops[1];
   const Operand &val = ready.ops[2];
 
-  agpu::ValueNames names;
+  am::Str sharedBuf;
+  const int64_t casSlots = plan.election.broadcastSlots(numWarps());
+  const bool externalShared = casSlots > 0;
+  if (externalShared) {
+    sharedBuf = liveBuffer("casscr", *elemP, casSlots);
+    if (sharedBuf.empty())
+      return declined("tt.atomic_cas",
+                      "a device function cannot declare the broadcast slot");
+  }
+
+  agpu::ValueNames names((std::size_t)regs);
   for (int64_t r = 0; r < regs; ++r) {
+    const int canon = plan.replicas.canonicalOf((int)r);
+    if (plan.replicas.isReplica((int)r)) {
+      names[(std::size_t)r] = names[(std::size_t)canon];
+      continue;
+    }
     am::Expr *addr = addressAt(o.operands[0], r);
     if (!addr)
       return declined("tt.atomic_cas", "pointer has no recorded offset");
 
-    const agpu::CasNames nm = agpu::CasNames{}.suffixed(
+    agpu::CasNames nm = agpu::CasNames{}.suffixed(
         std::to_string(o.results[0]) + body_.scope + "_" + std::to_string(r));
+    if (externalShared)
+      nm.shared = sharedBuf;
 
     // expected is in-out: Metal writes what it found, so it needs a
     // mutable local.
-    cur_->push_back(
-        mc.declStmt(agpu::mslTypeOf(*elemP), nm.expected, mc.var(cmp.at(r))));
-    cur_->push_back(
-        mc.declStmt(agpu::mslTypeOf(*elemP), nm.desired, mc.var(val.at(r))));
+    cur_->push_back(mc.declStmt(agpu::mslTypeOf(*elemP), nm.expected,
+                                mc.var(inIrType(o.operands[1], cmp.at(r)))));
+    cur_->push_back(mc.declStmt(agpu::mslTypeOf(*elemP), nm.desired,
+                                mc.var(inIrType(o.operands[2], val.at(r)))));
 
-    if (plan.strategy == agpu::CasStrategy::Packed16) {
-      if (!declarePacked16Word(addr, nm.ptr, nm.isHigh))
-        return declined("tt.atomic_cas", "pointer has no recorded offset");
-    } else {
-      const am::Type wordPtr = am::deviceAtomicPtr(am::Scalar::U32);
-      cur_->push_back(
-          mc.declStmt(wordPtr, nm.ptr, mc.cast(wordPtr, mc.addrOf(addr))));
-    }
+    if (!declareAtomicWordPtr(
+            addr, plan.strategy == agpu::CasStrategy::Packed16,
+            am::deviceAtomicPtr(am::Scalar::U32), nm.ptr, nm.isHigh))
+      return declined("tt.atomic_cas", "pointer has no recorded offset");
 
     am::Str bound;
-    const agpu::Decision d = agpu::emitCas(mc, *cur_, plan, nm, *elemP, &bound);
+    const agpu::Decision d =
+        agpu::emitCas(mc, *cur_, plan, nm, *elemP, &bound, externalShared);
     if (!d.ok())
       return d;
 
-    names.push_back(bound);
+    names[(std::size_t)r] = bound;
   }
 
   body_.sym.bindRegs(o.results[0], std::move(names));
@@ -301,25 +334,21 @@ agpu::Decision AgpuEmitter::emitAtomicRmwOp(const agpu::OpView &o) {
       return declined("tt.atomic_rmw", "pointer has no recorded offset");
     const am::Str pn = nameFor('a', o.results[0], r);
 
-    if (plan.strategy == agpu::AtomicStrategy::Packed16) {
-      const am::Str hi = pn + "_hi";
-      if (!declarePacked16Word(addr, pn, hi))
-        return declined("tt.atomic_rmw", "pointer has no recorded offset");
-      highs.push_back(hi);
-    } else {
-      cur_->push_back(
-          mc.declStmt(wordPtr, pn, mc.cast(wordPtr, mc.addrOf(addr))));
-      highs.push_back({});
-    }
+    const bool packed16 = plan.strategy == agpu::AtomicStrategy::Packed16;
+    const am::Str hi = packed16 ? pn + "_hi" : "";
+    if (!declareAtomicWordPtr(addr, packed16, wordPtr, pn, hi))
+      return declined("tt.atomic_rmw", "pointer has no recorded offset");
+    highs.push_back(hi);
     ptrs.push_back(pn);
-    values.push_back(val.at(r));
+    values.push_back(inIrType(o.operands[1], val.at(r)));
   }
 
   // Mask is per register.
   agpu::AtomicNames nm;
-  nm.result = "old" + std::to_string(o.results[0]) + "_";
-  if (plan.election.crossesWarp()) {
-    nm.scratch = liveBuffer(agpu::atomicScratchKey(), *elemP);
+  nm.result = "old" + std::to_string(o.results[0]) + body_.scope + "_";
+  if (const int64_t rmwSlots = plan.election.broadcastSlots(numWarps());
+      rmwSlots > 0) {
+    nm.scratch = liveBuffer(agpu::atomicScratchKey(), *elemP, rmwSlots);
     if (nm.scratch.empty())
       return declined("tt.atomic_rmw",
                       "a device function cannot declare the broadcast slot");
@@ -330,9 +359,30 @@ agpu::Decision AgpuEmitter::emitAtomicRmwOp(const agpu::OpView &o) {
   if (outs.size() != (std::size_t)regs)
     return declined("tt.atomic_rmw", "the emitter refused the plan");
 
-  agpu::ValueNames names;
-  for (int64_t r = 0; r < regs; ++r)
-    names.push_back(outs[(std::size_t)r]);
+  // Native UMAX/UMIN declare their result as `uint` while MLIR integers are
+  // signless and held as signed `int`; cast back so downstream signed ops do
+  // not inherit unsignedness.
+  const bool castToSigned = plan.strategy == agpu::AtomicStrategy::Native &&
+                            plan.word == agpu::AtomicWord::U32 &&
+                            elemP->kind == agpu::ElemType::Kind::Int &&
+                            !elemP->isUnsigned;
+  agpu::ValueNames names((std::size_t)regs);
+  for (int64_t r = 0; r < regs; ++r) {
+    if (plan.replicas.isReplica((int)r)) {
+      names[(std::size_t)r] =
+          names[(std::size_t)plan.replicas.canonicalOf((int)r)];
+      continue;
+    }
+    if (castToSigned) {
+      const am::Str sn = nm.result + "s" + std::to_string(r);
+      const am::Type sTy = agpu::mslTypeOf(*elemP);
+      cur_->push_back(
+          mc.declStmt(sTy, sn, mc.cast(sTy, mc.var(outs[(std::size_t)r]))));
+      names[(std::size_t)r] = sn;
+    } else {
+      names[(std::size_t)r] = outs[(std::size_t)r];
+    }
+  }
   body_.sym.bindRegs(o.results[0], std::move(names));
   return agpu::Decision::emitted();
 }
@@ -395,6 +445,8 @@ agpu::Decision AgpuEmitter::emitAtomicAccess(const agpu::OpView &o,
              : agpu::electionExpr(mc, agpu::electFor(spreadOf(ptrV)),
                                   agpu::ThreadNames{});
 
+  if (!isLoad && elected != nullptr && plan.fences.before)
+    cur_->push_back(mc.barrier(am::Barrier::Scope::Device));
   agpu::emitAtomicAccessFenceBefore(mc, *cur_, plan);
 
   for (int64_t r = 0; r < regs; ++r) {
@@ -417,10 +469,11 @@ agpu::Decision AgpuEmitter::emitAtomicAccess(const agpu::OpView &o,
 
     am::Expr *guard = maskAt(o, maskIndex, r);
     if (isLoad) {
-      cur_->push_back(mc.declStmt(agpu::mslTypeOf(*elemP), rn.result,
-                                  hasOther
-                                      ? (am::Expr *)mc.var(ready.ops[2].at(r))
-                                      : (am::Expr *)mc.lit(0)));
+      cur_->push_back(mc.declStmt(
+          agpu::mslTypeOf(*elemP), rn.result,
+          hasOther
+              ? (am::Expr *)mc.var(inIrType(o.operands[2], ready.ops[2].at(r)))
+              : (am::Expr *)mc.lit(0)));
       am::Block body;
       body.push_back(mc.assign(mc.var(rn.result),
                                agpu::atomicLoadValue(mc, plan, pn, rn)));
@@ -430,7 +483,8 @@ agpu::Decision AgpuEmitter::emitAtomicAccess(const agpu::OpView &o,
     }
 
     am::Block body;
-    agpu::emitAtomicStoreValue(mc, body, plan, pn, ready.ops[1].at(r), rn);
+    agpu::emitAtomicStoreValue(mc, body, plan, pn,
+                               inIrType(o.operands[1], ready.ops[1].at(r)), rn);
     mc.guardedInto(*cur_, mc.allOf(elected, guard), std::move(body));
   }
 
@@ -445,33 +499,6 @@ agpu::Decision AgpuEmitter::emitAtomicAccess(const agpu::OpView &o,
   }
   body_.sym.bindRegs(o.results[0], std::move(names));
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerAtomicHandlers() {
-  table_.add("atomic",
-             agpu::forOps({"tt.atomic_rmw"}, [this](const agpu::OpView &o) {
-               return emitAtomicRmwOp(o);
-             }));
-
-  table_.add("atomic_access",
-             agpu::forOps({"tt.atomic_load"}, [this](const agpu::OpView &o) {
-               return emitAtomicAccessOp(o, agpu::AtomicAccess::Load);
-             }));
-
-  table_.add("atomic_access_store",
-             agpu::forOps({"tt.atomic_store"}, [this](const agpu::OpView &o) {
-               return emitAtomicAccessOp(o, agpu::AtomicAccess::Store);
-             }));
-
-  table_.add("cas",
-             agpu::forOps({"tt.atomic_cas"}, [this](const agpu::OpView &o) {
-               return emitAtomicCasOp(o);
-             }));
-
-  table_.add("poll",
-             agpu::forOps({"tt.atomic_poll"}, [this](const agpu::OpView &o) {
-               return emitAtomicPollOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

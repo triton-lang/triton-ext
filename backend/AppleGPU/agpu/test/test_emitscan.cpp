@@ -526,7 +526,7 @@ int main() {
     emitScan(c, body, p, 1, sources(1, 1), nm, adder(c));
     const std::string out = render(body);
     CHECK_HAS(out, "simd_shuffle_and_fill_up(sax0, "
-                   "-metal::numeric_limits<float>::infinity(), 1u)");
+                   "metal::numeric_limits<float>::quiet_NaN(), 1u)");
     CHECK_EQ(countOf(out, "simd_shuffle_and_fill_up"), 5 + 1);
     CHECK_EQ(countOf(out, "simd_shuffle_up("), 0);
     CHECK_EQ(countOf(out, "if ("), 0);
@@ -542,7 +542,7 @@ int main() {
     emitScan(c, body, p, 1, sources(1, 1), nm, adder(c));
     const std::string out = render(body);
     CHECK_HAS(out, "simd_shuffle_and_fill_up(sax0, "
-                   "metal::numeric_limits<float>::infinity(), 1u, 4)");
+                   "metal::numeric_limits<float>::quiet_NaN(), 1u, 4)");
     CHECK_LACKS(out, "lane & 3");
     CHECK_EQ(countOf(out, "if ("), 0);
   }

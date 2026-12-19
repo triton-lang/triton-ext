@@ -20,12 +20,8 @@ inline constexpr int64_t kDeclBudget = 10000;
 // budget to be worth a re-walk. Unmeasured.
 inline constexpr int64_t kRollFragFloor = 1024;
 
-// Past this many MMAs a function rolls its K steps whatever its size. On flex
-// attention's backward (M1 Pro, 2026-09-24) rolling keeps 94 registers, two
-// resident 256-thread threadgroups, where unrolled needs 120 and keeps one:
-// 2.43 against 2.84-2.94 ms, and 2.19 against 2.75 once fragments load by lane.
-// The residency is what it protects; the count is how it is spelled until the
-// roll is judged in Occupancy.h.
+// Past this many MMAs a function rolls its K steps whatever its size, keeping
+// register pressure low enough to preserve threadgroup residency.
 inline constexpr int64_t kRollMmaFloor = 128;
 
 // A rolled panel K loop unrolls until a trip holds about this many MMAs.
@@ -33,8 +29,26 @@ inline constexpr int64_t kRollMmaFloor = 128;
 inline constexpr int64_t kUnrollCount = 8;
 
 // The fewest registers a masked load must fill to earn a peeled unconditional
-// fast path beside its guarded one. Unmeasured.
+// fast path beside its guarded one.
 inline constexpr int64_t kMaskFastPathMinRegs = 4;
+
+// Depth and step caps for dot epilogue drain-chain discovery in AgpuDotChain.
+inline constexpr int kDrainChainMaxDepth = 12;
+inline constexpr int kDrainChainMaxSteps = 6;
+
+inline constexpr int64_t kRollBatchOpFloor = 400;
+
+// Rolling may add at most 1/this more thread steps.
+inline constexpr int64_t kRollBatchSlackDiv = 8;
+
+inline constexpr int64_t threadSteps(int64_t elems, int64_t threads) {
+  return (elems + threads - 1) / threads;
+}
+
+inline constexpr bool rolledBatchKeepsThreadsBusy(int64_t unrolledSteps,
+                                                  int64_t rolledSteps) {
+  return rolledSteps <= unrolledSteps + unrolledSteps / kRollBatchSlackDiv;
+}
 
 inline bool withinDeclBudget(const msl::FuncSize &s) {
   return s.optimiserLoad() <= kDeclBudget;

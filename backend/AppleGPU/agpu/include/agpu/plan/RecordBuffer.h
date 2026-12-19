@@ -90,6 +90,19 @@ msl::Str recordLayoutHeader(const char *tag, std::int32_t headWord,
   return out;
 }
 
+template <class FieldEntry, std::size_t N>
+inline void appendRecordFields(msl::Str &out, const char *tag,
+                               const FieldEntry (&fields)[N]) {
+  for (const auto &f : fields)
+    out += msl::Str(tag) + " field." + f.name + "=" +
+           std::to_string(static_cast<std::int32_t>(f.field)) + "\n";
+}
+
+inline void appendRecordLine(msl::Str &out, const char *tag,
+                             const msl::Str &key, const msl::Str &value) {
+  out += msl::Str(tag) + " " + key + "=" + value + "\n";
+}
+
 } // namespace agpu
 
 #endif // AGPU_RECORD_BUFFER_H

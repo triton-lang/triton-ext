@@ -3,8 +3,6 @@
 #ifndef AGPU_CORE_CONTAINERS_H
 #define AGPU_CORE_CONTAINERS_H
 
-#include "agpu/core/SmallVector.h"
-
 #include <map>
 #include <string>
 #include <string_view>
@@ -13,8 +11,8 @@
 
 namespace agpu::core {
 
-// `N` elements live inline: an AST vector is short and there are many.
-template <class T, unsigned N = 8> using SmallVec = SmallVector<T, N>;
+template <class T, unsigned N = 8> using SmallVector = std::vector<T>;
+template <class T, unsigned N = 8> using SmallVec = std::vector<T>;
 
 // Membership only: nothing iterates a `PtrSet`, so it need not be ordered.
 

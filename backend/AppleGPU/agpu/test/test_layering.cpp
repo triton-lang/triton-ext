@@ -260,10 +260,10 @@ int main() {
     // includes `bind/` would know how one particular IR names its values.
     for (const char *f :
          {"emit/EmitDot.h", "emit/EmitScan.h", "emit/EmitMove.h",
-          "emit/EmitKernel.h", "emit/EmitRebind.h", "emit/EmitMemDesc.h",
-          "emit/EmitPrint.h", "plan/PrintPlan.h", "emit/EmitAssert.h",
-          "plan/AssertPlan.h", "plan/DotPlan.h", "plan/RebindPlan.h",
-          "core/TileView.h", "core/Decline.h", "msl/Ast.h", "msl/Analysis.h"})
+          "emit/EmitKernel.h", "emit/EmitMemDesc.h", "emit/EmitPrint.h",
+          "plan/PrintPlan.h", "emit/EmitAssert.h", "plan/AssertPlan.h",
+          "plan/DotPlan.h", "plan/RebindPlan.h", "core/TileView.h",
+          "core/Decline.h", "msl/Ast.h", "msl/Analysis.h"})
       CHECK(!mentions(includesOf(hdr(f)), "bind/"));
   }
 

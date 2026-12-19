@@ -21,20 +21,8 @@ struct ReadNames {
 };
 
 inline ReadNames namesRead(Expr *e) {
-  ReadNames out;
-  visitExprs(e, [&](Expr *n) {
-    switch (n->kind) {
-    case ExprKind::VarRef:
-      out.names.insert(static_cast<VarRef *>(n)->name);
-      return;
-    case ExprKind::Call:
-      out.opaque = true;
-      return;
-    default:
-      return;
-    }
-  });
-  return out;
+  ExprEffect eff = analyzeExpr(e);
+  return ReadNames{std::move(eff.reads), eff.opaqueRead()};
 }
 
 inline std::size_t fusableRun(const Block &b, std::size_t i) {
@@ -49,6 +37,7 @@ inline std::size_t fusableRun(const Block &b, std::size_t i) {
     return 0;
 
   const PtrSet<Str> &condNames = cond.names;
+  PtrSet<Str> declared;
   std::size_t j = i;
   while (j < b.size()) {
     if (b[j]->kind != StmtKind::If)
@@ -57,10 +46,26 @@ inline std::size_t fusableRun(const Block &b, std::size_t i) {
     if (!cur->elseBody.empty() || !exprsEqual(cur->cond, first->cond))
       break;
     bool clobbered = false;
-    for (Stmt *s : cur->thenBody)
+    bool redeclared = false;
+    SmallVec<Str, 4> curDecls;
+    for (Stmt *s : cur->thenBody) {
       clobbered = clobbered || writesTo(s, condNames);
-    if (clobbered)
+      if (s->kind == StmtKind::Decl) {
+        const Str &nm = static_cast<const Decl *>(s)->name;
+        if (declared.count(nm))
+          redeclared = true;
+        curDecls.push_back(nm);
+      } else if (s->kind == StmtKind::ArrayDecl) {
+        const Str &nm = static_cast<const ArrayDecl *>(s)->name;
+        if (declared.count(nm))
+          redeclared = true;
+        curDecls.push_back(nm);
+      }
+    }
+    if (clobbered || redeclared)
       break;
+    for (const Str &nm : curDecls)
+      declared.insert(nm);
     ++j;
   }
   return j - i;

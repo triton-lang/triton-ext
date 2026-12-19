@@ -12,18 +12,6 @@
 
 namespace agpu {
 
-// One fragment a warp owns: its position in the (mT x nT) fragment grid and
-// which accumulator it belongs to.
-struct Slot {
-  int64_t mi = 0;
-  int64_t ni = 0;
-  int acc = 0; // index into the warp's accumulator list
-
-  bool operator==(const Slot &o) const {
-    return mi == o.mi && ni == o.ni && acc == o.acc;
-  }
-};
-
 // Whether the K steps are unrolled at compile time or rolled into an
 // emitted loop.
 class KStep {

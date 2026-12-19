@@ -153,7 +153,8 @@ built the other way.
 - `TRITON_MSL_DUMP=<path>` - write the emitted MSL for each kernel to `<path>`.
 - `TRITON_MSL_DEBUG=1` - print the emitted MSL to stdout, plus per-kernel
   `.ll`/`.metallib` dumps.
-- `MSL_LOG_REJECT=1` - log every fast-path rejection with its reason and site.
+- `AGPU_DECLINE_LOG=<path>` - append decline summaries and reasons to a log
+  file.
 - `TRITON_MSL_TRACE_FAIL=1` - stack trace at the point emission first fails.
 - `MSL_FUNC_BUDGET_DEBUG=1` - report per-function size budget accounting.
 - `TRITON_MSL_NO_COMPILE=1` - stop after emitting MSL, skip the Metal compiler.

@@ -68,6 +68,7 @@ add_mlir_library(TritonAppleGPUBackend
     lib/TritonAppleGPUTransforms/MaskSelectArmLoads.cpp
     lib/TritonAppleGPUTransforms/PrefetchLoads.cpp
     lib/TritonAppleGPUTransforms/ReduceThroughLayoutChange.cpp
+    lib/TritonAppleGPUTransforms/RollBatchAxis.cpp
     lib/TritonAppleGPUTransforms/StoreShuffleLayout.cpp
 
     ${TO_MSL}/AgpuAssume.cpp
@@ -175,20 +176,19 @@ if(APPLE)
     python_add_library(metal_native MODULE "${BRIDGE_PY}/metal_native.m"
                        WITH_SOABI)
     target_compile_options(metal_native PRIVATE
-        -ObjC++ -fobjc-arc -std=c++20 -O3 -Wno-deprecated-declarations)
+        -ObjC++ -fobjc-arc -std=c++20 -O3 -Wall -Wextra
+        -Wno-missing-field-initializers -Wno-deprecated-declarations)
     target_link_libraries(metal_native PRIVATE
         "-framework Metal" "-framework Foundation")
     target_link_options(metal_native PRIVATE -undefined dynamic_lookup)
-    set_target_properties(metal_native PROPERTIES
-        INSTALL_RPATH "@loader_path/../torch/lib"
-        BUILD_WITH_INSTALL_RPATH TRUE)
     install(TARGETS metal_native LIBRARY DESTINATION triton_apple_backend)
     add_dependencies(TritonAppleGPUBackend metal_native)
 
     python_add_library(metal_torch MODULE "${BRIDGE_PY}/metal_torch.mm"
                        WITH_SOABI)
     target_compile_options(metal_torch PRIVATE
-        -std=c++20 -O3 -Wno-deprecated-declarations)
+        -fobjc-arc -std=c++20 -O3 -Wall -Wextra
+        -Wno-missing-field-initializers -Wno-deprecated-declarations)
     target_link_libraries(metal_torch PRIVATE "${TORCH_LIBRARIES}"
         "-framework Metal" "-framework Foundation")
     target_link_options(metal_torch PRIVATE -undefined dynamic_lookup)
@@ -204,12 +204,17 @@ if(APPLE)
     install(TARGETS metal_torch LIBRARY DESTINATION triton_apple_backend)
     add_dependencies(TritonAppleGPUBackend metal_torch)
 
+    set(_AGPU_MPS_STREAM_H "")
     foreach(_agpu_inc IN LISTS TORCH_INCLUDE_DIRS)
         if(EXISTS "${_agpu_inc}/ATen/mps/MPSStream.h")
             file(READ "${_agpu_inc}/ATen/mps/MPSStream.h" _AGPU_MPS_STREAM_H)
             break()
         endif()
     endforeach()
+    if(_AGPU_MPS_STREAM_H STREQUAL "")
+        message(FATAL_ERROR
+            "ATen/mps/MPSStream.h not found in TORCH_INCLUDE_DIRS (${TORCH_INCLUDE_DIRS})")
+    endif()
     string(FIND "${_AGPU_MPS_STREAM_H}" "commitIfNeeded" _AGPU_COMMIT_AT)
     if(NOT _AGPU_COMMIT_AT EQUAL -1)
         target_compile_definitions(metal_torch PRIVATE AGPU_TORCH_COMMITS_IF_NEEDED)

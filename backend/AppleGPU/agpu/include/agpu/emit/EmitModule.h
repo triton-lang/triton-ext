@@ -90,6 +90,8 @@ inline ModuleResult emitModule(msl::Context &c, ModuleFacts &m,
       r.pool.scratch = Bytes(kr.poolBytes);
       r.pool.driver = "kernel body";
     }
+    if (kr.liveBytes >= 0)
+      r.pool.live = maxBytes(r.pool.live, Bytes(kr.liveBytes));
     r.kernels.push_back(kr);
   }
   r.poolBytes = r.pool.scratch.count();

@@ -35,7 +35,9 @@ def address_table(buffers, device=None):
     if hasattr(buffers[0], "gpu_address"):
         import numpy as np
         from . import metal_native
-        return metal_native.wrap(np.array(addrs, dtype=np.int64))
+        buf = metal_native.alloc(len(addrs) * 8, np.dtype("int64"))
+        np.frombuffer(buf, dtype=np.int64)[:] = addrs
+        return buf
 
     import torch
     return torch.tensor(

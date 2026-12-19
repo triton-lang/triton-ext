@@ -73,7 +73,6 @@ int main() {
     Plan p = planDot(f, kBudget);
     CHECK_EQ(kindOf(p), kScalar);
     CHECK(std::holds_alternative<ScalarParams>(p.params));
-    CHECK(std::get<ScalarParams>(p.params).intAcc);
     CHECK(p.facts.intAcc);
   }
 
@@ -129,7 +128,6 @@ int main() {
     f.fusedAcc = true;
     Plan p = planDot(f, kBudget);
     CHECK_EQ(kindOf(p), kFused);
-    CHECK_EQ(p.fused().fragsPerWarp, 16);
   }
 
   CASE("C's staging region holds accumulators, whatever the output type is");
@@ -242,7 +240,7 @@ int main() {
     CHECK(p.storesCDirect());
     CHECK(p.fused().cDirect);
     CHECK_EQ(p.pool.reserved().count(),
-             p.stage.ab().count() + p.edgeScratch.count());
+             std::max(p.stage.ab().count(), p.edgeScratch.count()));
     CHECK_EQ(p.cPoolRegion().bytes, 0);
     CHECK(!p.cPoolRegion().overlaysOperands);
   }
@@ -357,16 +355,6 @@ int main() {
     CHECK_EQ(panelTiles(32, 32, 32, q), 1);
   }
 
-  CASE("panel counts cover the whole tile");
-  {
-    Plan p = planDot(gemm(256, 256, 256), kBudget);
-    const PanelParams &pp = p.panel();
-    CHECK(pp.panelsM * pp.panel.mp >= 256);
-    CHECK(pp.panelsN * pp.panel.np >= 256);
-    CHECK(pp.panelsK * pp.panel.kp >= 256);
-    CHECK(pp.tiles() > 1);
-  }
-
   // ── pool reservation ───────────────────────────────────────────────────
 
   CASE("C sits alongside the operands when it fits");
@@ -390,32 +378,34 @@ int main() {
     DotFacts f = gemm(64, 64, 64);
     f.fusedAcc = true;
     f.cDirect = true;
-    f.cFallback = false;
     Plan p = planDot(f, kBudget);
     CHECK_EQ(p.edgeScratch.count(), 0);
     CHECK(p.pool.cNeed == p.stage.ab());
   }
 
-  CASE("a ragged direct store reserves the edge scratch");
+  CASE("a ragged direct store overlays edge scratch on staged operands");
   {
     DotFacts f = gemm(60, 64, 64);
     f.fusedAcc = true;
     f.cDirect = true;
-    f.cFallback = false;
     Plan p = planDot(f, kBudget);
     CHECK(p.edgeScratch > Bytes(0));
-    CHECK(p.pool.cNeed == p.stage.ab() + p.edgeScratch);
-    CHECK(p.pool.cReserve() == p.edgeScratch);
+    CHECK(p.pool.cNeed == maxBytes(p.stage.ab(), p.edgeScratch));
   }
 
-  CASE("a direct store with a ragged arm still reserves");
+  CASE("a runtime-bounded direct store reserves edge scratch when operands are "
+       "in place");
   {
     DotFacts f = gemm(64, 64, 64);
     f.fusedAcc = true;
     f.cDirect = true;
-    f.cFallback = true;
+    f.cBounded = true;
+    f.aInPlace = true;
+    f.bInPlace = true;
     Plan p = planDot(f, kBudget);
-    CHECK(p.pool.cNeed > Bytes(0));
+    CHECK(p.edgeScratch > Bytes(0));
+    CHECK(p.pool.cNeed == p.edgeScratch);
+    CHECK(p.pool.cReserve() == p.edgeScratch);
   }
 
   CASE("a reservation of zero is raised to something nameable");
@@ -423,7 +413,6 @@ int main() {
     DotFacts f = gemm(64, 64, 64);
     f.fusedAcc = true;
     f.cDirect = true;
-    f.cFallback = false;
     f.aInPlace = true;
     f.bInPlace = true;
     Plan p = planDot(f, kBudget);
@@ -624,20 +613,6 @@ int main() {
     CHECK_EQ(f.kT(), 8);
   }
 
-  CASE("direct and fused both carry their fragment share");
-  {
-    DotFacts f = gemm(64, 128, 64, 4);
-    Plan d = planDot(f, kBudget);
-    CHECK_EQ(kindOf(d), kDirect);
-    CHECK_EQ(d.direct().fragsPerWarp, 32);
-
-    DotFacts g = gemm(64, 64, 64, 4);
-    g.fusedAcc = true;
-    Plan u = planDot(g, kBudget);
-    CHECK_EQ(kindOf(u), kFused);
-    CHECK_EQ(u.fused().fragsPerWarp, 16);
-  }
-
   // ── the payload separation, finding A.1.5.1 ────────────────────────────
 
   CASE("a strategy's fields are unreachable from another strategy");
@@ -648,7 +623,6 @@ int main() {
     CHECK_EQ(kindOf(p), kFused);
     CHECK(!p.fused().cDirect);
     CHECK_EQ(p.panel().panel.mp, 0);
-    CHECK_EQ(p.panel().tiles(), 0);
   }
 
   // ── batched (rank-3) ───────────────────────────────────────────────────
@@ -1110,6 +1084,38 @@ int main() {
     Plan p = planDot(f, kBudget);
     CHECK(p.facts.aDirect);
     CHECK(!p.facts.aFromRegs);
+    CHECK(p.aSource() == ASource::Direct);
+  }
+
+  CASE("bDirect skips B staging in carried loops and reports BSource::Direct");
+  {
+    DotFacts f = gemm(64, 128, 64);
+    f.carriedAcc = true;
+    f.fusedAcc = true;
+    f.cDirect = true;
+    f.aDirect = true;
+    f.bDirect = true;
+    Plan p = planDot(f, kBudget);
+    CHECK_EQ(kindOf(p), kFused);
+    CHECK(p.bSource() == BSource::Direct);
+    CHECK(p.aSource() == ASource::Direct);
+    CHECK(p.cDrain() == CDrain::Direct);
+    CHECK_EQ(p.stage.a.count(), 0);
+    CHECK_EQ(p.stage.b.count(), 0);
+  }
+
+  CASE(
+      "bDirect is dropped on batched dots and when non-carried whole dot fits");
+  {
+    DotFacts fb = gemm(32, 32, 32);
+    fb.rank = 3;
+    fb.Bd = 2;
+    fb.bDirect = true;
+    CHECK(planDot(fb, kBudget).bSource() == BSource::Staged);
+
+    DotFacts fs = gemm(32, 32, 32);
+    fs.bDirect = true;
+    CHECK(planDot(fs, kBudget).bSource() == BSource::Staged);
   }
 
   return ::agpu_test::report("DotPlan");

@@ -23,19 +23,33 @@ void AgpuEmitter::logDotPlan(const DotOperands &ops, const agpu::Plan &plan) {
   llvm::errs() << "\n";
 }
 
+const agpu::Plan &AgpuEmitter::cachedDotPlan(Operation *dot,
+                                             const DotShape &shape) {
+  if (dot) {
+    if (auto it = body_.dotPlanCache.find(dot); it != body_.dotPlanCache.end())
+      return it->second;
+    const agpu::Plan plan = agpu_.planFor(dotFactsOf(shape));
+    return body_.dotPlanCache.try_emplace(dot, plan).first->second;
+  }
+  static agpu::Plan scratch;
+  scratch = agpu_.planFor(dotFactsOf(shape));
+  return scratch;
+}
+
 agpu::Decision AgpuEmitter::emitDotOp(const agpu::OpView &o) {
   DotOperands ops = dotOperandsOf(o);
   if (!ops.ok())
     return ops.why;
 
-  const agpu::DotFacts f = dotFactsOf(ops.shape);
-  const agpu::Plan plan = agpu_.planFor(f);
+  const agpu::Plan plan = cachedDotPlan(ops.op, ops.shape);
+  const agpu::DotFacts &f = plan.facts;
   logDotPlan(ops, plan);
 
   if (plan.readsBackByRename()) {
-    ops.cOutTy = renameLandingTypeOf(ops.shape);
+    ops.cOutTy = renameLandingTypeOf(ops.shape, plan.accumulatorsOutlivePass());
     if (ops.cOutTy == ops.shape.cTy)
-      ops.cOut = o.results[0];
+      ops.cOut = plan.accumulatorsOutlivePass() ? idOf(ops.shape.cCarried)
+                                                : o.results[0];
   }
 
   if (plan.kind == agpu::Plan::Kind::Unsupported)
@@ -49,7 +63,7 @@ agpu::Decision AgpuEmitter::emitDotOp(const agpu::OpView &o) {
   if (const agpu::Decision d = stageDotOperands(ops, plan, in); !d.ok())
     return d;
 
-  const agpu::Decision d = agpu_.dot(*cur_, f, in);
+  const agpu::Decision d = agpu_.dot(*cur_, plan, in);
   if (!d.ok()) {
     if (d.isBug())
       return declined("tt.dot", "emitDot refused plan kind " +
@@ -87,12 +101,6 @@ agpu::Decision AgpuEmitter::emitDotOp(const agpu::OpView &o) {
       (!ops.shape.cCarried || ops.cOut != idOf(ops.shape.cCarried)))
     body_.absorbedInto.insert(ops.cOut);
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerDotHandler() {
-  table_.add("dot", agpu::forOps({"tt.dot"}, [this](const agpu::OpView &o) {
-               return emitDotOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

@@ -86,6 +86,28 @@ def MaskSelectArmLoads : Pass<"triton-apple-mask-select-arm-loads", "mlir::Modul
   ];
 }
 
+def RollBatchAxis : Pass<"triton-apple-roll-batch-axis", "mlir::ModuleOp"> {
+  let summary = "Roll an independent leading batch axis into an scf.for loop";
+
+  let description = [{
+    Replaces a large unrolled kernel whose leading batch dimension is
+    independent across slices (such as multi-row bitonic sort) with an
+    `scf.for` loop over slices of `numWarps` rows, cutting emitted MSL size
+    and compile time while keeping each warp on full rows.
+  }];
+
+  let options = [
+    Option<"numWarps", "num-warps", "int32_t", /*default=*/"1",
+           "Target rows per loop slice (matches warp count)">
+  ];
+
+  let dependentDialects = [
+    "mlir::triton::TritonDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::arith::ArithDialect"
+  ];
+}
+
 def PrefetchLoads : Pass<"triton-apple-prefetch-loads", "mlir::ModuleOp"> {
   let summary = "Load a loop's dot operands num_stages - 1 iterations ahead";
 
@@ -94,8 +116,8 @@ def PrefetchLoads : Pass<"triton-apple-prefetch-loads", "mlir::ModuleOp"> {
     operand loads before it can stage them for the MMA. Issuing each load
     num_stages - 1 iterations ahead, into registers the loop carries, overlaps
     it with the dots of the iterations in between. A loop's own
-    `tt.num_stages` overrides the option; outer loops and loops that write
-    memory are left as they are.
+    `tt.num_stages` overrides the option; outer loops and loops with stores
+    aliasing the prefetched loads are left as they are.
   }];
 
   let options = [
@@ -111,7 +133,7 @@ def PrefetchLoads : Pass<"triton-apple-prefetch-loads", "mlir::ModuleOp"> {
   ];
 }
 
-def EmitMSL : Pass<"triton-apple-emit-msl", "mlir::ModuleOp"> {
+def EmitMSL : Pass<"emit-msl", "mlir::ModuleOp"> {
   let summary = "Emit Metal Shading Language from TTGIR";
 
   let description = [{

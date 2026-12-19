@@ -59,7 +59,7 @@ int main() {
     msl::Context c;
     const msl::Type ptr =
         msl::Type::scalar(msl::Scalar::I32).pointerTo(msl::AddrSpace::Device);
-    const std::string s = render(poisonPointerDecl(c, "p", ptr));
+    const std::string s = render(c.declStmt(ptr, "p", poisonPointer(c, ptr)));
     CHECK_HAS(s, "nullptr");
     CHECK_HAS(s, "int");
   }

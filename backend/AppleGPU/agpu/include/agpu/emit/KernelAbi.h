@@ -138,10 +138,18 @@ inline Decision abiDecision(const KernelAbi &abi) {
 // Unpinned, the compiler budgets registers for a worst-case threadgroup and
 // can cap the pipeline below the actual launch, failing at dispatch with
 // OutOfResources.
-inline bool shouldPinThreadgroupSize(int64_t poolBytes, int64_t coreBudget,
+inline bool shouldPinThreadgroupSize(int64_t totalTGBytes,
+                                     cost::DeviceProfile prof,
                                      int64_t launchThreads) {
-  return launchThreads > cost::kAlwaysAdmittedThreads ||
-         poolBytes * 2 > coreBudget;
+  return launchThreads > cost::threadsForRegs(prof.maxRegsPerThread, prof) ||
+         cost::tgResidency(totalTGBytes, prof) < 2;
+}
+
+inline bool shouldPinThreadgroupSize(int64_t totalTGBytes, int64_t coreBudget,
+                                     int64_t launchThreads) {
+  cost::DeviceProfile prof = cost::DeviceProfile::apple7();
+  prof.tgCoreBudgetBytes = coreBudget;
+  return shouldPinThreadgroupSize(totalTGBytes, prof, launchThreads);
 }
 
 } // namespace agpu

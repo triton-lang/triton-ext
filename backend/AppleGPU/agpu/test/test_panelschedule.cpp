@@ -377,7 +377,7 @@ int main() {
     CHECK(!s.empty());
     CHECK(tilesCoverOutput(f, s));
     CHECK(readbackIsExactlyOncePerPosition(f, s, plan.panel().panel));
-    CHECK_EQ(s.size(), plan.panel().tiles());
+    CHECK_EQ(s.size(), panelTiles(f.M, f.N, f.K, plan.panel().panel));
   }
 
   CASE("a later tile's staged views land its corner at the buffer's start");

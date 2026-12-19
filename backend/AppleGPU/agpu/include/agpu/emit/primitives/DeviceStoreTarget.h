@@ -6,7 +6,9 @@
 #include "agpu/emit/primitives/Stride.h"
 #include "agpu/msl/Ast.h"
 #include "agpu/plan/Elementwise.h"
+#include "agpu/plan/EpilogueOps.h"
 
+#include <optional>
 #include <vector>
 
 namespace agpu {
@@ -36,6 +38,11 @@ struct DeviceStoreTarget {
   int64_t tileCols = 0;
 
   ElemType elem = f32();
+  MathPolicy mathPolicy = MathPolicy::Strict;
+  // True for a column-major (transposed) device window: element (r, c) sits at
+  // `c * leadingDim + r` and stores via `simdgroup_store(..., ulong2(0),
+  // true)`.
+  bool transposed = false;
 
   bool ok() const { return !base.empty(); }
   bool bounded() const { return rowBound || colBound; }
@@ -57,7 +64,8 @@ struct DrainOperand {
   msl::Expr *splat = nullptr; // Splat: the uniform value
   msl::Str base;              // Row/Tile: the device base pointer
   msl::Expr *baseOffset = nullptr;
-  Stride leadingDim; // Tile: its own row stride
+  Stride leadingDim; // Tile: its own major-axis stride
+  bool transposed = false;
 
   // What `base` points at, for the memoised read. Must match the un-memoised
   // arm's type or `DrainStep::roundBefore` rounds the two differently.
@@ -75,6 +83,11 @@ inline msl::Expr *basePtr(msl::Context &c, const msl::Str &base,
 struct DrainBranchLink {
   msl::Str op;
   DrainOperand operand;
+  EpilogueOp resolvedOp = {};
+
+  EpilogueOp effectiveOp() const {
+    return resolvedOp.valid() ? resolvedOp : epilogueOpOf(op);
+  }
 };
 
 struct DrainStep {
@@ -88,6 +101,16 @@ struct DrainStep {
   // Whether the kernel rounded the running value to the tensor's element
   // before this op consumed it. The drain replays that rounding.
   bool roundBefore = false;
+  // Explicit intermediate rounding target (e.g. f16 before widening back to
+  // f32) and the element type this step computes in. When `roundBeforeTo` is
+  // set it takes precedence over `roundBefore`.
+  std::optional<ElemType> roundBeforeTo;
+  std::optional<ElemType> stepElem;
+  EpilogueOp resolvedOp = {};
+
+  EpilogueOp effectiveOp() const {
+    return resolvedOp.valid() ? resolvedOp : epilogueOpOf(op);
+  }
 };
 
 } // namespace agpu

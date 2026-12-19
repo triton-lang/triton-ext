@@ -33,6 +33,7 @@
 #include "agpu/plan/BandPlan.h"
 #include "agpu/plan/Coherence.h"
 #include "agpu/plan/LaunchPlan.h"
+#include "agpu/plan/RebindPlan.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -48,6 +49,8 @@
 #include <string>
 
 namespace mlir::triton::applegpu::bridge {
+
+llvm::SmallVector<BlockArgument, 2> traceToKernelArgs(Value root);
 
 agpu::LaunchFacts launchFactsOf(Operation *scope);
 
@@ -72,6 +75,7 @@ struct PtrOffset {
 struct LiveBuffer {
   agpu::msl::Str name;
   agpu::msl::Type elem;
+  int64_t count = 1;
   agpu::msl::Str decl;
 };
 
@@ -85,6 +89,11 @@ struct ResidentOperand {
   int64_t bytes = 0;
   int buffer = 0;
 };
+
+// Addressable threadgroup TileView for a MemDescType (shared by
+// `emitLocalAlloc` and `scanPool` so live TG memory sizing includes any
+// padding).
+std::optional<agpu::TileView> tileViewOfMemDesc(gpu::MemDescType mt);
 
 struct BodyState {
   BodyState() = default;
@@ -147,7 +156,34 @@ struct BodyState {
   // Written only via markBasePointer/inheritBasePointer.
   std::set<agpu::ValueId> basePtrs;
 
+  // The type a value's registers are declared in, when wider than the IR type.
+  // Absent means the two agree. Scoped to the body so rolled re-emits and
+  // sibling kernels do not leak stale entries.
+  std::map<agpu::ValueId, agpu::ElemType> declaredFor;
+
+  struct PredicatedArms {
+    std::array<std::vector<Operation *>, 2> cones;
+  };
+  llvm::DenseMap<Operation *, PredicatedArms> predicated;
+  llvm::DenseSet<Operation *> deferred;
+
   std::map<agpu::ValueId, agpu::MemDesc> memDescOf;
+
+  // Single cached DotPlan per tt.dot within this body build (invalidated
+  // automatically on rollK rebuild when BodyState is reconstructed).
+  llvm::DenseMap<Operation *, agpu::Plan> dotPlanCache;
+
+  // Active ping-pong TG double-buffering state for a fused K-loop dot.
+  struct DoubleBufState {
+    agpu::msl::Str ppVar;
+    bool stageA = false;
+    bool stageB = false;
+    int64_t aElems = 0;
+    int64_t bElems = 0;
+    int64_t totalBytes = 0;
+  };
+  llvm::DenseMap<Operation *, DoubleBufState> doubleBuf;
+  int ppSeq = 0;
 
   // Metal admits a threadgroup declaration only in a kernel.
   bool declaresThreadgroup = false;
@@ -155,28 +191,19 @@ struct BodyState {
 
 class AgpuEmitter {
 public:
-  AgpuEmitter(ModuleOp mod, llvm::raw_ostream &os) : mod_(mod), os_(os) {
+  AgpuEmitter(ModuleOp mod, llvm::raw_ostream &os)
+      : mod_(mod), os_(os), layouts_(mod.getContext()) {
     agpu_.gates = agpu::GateSet::fromEnvironment();
   }
 
   LogicalResult emit();
 
+  // Centralized synchronization check driving assert halting and barrier
+  // reasoning.
+  static bool opMaySynchronize(Operation *o);
+
 private:
-  // Insertion order: first match wins.
-  void registerHandlers();
-  void registerArithHandlers(); // elementwise .. cast
-  void registerValueHandlers(); // grid, splat, poison, constant
-  void registerRebindHandler();
-  void registerCallHandler();
-  void registerTileHandlers(); // histogram, gather
-  void registerInterleaveHandler();
-  void registerDotHandler();
-  void registerRangeHandler();
-  void registerAddPtrHandler();
-  void registerAtomicHandlers(); // atomic_rmw, atomic_cas, atomic_poll
-  void registerMemoryHandler();  // load, store
-  void registerMemDescHandler(); // local_alloc/load, memdesc views
-  void registerBarrierHandler(); // ttg.barrier, gpu.barrier
+  agpu::Decision dispatchOp(Operation *op, const agpu::OpView &view);
 
   agpu::Decision walkBlock(Block &block, agpu::msl::Block &out);
 
@@ -196,10 +223,6 @@ private:
 
   LogicalResult addDeviceFn(triton::FuncOp func);
 
-  LogicalResult appendDeviceReturn(triton::FuncOp func,
-                                   const agpu::DeviceFnAbi &abi,
-                                   agpu::msl::Block &body);
-
   struct DeviceFnEntry {
     agpu::DeviceFnFacts facts;
     agpu::DeviceFnAbi abi;
@@ -209,11 +232,6 @@ private:
   agpu::Decision walkOp(Operation *op);
   agpu::OpView opViewOf(Operation *op);
 
-  struct PredicatedArms {
-    std::array<std::vector<Operation *>, 2> cones;
-  };
-  llvm::DenseMap<Operation *, PredicatedArms> predicated_;
-  llvm::DenseSet<Operation *> deferred_;
   void planPredicatedArms(Block &block);
   agpu::Decision emitPredicatedSelect(Operation *sel);
   void traceOp(Operation *op, const agpu::OpView &view);
@@ -223,6 +241,10 @@ private:
 
   agpu::Decision gatherRegionNames(ValueRange srcs, llvm::ArrayRef<int> order,
                                    std::string_view where, RegionSources &into);
+
+  agpu::Decision collectRegionOperands(ValueRange srcs, std::string_view where,
+                                       std::vector<agpu::ElemType> &elems,
+                                       std::vector<int64_t> &regsPerOperand);
 
   agpu::Decision
   scratchRegionsInto(int operands, agpu::msl::Str (*keyFor)(int),
@@ -299,6 +321,9 @@ private:
 
   void planResidentOperands(triton::FuncOp func);
   void stageResidentOperands(scf::ForOp loop);
+  Operation *planDoubleBuffer(scf::ForOp loop);
+
+  const agpu::Plan &cachedDotPlan(Operation *dot, const DotShape &shape);
 
   agpu::DebugBinding printBindingOf(triton::FuncOp func);
 
@@ -316,7 +341,8 @@ private:
   PoolNeed dotPoolNeed(Operation *dot, const DotShape &shape,
                        const agpu::DotFacts &f);
 
-  agpu::msl::Str liveBuffer(const agpu::msl::Str &name, agpu::ElemType elem);
+  agpu::msl::Str liveBuffer(const agpu::msl::Str &name, agpu::ElemType elem,
+                            int64_t count = 1);
 
   agpu::BandPlan bandPlanFor(RankedTensorType ty,
                              const agpu::ElemType &elem) const;
@@ -339,11 +365,18 @@ private:
     return it == elemFor_.end() ? nullptr : &it->second;
   }
   agpu::ElemType declaredOf(agpu::ValueId v) const {
-    const auto it = declaredFor_.find(v);
-    if (it != declaredFor_.end())
+    const auto it = body_.declaredFor.find(v);
+    if (it != body_.declaredFor.end())
       return it->second;
     const agpu::ElemType *e = elemOf(v);
     return e ? *e : agpu::i32();
+  }
+  void propagateDeclared(agpu::ValueId from, agpu::ValueId to) {
+    const auto it = body_.declaredFor.find(from);
+    if (it != body_.declaredFor.end())
+      body_.declaredFor[to] = it->second;
+    else
+      body_.declaredFor.erase(to);
   }
   Value mlirValueOf(agpu::ValueId v) const {
     const auto it = valueFor_.find(v);
@@ -471,6 +504,20 @@ private:
   agpu::Decision emitPerRegister(const agpu::OpView &o, int64_t regs,
                                  const agpu::ElemType &elem, char tag,
                                  BuildFn build) {
+    // Null for tt.poison, which reaches here with no `elemFor_` entry.
+    const agpu::ElemType *ir = elemOf(o.results[0]);
+    // MLIR integers are signless and held as signed in MSL (`elemFor_`).
+    // Ops with unsigned semantics
+    // (divui/remui/shrui/minui/maxui/mulhiui/fptoui) evaluate in the unsigned
+    // type; cast back to the signed IR type at the declaration so downstream
+    // signed ops never inherit unsignedness.
+    const bool normalizeIntSign = ir && ir->kind == agpu::ElemType::Kind::Int &&
+                                  elem.kind == agpu::ElemType::Kind::Int &&
+                                  ir->bits == elem.bits &&
+                                  ir->isUnsigned != elem.isUnsigned;
+    const agpu::ElemType declElem = normalizeIntSign ? *ir : elem;
+    const agpu::msl::Type ty = agpu::mslTypeOf(declElem);
+
     agpu::ValueNames names;
     agpu::msl::Block built;
     {
@@ -481,15 +528,15 @@ private:
           return declined(o.name, "cannot build register " + std::to_string(r));
 
         const agpu::msl::Str n = nameFor(tag, o.results[0], r);
-        const agpu::msl::Type ty = agpu::mslTypeOf(elem);
+        agpu::msl::Expr *val =
+            normalizeIntSign ? agpu_.context().cast(ty, v.value) : v.value;
 
         if (!v.guard) {
-          built.push_back(agpu_.context().declStmt(ty, n, v.value));
+          built.push_back(agpu_.context().declStmt(ty, n, val));
         } else {
           built.push_back(agpu_.context().declStmt(ty, n, v.init));
           agpu::msl::Block one;
-          one.push_back(
-              agpu_.context().assign(agpu_.context().var(n), v.value));
+          one.push_back(agpu_.context().assign(agpu_.context().var(n), val));
           agpu_.context().guardedInto(built, v.guard, std::move(one));
         }
         names.push_back(n);
@@ -498,10 +545,10 @@ private:
     for (agpu::msl::Stmt *s : built)
       cur_->push_back(s);
     body_.sym.bindRegs(o.results[0], std::move(names));
-    // Null for tt.poison, which reaches here with no `elemFor_` entry.
-    const agpu::ElemType *ir = elemOf(o.results[0]);
-    if (ir && agpu::widensToF32(*ir) && elem == agpu::f32())
-      declaredFor_[o.results[0]] = elem;
+    if (ir && agpu::widensToF32(*ir) && declElem == agpu::f32())
+      body_.declaredFor[o.results[0]] = declElem;
+    else
+      body_.declaredFor.erase(o.results[0]);
     return agpu::Decision::emitted();
   }
 
@@ -593,13 +640,16 @@ private:
   // of the result, when its layout resolves and, if the readback adds C, is
   // interchangeable with C's. Null: the result itself. Facts and emission
   // both ask this, so the rename decision and the registers it names agree.
-  Value readbackLandingOf(const DotShape &shape);
-  RankedTensorType renameLandingTypeOf(const DotShape &shape);
+  Value readbackLandingOf(const DotShape &shape, bool fused);
+  RankedTensorType renameLandingTypeOf(const DotShape &shape, bool fused);
 
   // aTy is null when a type could not be read.
   DotShape dotShapeOf(triton::DotOp dot) const;
 
-  agpu::Decision readADirect(const DotOperands &ops, agpu::DotInputs &in);
+  agpu::Decision readOperandDirect(const DeviceTile &tile,
+                                   const agpu::ElemType &elem, Value operandVal,
+                                   const char *which, const char *ptrTag,
+                                   agpu::OperandSource &out);
 
   agpu::Decision strideOf(const DeviceTile &t, const char *which,
                           agpu::Stride &out);
@@ -656,11 +706,31 @@ private:
 
   void inheritBasePointer(agpu::ValueId from, agpu::ValueId to);
 
+  // Atomically aliases `to` to `from`'s registers, declared-type widening, and
+  // base-pointer status.
+  void aliasValue(agpu::ValueId from, agpu::ValueId to, agpu::ValueNames names);
+
+  // Materialises a pointer register carrying an `offsetOf` entry as a single
+  // MSL pointer variable in `*cur_`, or returns `baseName` directly if bare.
+  agpu::msl::Str materializePointerAt(agpu::ValueId id, int64_t reg,
+                                      const agpu::ElemType &ptrElem,
+                                      const agpu::msl::Str &baseName);
+
+  // Pointer expression `base + off` (or `base` if a bare base pointer), or
+  // null if `id` is neither offset-bearing nor a recorded base pointer.
+  agpu::msl::Expr *pointerExprAt(agpu::ValueId id, int64_t reg,
+                                 const agpu::msl::Str &baseName);
+
   // Metal has no 16-bit atomic; both 16-bit paths operate on the containing
   // 32-bit word plus a flag for which half.
   bool declarePacked16Word(agpu::msl::Expr *addr,
                            const agpu::msl::Str &wordName,
                            const agpu::msl::Str &highName);
+
+  bool declareAtomicWordPtr(agpu::msl::Expr *addr, bool packed16,
+                            const agpu::msl::Type &wordPtr,
+                            const agpu::msl::Str &wordName,
+                            const agpu::msl::Str &highName);
 
   bool declareSubWord(agpu::msl::Expr *addr, agpu::SubWord sub,
                       const agpu::msl::Str &wordName,
@@ -840,8 +910,14 @@ private:
 
   int64_t numWarps() const;
 
+  agpu::MathPolicy mathPolicy() const {
+    return mod_->hasAttr(agpu::kFastMathAttr) ? agpu::MathPolicy::Fast
+                                              : agpu::MathPolicy::Strict;
+  }
+
   ModuleOp mod_;
   llvm::raw_ostream &os_;
+  LayoutCache layouts_;
 
   std::unique_ptr<ModuleAxisInfoAnalysis> axisInfo_;
 
@@ -849,7 +925,6 @@ private:
   std::set<int> atomicArgs_;
 
   agpu::Emitter agpu_;
-  agpu::DispatchTable table_;
 
   llvm::DenseMap<Value, agpu::ValueId> ids_;
   agpu::ValueId nextId_ = 0;
@@ -858,10 +933,6 @@ private:
   llvm::DenseMap<std::pair<Type, int>, bool> affineDeltasOf_;
 
   std::map<agpu::ValueId, agpu::ElemType> elemFor_;
-
-  // The type a value's registers are declared in, when wider than the IR type.
-  // Absent means the two agree.
-  std::map<agpu::ValueId, agpu::ElemType> declaredFor_;
 
   std::map<agpu::ValueId, Value> valueFor_;
 
@@ -875,6 +946,8 @@ private:
   llvm::DenseMap<Operation *, bool> cDirectOf_;
 
   std::vector<ResidentOperand> residents_;
+  std::map<Operation *, int64_t> funcResidentLive_;
+  std::map<Operation *, int64_t> funcPeakPool_;
   // Dots whose loop-invariant A residency planning turned away.
   std::set<Operation *> directInvariantA_;
   // Dots whose A may fill from registers under a cover staging would not

@@ -35,6 +35,26 @@ using PtrDims = std::vector<PtrInfo>;
 // Metal's portable vector widths stop at 4.
 inline constexpr int64_t kMaxAccessWidth = 4;
 
+// Metal's device memory pipe issues up to 128-bit (16-byte) transactions.
+// Native vector types stop at 4 elements, so 8x 16-bit and 8/16x 8-bit moves
+// widen further through naturally aligned uint2/uint4 transfers.
+inline constexpr int64_t kMaxMoveBytes = 16;
+
+inline int64_t maxMoveWidthOf(unsigned elemBits) {
+  switch (elemBits) {
+  case 8:
+    return 16; // 16x8-bit = 16B (uint4) or 8x8-bit = 8B (uint2)
+  case 16:
+    return 8; // 8x16-bit = 16B (uint4)
+  case 32:
+    return 4; // 4x32-bit = 16B (float4/int4/uint4)
+  case 64:
+    return 2; // 2x64-bit = 16B (long2/ulong2)
+  default:
+    return 1;
+  }
+}
+
 // Every element here has a `packed_` vector form, so only contiguity forces a
 // demotion. 64-bit is excluded.
 enum class VecElem {
@@ -121,6 +141,29 @@ inline WidthLimit limitFor(int64_t run, const PtrInfo &ptr, VecElem elem) {
   return lim;
 }
 
+// Condition (b) for device moves up to 128 bits (`kMaxMoveBytes`).
+// Widths beyond `kMaxAccessWidth` (8x16-bit, 8/16x8-bit) travel via `uint2` /
+// `uint4` and require natural alignment (8B / 16B); under-aligned accesses
+// fall back to at most 4 elements so `packed_*` remains element-aligned.
+inline WidthLimit limitForMove(int64_t run, const PtrInfo &ptr,
+                               unsigned elemBits) {
+  WidthLimit lim;
+  const int64_t maxW = maxMoveWidthOf(elemBits);
+  if (maxW <= 1)
+    return lim;
+
+  int64_t width = run < maxW ? run : maxW;
+  while (width > 1 && ptr.contiguity < width)
+    width >>= 1;
+  while (width > kMaxAccessWidth && ptr.alignment < width)
+    width >>= 1;
+
+  if (width > 1 && ptr.alignment < width)
+    lim.packed = true;
+  lim.width = width;
+  return lim;
+}
+
 // The whole answer for one access.
 struct AccessPlan {
   int64_t width = 1;
@@ -143,6 +186,28 @@ inline AccessPlan planAccess(const RegBases &bases, const RuntimeSpan &runtime,
 
   const PtrInfo pi = run.dim < (int)ptr.size() ? ptr[run.dim] : PtrInfo{};
   const WidthLimit lim = limitFor(run.length, pi, elem);
+  p.width = lim.width;
+  p.packed = lim.packed;
+  p.dim = lim.width > 1 ? run.dim : -1;
+  return p;
+}
+
+// Device-move width planner supporting 128-bit transactions: 8x 16-bit via
+// uint4, 8/16x 8-bit via uint2/uint4, 4x 32-bit, and 2x 64-bit via
+// long2/ulong2.
+inline AccessPlan planMoveAccess(const RegBases &bases,
+                                 const RuntimeSpan &runtime, const PtrDims &ptr,
+                                 unsigned elemBits) {
+  AccessPlan p;
+  if (maxMoveWidthOf(elemBits) <= 1)
+    return p;
+
+  const RegRun run = longestRegRun(bases, runtime);
+  if (run.dim < 0)
+    return p;
+
+  const PtrInfo pi = run.dim < (int)ptr.size() ? ptr[run.dim] : PtrInfo{};
+  const WidthLimit lim = limitForMove(run.length, pi, elemBits);
   p.width = lim.width;
   p.packed = lim.packed;
   p.dim = lim.width > 1 ? run.dim : -1;

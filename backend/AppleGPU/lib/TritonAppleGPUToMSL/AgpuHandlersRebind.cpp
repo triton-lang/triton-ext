@@ -4,6 +4,7 @@
 #include "AgpuOpTables.h"
 
 #include "agpu/emit/EmitBand.h"
+#include "agpu/emit/EmitConvert.h"
 #include "agpu/emit/EmitElection.h"
 #include "agpu/emit/EmitPoison.h"
 #include "agpu/emit/EmitReshape.h"
@@ -60,8 +61,20 @@ agpu::ShufflePlan AgpuEmitter::shuffleFor(RankedTensorType srcTy,
   if (tileElemCount(srcTy) != tileElemCount(resTy))
     return agpu::ShufflePlan();
 
-  // A shuffle only moves values within a warp and the element maps below are
-  // read at warp 0 only.
+  // Composed LinearLayout::invertAndCompose fast path: resolves
+  // non-replicated in-warp shuffles in O(log N) basis checks without warp-by-
+  // warp enumeration. Falls back to element-table matching only for replicated
+  // sources or rank-changing reshapes where multiple lanes hold the same value.
+  bool needsReplicatedFallback = false;
+  if (const agpu::ShufflePlan composed = composedShuffle(
+          layouts_, srcTy, resTy, order, needsReplicatedFallback);
+      composed.usable())
+    return composed;
+  if (!needsReplicatedFallback)
+    return agpu::ShufflePlan();
+
+  // Replicated-source fallback: verifies warp agreement and matches elements
+  // across lanes (allowing EmitShuffle's `lanetab` fallback).
   if (!warpsAgree(srcTy, resTy, order))
     return agpu::ShufflePlan();
 
@@ -72,9 +85,9 @@ agpu::ShufflePlan AgpuEmitter::shuffleFor(RankedTensorType srcTy,
 
   // Result element (i,j) is source element (j,i); renumber into the result's
   // order before comparing.
+  std::optional<std::vector<int64_t>> renumber;
   if (!order.empty()) {
-    const std::optional<std::vector<int64_t>> renumber =
-        transposedElemMap(srcTy, resTy, order);
+    renumber = transposedElemMap(srcTy, resTy, order);
     if (!renumber)
       return agpu::ShufflePlan();
     for (std::vector<int64_t> &perReg : src)
@@ -84,7 +97,41 @@ agpu::ShufflePlan AgpuEmitter::shuffleFor(RankedTensorType srcTy,
         e = (*renumber)[(std::size_t)e];
       }
   }
-  return agpu::planShuffleFromElems(src, dst);
+  const agpu::ShufflePlan sp = agpu::planShuffleFromElems(src, dst);
+  if (!sp.usable())
+    return sp;
+
+  // Verify warp 0's shuffle permutation holds identically for every warp.
+  const LinearLayout srcLL = gpu::toLinearLayout(srcTy);
+  const auto kWarp = StringAttr::get(srcTy.getContext(), lldim::Warp);
+  const int32_t warps = srcLL.hasInDim(kWarp) ? srcLL.getInDimSize(kWarp) : 1;
+  for (int32_t w = 1; w < warps; ++w) {
+    std::vector<std::vector<int64_t>> srcW = elemsPerLaneAtWarp(srcTy, w);
+    const std::vector<std::vector<int64_t>> dstW = elemsPerLaneAtWarp(resTy, w);
+    if (srcW.empty() || dstW.empty() || dstW.size() != sp.steps.size())
+      return agpu::ShufflePlan();
+    if (renumber) {
+      for (std::vector<int64_t> &perReg : srcW)
+        for (int64_t &e : perReg) {
+          if (e < 0 || e >= (int64_t)renumber->size())
+            return agpu::ShufflePlan();
+          e = (*renumber)[(std::size_t)e];
+        }
+    }
+    for (std::size_t r = 0; r < sp.steps.size(); ++r) {
+      const agpu::ShuffleStep &st = sp.steps[r];
+      if (st.srcReg < 0 || (std::size_t)st.srcReg >= srcW.size())
+        return agpu::ShufflePlan();
+      for (std::size_t l = 0; l < st.srcLane.size(); ++l) {
+        const int32_t sl = st.srcLane[l];
+        if (sl < 0 || (std::size_t)sl >= srcW[(std::size_t)st.srcReg].size())
+          return agpu::ShufflePlan();
+        if (srcW[(std::size_t)st.srcReg][(std::size_t)sl] != dstW[r][l])
+          return agpu::ShufflePlan();
+      }
+    }
+  }
+  return sp;
 }
 
 agpu::Decision
@@ -339,7 +386,7 @@ agpu::Decision AgpuEmitter::emitRebindOp(const agpu::OpView &o) {
       alias.push_back(*s);
     }
     if (!alias.empty()) {
-      body_.sym.bindRegs(o.results[0], std::move(alias));
+      aliasValue(o.operands[0], o.results[0], std::move(alias));
       return agpu::Decision::emitted();
     }
   }
@@ -355,7 +402,7 @@ agpu::Decision AgpuEmitter::emitRebindOp(const agpu::OpView &o) {
       names.push_back(ready.ops[0].at(r));
       inheritOffset(o.operands[0], r, o.results[0], r);
     }
-    body_.sym.bindRegs(o.results[0], std::move(names));
+    aliasValue(o.operands[0], o.results[0], std::move(names));
     return agpu::Decision::emitted();
   }
 
@@ -364,7 +411,7 @@ agpu::Decision AgpuEmitter::emitRebindOp(const agpu::OpView &o) {
   // an interchangeable layout but still moves (i,j) to (j,i).
   if (res.getDefiningOp<gpu::ConvertLayoutOp>() &&
       srcTy.getShape() == resTy.getShape() &&
-      !layoutsInterchangeable(srcTy, resTy))
+      !layouts_.interchangeable(srcTy, resTy))
     return emitRedistribute(o, srcTy, resTy);
 
   // A transpose whose two layouts are the same is still data
@@ -372,40 +419,60 @@ agpu::Decision AgpuEmitter::emitRebindOp(const agpu::OpView &o) {
   if (auto tr = res.getDefiningOp<triton::TransOp>())
     return emitRedistribute(o, srcTy, resTy, tr.getOrder());
 
-  // plan/RebindPlan.h decides which source register feeds each result
-  // register; this layer supplies the coordinate sets.
-  const int64_t srcRegs = registerCount(srcTy);
-  std::vector<agpu::RegCoord> srcCoords;
-  srcCoords.reserve((std::size_t)srcRegs);
-  for (int64_t r = 0; r < srcRegs; ++r) {
-    const std::optional<int64_t> e = flatElemAt(srcTy, (int)r);
-    srcCoords.push_back(e ? agpu::RegCoord{(int32_t)*e}
-                          : agpu::RegCoord{-1 - (int32_t)r});
+  const int64_t srcRegs = layouts_.registerCount(srcTy);
+  const int64_t resRegs = layouts_.registerCount(resTy);
+  const bool isReshape = (bool)res.getDefiningOp<triton::ReshapeOp>();
+  int expandAxis = -1;
+  if (auto ex = res.getDefiningOp<triton::ExpandDimsOp>())
+    expandAxis = (int)ex.getAxis();
+
+  // Composed LinearLayout::invertAndCompose rebind: resolves pure
+  // in-register rebinds across all lanes & warps without lane-0 enumeration.
+  std::vector<int> fromReg;
+  bool mapped = false;
+  if (!isReshape)
+    mapped = composedRebind(layouts_, srcTy, resTy, expandAxis, fromReg);
+
+  if (!mapped) {
+    // Fallback for reshape (element-index flattening) and exotic replicated
+    // layouts where a lane-0 map + cross-thread verification is needed.
+    std::vector<agpu::RegCoord> srcCoords;
+    srcCoords.reserve((std::size_t)srcRegs);
+    for (int64_t r = 0; r < srcRegs; ++r) {
+      const std::optional<int64_t> e = flatElemAt(srcTy, (int)r);
+      srcCoords.push_back(e ? agpu::RegCoord{(int32_t)*e}
+                            : agpu::RegCoord{-1 - (int32_t)r});
+    }
+
+    std::vector<agpu::RegCoord> resCoords;
+    resCoords.reserve((std::size_t)resRegs);
+    for (int64_t r = 0; r < resRegs; ++r) {
+      const std::optional<int64_t> want =
+          elemThroughShapeOp(res, srcTy, resTy, (int)r);
+      if (!want)
+        return declined(o.name, "cannot map a result register to a "
+                                "source element");
+      resCoords.push_back({(int32_t)*want});
+    }
+
+    const agpu::Rebind plan =
+        agpu::rebind(resCoords, agpu::indexByCoord(srcCoords),
+                     [](const agpu::RegCoord &rc, agpu::RegCoord &want) {
+                       want = rc;
+                       return true;
+                     });
+
+    if (!plan.complete() || !rebindAgreesAcrossThreads(srcTy, resTy, plan.from,
+                                                       isReshape, expandAxis)) {
+      if (isReshape || res.getDefiningOp<gpu::ConvertLayoutOp>())
+        return emitRedistribute(o, srcTy, resTy);
+      if (!plan.complete())
+        return emitRedistribute(o, srcTy, resTy);
+      return declined(o.name,
+                      "shape op register mapping disagrees across lanes/warps");
+    }
+    fromReg = plan.from;
   }
-
-  const int64_t resRegs = registerCount(resTy);
-  std::vector<agpu::RegCoord> resCoords;
-  resCoords.reserve((std::size_t)resRegs);
-  for (int64_t r = 0; r < resRegs; ++r) {
-    const std::optional<int64_t> want =
-        elemThroughShapeOp(res, srcTy, resTy, (int)r);
-    if (!want)
-      return declined(o.name, "cannot map a result register to a "
-                              "source element");
-    resCoords.push_back({(int32_t)*want});
-  }
-
-  const agpu::Rebind plan =
-      agpu::rebind(resCoords, agpu::indexByCoord(srcCoords),
-                   [](const agpu::RegCoord &rc, agpu::RegCoord &want) {
-                     want = rc;
-                     return true;
-                   });
-
-  // A result register no source feeds needs an element in another
-  // thread.
-  if (!plan.complete())
-    return emitRedistribute(o, srcTy, resTy);
 
   const Ready ready =
       readyForCounted(o, 0, 1, srcRegs, "a source register was never bound");
@@ -414,22 +481,16 @@ agpu::Decision AgpuEmitter::emitRebindOp(const agpu::OpView &o) {
 
   agpu::ValueNames names;
   for (int64_t r = 0; r < resRegs; ++r) {
-    const int from = plan.from[(std::size_t)r];
+    const int from = fromReg[(std::size_t)r];
     names.push_back(ready.ops[0].at(from));
 
     // A pointer register is a name and an offset.
     inheritOffset(o.operands[0], (int64_t)from, o.results[0], r);
   }
   body_.sym.bindRegs(o.results[0], std::move(names));
+  propagateDeclared(o.operands[0], o.results[0]);
+  inheritBasePointer(o.operands[0], o.results[0]);
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerRebindHandler() {
-  table_.add("rebind", agpu::forOps({kExpandDims, kBroadcast, kConvertLayout,
-                                     "tt.trans", "tt.reshape"},
-                                    [this](const agpu::OpView &o) {
-                                      return emitRebindOp(o);
-                                    }));
 }
 
 bool AgpuEmitter::interleaveCoordsOf(Value v,
@@ -458,6 +519,9 @@ agpu::Decision AgpuEmitter::emitUnsplatOp(const agpu::OpView &o) {
   if (!ready.ok())
     return ready.why;
   body_.sym.bindScalar(o.results[0], ready.ops[0].at(0));
+  propagateDeclared(o.operands[0], o.results[0]);
+  inheritOffset(o.operands[0], 0, o.results[0], 0);
+  inheritBasePointer(o.operands[0], o.results[0]);
   return agpu::Decision::emitted();
 }
 
@@ -489,6 +553,9 @@ agpu::Decision AgpuEmitter::emitFp4ToFpOp(const agpu::OpView &o) {
                     "a result register has no source coordinate");
 
   agpu_.helpers.add(agpu::Helper::Fp4Unpack);
+  const agpu::ConvertPlan narrowPlan =
+      agpu::planConvert(agpu::f32(), *to, agpu::Rounding::Default);
+  agpu_.helpers.require(narrowPlan);
 
   auto &c = agpu_.context();
   return emitPerRegister(
@@ -506,9 +573,10 @@ agpu::Decision AgpuEmitter::emitFp4ToFpOp(const agpu::OpView &o) {
           byte = c.binary(am::BinOp::Shr, byte, c.lit(4));
         am::Expr *val =
             c.call(agpu::helperName(agpu::Helper::Fp4Unpack), {byte});
-        // The helper answers in f32; narrow for f16/bf16 results.
+        // The helper answers in f32; narrow via ConvertPlan so bf16 uses
+        // __agpu_rtne_bfloat rather than raw (bfloat).
         if (!(*to == agpu::f32()))
-          val = c.cast(agpu::mslTypeOf(*to), val);
+          val = agpu::convertExpr(c, narrowPlan, val, *to);
         v.value = val;
         return v;
       });
@@ -552,24 +620,21 @@ agpu::Decision AgpuEmitter::emitJoinSplitOp(const agpu::OpView &o) {
     agpu::ValueNames names = agpu::interleaveNames(plan, *lhs, *rhs);
     if (names.empty())
       return declined(o.name, "a source register was never bound");
+    // Normalize if either operand in a join was widened to f32 while the other
+    // was not; otherwise propagate declaredFor cleanly.
+    if (isJoin && declaredOf(o.operands[0]) != declaredOf(o.operands[1])) {
+      for (std::size_t r = 0; r < plan.from.size(); ++r) {
+        const agpu::ValueId srcId =
+            plan.from[r].first == 0 ? o.operands[0] : o.operands[1];
+        names[r] = inIrType(srcId, names[r]);
+      }
+      body_.declaredFor.erase(o.results[k]);
+    } else {
+      propagateDeclared(o.operands[0], o.results[k]);
+    }
     body_.sym.bindRegs(o.results[k], std::move(names));
   }
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerInterleaveHandler() {
-  table_.add("unsplat", agpu::forOps({kUnsplat}, [this](const agpu::OpView &o) {
-               return emitUnsplatOp(o);
-             }));
-
-  table_.add("fp4ToFp", agpu::forOps({kFp4ToFp}, [this](const agpu::OpView &o) {
-               return emitFp4ToFpOp(o);
-             }));
-
-  table_.add("joinSplit",
-             agpu::forOps({kJoin, "tt.split"}, [this](const agpu::OpView &o) {
-               return emitJoinSplitOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

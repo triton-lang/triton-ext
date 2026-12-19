@@ -51,13 +51,13 @@ int main() {
     CHECK(!isEpilogueBinary(""));
   }
 
-  CASE("both divf spellings map to the same operator");
+  CASE("divf and precise_divf distinguish fast vs guarded division");
   {
     EpilogueBinOp a{}, b{};
     CHECK(epilogueBinOpOf("arith.divf", a));
     CHECK(epilogueBinOpOf("tt.precise_divf", b));
-    CHECK(a == b);
     CHECK(a == EpilogueBinOp::Div);
+    CHECK(b == EpilogueBinOp::PreciseDiv);
   }
 
   CASE("lookup is a pure function of the name");

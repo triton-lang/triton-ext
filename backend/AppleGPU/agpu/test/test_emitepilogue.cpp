@@ -52,10 +52,16 @@ int main() {
     CHECK_EQ(render(epilogueExpr(c, {"arith.mulf", c.var("b")}, c.var("a"))),
              std::string("a * b"));
     CHECK_EQ(render(epilogueExpr(c, {"arith.divf", c.var("b")}, c.var("a"))),
+             std::string("__agpu_div(a, b)"));
+    CHECK_EQ(render(epilogueExpr(c, {"arith.divf", c.var("b")}, c.var("a"),
+                                 f32(), MathPolicy::Fast)),
              std::string("a / b"));
     CHECK_EQ(
         render(epilogueExpr(c, {"tt.precise_divf", c.var("b")}, c.var("a"))),
-        std::string("a / b"));
+        std::string("__agpu_div(a, b)"));
+    CHECK_EQ(render(epilogueExpr(c, {"tt.precise_divf", c.var("b")}, c.var("a"),
+                                 f32(), MathPolicy::Fast)),
+             std::string("__agpu_div(a, b)"));
   }
 
   CASE("a binary with no right operand asserts as a caller error");
@@ -89,61 +95,20 @@ int main() {
     CHECK(epilogueExpr(c, {"math.exp"}, c.var("a")) != nullptr);
   }
 
-  CASE("a costly step declines, so nothing is folded silently");
-  {
-    Decision cheap =
-        epilogueDecision({{"arith.mulf", nullptr}, {"math.absf", nullptr}});
-    CHECK(cheap.ok());
-
-    Decision costly =
-        epilogueDecision({{"arith.mulf", nullptr}, {"math.exp", nullptr}});
-    CHECK(costly.isDecline());
-    CHECK(!costly.isBug());
-
-    Decision unknown = epilogueDecision({{"tt.dot", nullptr}});
-    CHECK(unknown.isDecline());
-  }
-
-  // ── the chain ──────────────────────────────────────────────────────────
-
-  CASE("a chain applies its steps in order, each reading the last");
+  CASE("typed EpilogueOp renders identically without string lookup");
   {
     msl::Context c;
-    const std::vector<EpilogueStep> steps = {
-        {"arith.mulf", c.var("alpha")},
-        {"arith.addf", c.var("bias")},
-    };
-    CHECK_EQ(render(epilogueChain(c, steps, c.var("acc"))),
-             std::string("acc * alpha + bias"));
-  }
-
-  CASE("a chain mixing arities threads through both");
-  {
-    msl::Context c;
-    const std::vector<EpilogueStep> steps = {
-        {"arith.mulf", c.var("alpha")},
-        {"math.absf", nullptr},
-        {"arith.addf", c.var("bias")},
-    };
-    CHECK_EQ(render(epilogueChain(c, steps, c.var("acc"))),
-             std::string("metal::fabs(acc * alpha) + bias"));
-  }
-
-  CASE("one unrenderable step voids the whole chain");
-  {
-    msl::Context c;
-    const std::vector<EpilogueStep> steps = {
-        {"arith.mulf", c.var("alpha")},
-        {"tt.dot", nullptr},
-        {"arith.addf", c.var("bias")},
-    };
-    CHECK(epilogueChain(c, steps, c.var("acc")) == nullptr);
-  }
-
-  CASE("an empty chain is the accumulator itself");
-  {
-    msl::Context c;
-    CHECK_EQ(render(epilogueChain(c, {}, c.var("acc"))), std::string("acc"));
+    const EpilogueOp add = epilogueOpOf("arith.addf");
+    CHECK(add.valid() && add.isBinary() && !add.propagatesNan());
+    CHECK_EQ(render(epilogueExpr(c, add, c.var("b"), c.var("a"))),
+             std::string("a + b"));
+    const EpilogueOp mx = epilogueOpOf("arith.maximumf");
+    CHECK(mx.valid() && mx.propagatesNan());
+    const EpilogueOp ex = epilogueOpOf("math.exp");
+    CHECK(ex.valid() && ex.isUnary());
+    CHECK_EQ(render(epilogueExpr(c, ex, nullptr, c.var("a"))),
+             std::string("metal::exp(a)"));
+    CHECK(!epilogueOpOf("tt.dot").valid());
   }
 
   return ::agpu_test::report("EmitEpilogue");

@@ -9,90 +9,65 @@ indirectly. It surfaces at the next synchronize, or at the next launch once the
 failing kernel has finished when the buffer is host-visible shared memory.
 """
 
-import re as _re
+import threading as _threading
+
+from .debug_layout import (
+    COMMON_REQUIRED,
+    RecordLayout,
+    extract_layout_text,
+    layout_line_regex,
+    parse_layout_nums,
+)
 
 _TAG = "AGPU-ASSERT-LAYOUT"
-_LINE = _re.compile(r"^\s*" + _TAG + r"\s+([A-Za-z0-9_.]+)=(.*)$", _re.M)
-
-_REQUIRED = (
-    "headerWords",
-    "headWord",
-    "recordWords",
-    "records",
-    "bytes",
-    "field.site",
-    "field.pid",
-    "field.tid",
-    "sites",
-)
+_LINE = layout_line_regex(_TAG)
+_REQUIRED = COMMON_REQUIRED
 
 
 class DeviceAssertError(RuntimeError):
     """A `tl.device_assert` failed on the device."""
 
 
-class AssertLayout:
+class AssertLayout(RecordLayout):
     """How to read one kernel's assert buffer, as the emitter described it."""
 
     def __init__(self, nums, messages, wheres):
-        self._nums = nums
+        super().__init__(nums)
         self.messages = messages
         self.wheres = wheres
-
-    @property
-    def nbytes(self):
-        return self._nums["bytes"]
-
-    @property
-    def capacity(self):
-        return self._nums["records"]
-
-    def head(self, words):
-        """How many threads failed an assert."""
-        return int(words[self._nums["headWord"]])
-
-    def field(self, words, slot, name):
-        base = (self._nums["headerWords"] + slot * self._nums["recordWords"] +
-                self._nums["field." + name])
-        return int(words[base])
 
 
 def extract_assert_layout_text(msl):
     """The layout block of an emitted module, or None if it has none."""
-    lines = [m.group(0).strip() for m in _LINE.finditer(msl)]
-    return "\n".join(lines) if lines else None
+    return extract_layout_text(msl, _LINE)
 
 
 def parse_assert_layout(text):
     """Turn a layout block back into something that can decode a buffer."""
-    if not text:
-        return None
-    nums, messages, wheres = {}, {}, {}
-    for key, value in _LINE.findall(text):
+    messages, wheres = {}, {}
+
+    def _extra(key, value):
         if key.startswith("msg."):
             messages[int(key[4:])] = value
-        elif key.startswith("where."):
+            return True
+        if key.startswith("where."):
             wheres[int(key[6:])] = value
-        else:
-            nums[key] = int(value)
+            return True
+        return False
 
-    if not nums:
-        return None
-
-    missing = [k for k in _REQUIRED if k not in nums]
-    if missing:
-        raise RuntimeError(
-            f"emitted assert layout is missing {missing}; the emitter and "
-            "this decoder are out of sync (see agpu/plan/AssertPlan.h)")
-    return AssertLayout(nums, messages, wheres)
+    nums = parse_layout_nums(text, _LINE, _REQUIRED, _extra, "assert",
+                             "agpu/plan/AssertPlan.h")
+    return None if nums is None else AssertLayout(nums, messages, wheres)
 
 
 _pending = {}
+_pending_lock = _threading.Lock()
 
 
 def defer(key, layout, buffer):
     """Check `buffer` at the next synchronize."""
-    _pending[key] = (layout, buffer)
+    with _pending_lock:
+        _pending[key] = (layout, buffer)
 
 
 def _clear(rt, buffer):
@@ -105,21 +80,37 @@ def _clear(rt, buffer):
 
 def check_landed(rt):
     """Before a launch: raise for an earlier launch whose failure the host can
-    already see, without waiting for the device."""
-    for key, (layout, buffer) in list(_pending.items()):
+    already see, without waiting for the device on the fast (no-failure) path."""
+    if not _pending:
+        return
+    with _pending_lock:
+        items = list(_pending.items())
+    for key, (layout, buffer) in items:
         words = rt.peek_u32(buffer)
         if words is None or layout.head(words) == 0:
             continue
-        words = words.copy()
-        del _pending[key]
+        # Failure detected (slow error path): wait for the GPU to finish writing
+        # site/pid/tid before reading and clearing the shared buffer.
+        sync = getattr(rt, "synchronize", None)
+        if sync is not None:
+            sync()
+        words = rt.peek_u32(buffer)
+        if words is None:
+            words = rt.as_u32(buffer)
+        snap = words.copy()
+        with _pending_lock:
+            _pending.pop(key, None)
         _clear(rt, buffer)
-        check(layout, words)
+        check(layout, snap)
 
 
 def check_pending(rt):
     """After a synchronize: raise for the first launch whose assert failed."""
-    pending = list(_pending.values())
-    _pending.clear()
+    with _pending_lock:
+        if not _pending:
+            return
+        pending = list(_pending.values())
+        _pending.clear()
     failed = None
     for layout, buffer in pending:
         words = rt.peek_u32(buffer)

@@ -47,8 +47,9 @@ SmallVector<Operation *> dotOperandLoads(scf::ForOp loop) {
         Operation *def = work.pop_back_val().getDefiningOp();
         if (!def || def->getBlock() != body || !seen.insert(def).second)
           continue;
-        if (isa<tt::LoadOp>(def)) {
-          loads.push_back(def);
+        if (auto load = dyn_cast<tt::LoadOp>(def)) {
+          if (!load.getIsVolatile())
+            loads.push_back(def);
           continue;
         }
         if (!isMemoryEffectFree(def))
@@ -89,7 +90,8 @@ std::optional<DenseSet<Value>> argumentsBehind(Value value) {
       work.push_back(loop.getYieldedValues()[i]);
     } else if (auto branch = dyn_cast<scf::IfOp>(def)) {
       work.push_back(branch.thenYield().getOperand(i));
-      work.push_back(branch.elseYield().getOperand(i));
+      if (!branch.getElseRegion().empty())
+        work.push_back(branch.elseYield().getOperand(i));
     } else if (!isa<ub::PoisonOp>(def)) {
       const size_t before = work.size();
       if (isPure(def))
@@ -171,6 +173,7 @@ llvm::SetVector<Operation *> aheadSet(scf::ForOp loop,
   Block *body = loop.getBody();
   auto yield = cast<scf::YieldOp>(body->getTerminator());
   llvm::SetVector<Operation *> ahead;
+  DenseSet<BlockArgument> seenArgs;
   SmallVector<Operation *> work(loads.begin(), loads.end());
   while (!work.empty()) {
     Operation *op = work.pop_back_val();
@@ -185,18 +188,20 @@ llvm::SetVector<Operation *> aheadSet(scf::ForOp loop,
     llvm::SetVector<Value> used(op->getOperands().begin(),
                                 op->getOperands().end());
     getUsedValuesDefinedAbove(op->getRegions(), used);
-    for (Value v : used) {
+    SmallVector<Value> valWork(used.begin(), used.end());
+    while (!valWork.empty()) {
+      Value v = valWork.pop_back_val();
       if (Operation *def = v.getDefiningOp()) {
         if (def->getBlock() == body)
           work.push_back(def);
         continue;
       }
       auto arg = dyn_cast<BlockArgument>(v);
-      if (!arg || arg.getOwner() != body || arg == loop.getInductionVar())
+      if (!arg || arg.getOwner() != body || arg == loop.getInductionVar() ||
+          !seenArgs.insert(arg).second)
         continue;
       Value next = yield.getOperand(arg.getArgNumber() - 1);
-      if (Operation *def = next.getDefiningOp(); def && def->getBlock() == body)
-        work.push_back(def);
+      valWork.push_back(next);
     }
   }
   return ahead;

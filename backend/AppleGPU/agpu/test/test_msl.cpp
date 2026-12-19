@@ -651,5 +651,63 @@ int main() {
     CHECK_EQ(static_cast<int>(StmtKind::StructDecl) + 1, 15);
   }
 
+  CASE("negated -0.0f is parenthesised so it never prints as --0.0f");
+  {
+    Context c;
+    CHECK_EQ(renderExpr(c.unary(UnOp::Neg, c.litF(-0.0))),
+             std::string("-(-0.0f)"));
+  }
+
+  CASE("64-bit, unsigned and MIN integer literals carry valid MSL spellings");
+  {
+    Context c;
+    CHECK_EQ(renderExpr(c.lit(1, Type::scalar(Scalar::I64))),
+             std::string("1L"));
+    CHECK_EQ(renderExpr(c.lit(1, Type::scalar(Scalar::U64))),
+             std::string("1ul"));
+    CHECK_EQ(renderExpr(c.lit(std::numeric_limits<int32_t>::min())),
+             std::string("(-2147483647 - 1)"));
+    CHECK_EQ(renderExpr(c.lit(std::numeric_limits<int64_t>::min(),
+                              Type::scalar(Scalar::I64))),
+             std::string("(-9223372036854775807L - 1L)"));
+    CHECK_EQ(renderExpr(c.lit(static_cast<int64_t>(0x8000000000000000ULL),
+                              Type::scalar(Scalar::U64))),
+             std::string("9223372036854775808ul"));
+    CHECK_EQ(renderExpr(c.litHex(static_cast<int64_t>(-1), Context::u32())),
+             std::string("0xffffffffu"));
+  }
+
+  CASE("constant folding respects unsigned width, avoids shift UB, and keeps "
+       "side effects");
+  {
+    Context c;
+    const Type u32 = Context::u32();
+    Expr *wrap = c.add(c.lit(0xffffffffLL, u32), c.lit(1, u32));
+    CHECK(wrap->kind == ExprKind::Literal);
+    CHECK_EQ(static_cast<Literal *>(wrap)->intValue, 0);
+
+    Expr *shr = c.binary(BinOp::Shr, c.lit(0x80000000LL, u32), c.lit(1, u32));
+    CHECK(shr->kind == ExprKind::Literal);
+    CHECK_EQ(static_cast<Literal *>(shr)->intValue, 0x40000000LL);
+
+    Expr *badShift = c.binary(BinOp::Shl, c.lit(1), c.lit(40));
+    CHECK(badShift->kind == ExprKind::Binary);
+
+    Expr *mulCall = c.mul(c.lit(0), c.call("side_effect", {}));
+    CHECK(mulCall->kind == ExprKind::Binary);
+
+    CHECK(!exprsEqual(c.litF(-0.0), c.litF(0.0)));
+    CHECK(!(Context::i32().withQual(Type::Const) == Context::i32()));
+  }
+
+  CASE("double literals overflowing float print as INFINITY, never inf.0f");
+  {
+    Context c;
+    CHECK_EQ(renderExpr(c.litF(1e50)), std::string("INFINITY"));
+    CHECK_EQ(renderExpr(c.litF(-1e50)), std::string("(-INFINITY)"));
+    CHECK_EQ(renderExpr(c.litF(1e50, Type::scalar(Scalar::BF16))),
+             std::string("bfloat(INFINITY)"));
+  }
+
   return ::agpu_test::report("MSL");
 }

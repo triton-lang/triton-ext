@@ -38,6 +38,8 @@ inline msl::Expr *identityExpr(msl::Context &c, Identity id, ElemType elem) {
     return limit("infinity");
   case Identity::NegInf:
     return c.unary(msl::UnOp::Neg, limit("infinity"));
+  case Identity::NaN:
+    return limit("quiet_NaN");
   case Identity::Lowest:
     return limit("lowest");
   case Identity::Highest:
@@ -209,30 +211,52 @@ emitScanCarry(msl::Context &c, msl::Block &body, const ScanPlan &p,
       c.binary(msl::BinOp::And, c.var(nm.warpId), c.lit((int64_t)p.warpMask));
 
   CombineNames carry;
-  for (int k = 0; k < nOp; ++k) {
-    const msl::Str v = nm.carry + std::to_string(k);
-    body.push_back(c.declStmt(mslTypeOf(p.elemAt(k)), v,
-                              scanTotalSlot(c, p, nm, numWarps, fold[0], k)));
+  const char *warpPrefixFn = p.warpPrefixIntrinsic(fold, nOp);
+  if (warpPrefixFn) {
+    const ElemType e = p.elemAt(0);
+    const int64_t nCarry = (int64_t)fold.size();
+    msl::Expr *anchor = c.binary(msl::BinOp::And, c.var(nm.warpId),
+                                 c.lit((int64_t)p.anchorMask(numWarps)));
+    msl::Expr *warpTerm = c.binary(msl::BinOp::Add, anchor, c.var(nm.laneId));
+    msl::Expr *slot =
+        c.subscript(c.var(nm.scratch[0]), anchorExpr(c, p.scratch, warpTerm));
+    msl::Expr *ident = simdPadIdentityExpr(c, p.combiner, e);
+    const msl::Str v = nm.carry + "0";
+    body.push_back(c.declStmt(
+        mslTypeOf(e), v,
+        c.ternary(c.binary(msl::BinOp::Lt, c.var(nm.laneId), c.lit(nCarry)),
+                  slot, ident)));
+    body.push_back(c.assign(c.var(v), c.call(warpPrefixFn, {c.var(v)})));
+    body.push_back(c.assign(
+        c.var(v), shuffleOf(c, msl::builtin::simd::Shuffle, e, v, position)));
     carry.push_back(v);
-  }
-  for (std::size_t i = 1; i < fold.size(); ++i) {
-    const int64_t w = fold[i];
-    msl::Block inner;
-    CombineNames peers;
+  } else {
     for (int k = 0; k < nOp; ++k) {
-      const msl::Str v = nm.carry + std::to_string(w) + "_" + std::to_string(k);
-      inner.push_back(c.declStmt(mslTypeOf(p.elemAt(k)), v,
-                                 scanTotalSlot(c, p, nm, numWarps, w, k)));
-      peers.push_back(v);
+      const msl::Str v = nm.carry + std::to_string(k);
+      body.push_back(c.declStmt(mslTypeOf(p.elemAt(k)), v,
+                                scanTotalSlot(c, p, nm, numWarps, fold[0], k)));
+      carry.push_back(v);
     }
-    // The carry so far is the earlier value, so it leads.
-    const Result<CombineNames> out = combine(inner, carry, peers);
-    if (!out.ok())
-      return out.why;
-    for (int k = 0; k < nOp; ++k)
-      inner.push_back(c.assign(c.var(carry[k]), c.var(out.value[k])));
-    c.guardedInto(body, c.binary(p.carryOp(), position, c.lit(w)),
-                  std::move(inner));
+    for (std::size_t i = 1; i < fold.size(); ++i) {
+      const int64_t w = fold[i];
+      msl::Block inner;
+      CombineNames peers;
+      for (int k = 0; k < nOp; ++k) {
+        const msl::Str v =
+            nm.carry + std::to_string(w) + "_" + std::to_string(k);
+        inner.push_back(c.declStmt(mslTypeOf(p.elemAt(k)), v,
+                                   scanTotalSlot(c, p, nm, numWarps, w, k)));
+        peers.push_back(v);
+      }
+      // The carry so far is the earlier value, so it leads.
+      const Result<CombineNames> out = combine(inner, carry, peers);
+      if (!out.ok())
+        return out.why;
+      for (int k = 0; k < nOp; ++k)
+        inner.push_back(c.assign(c.var(carry[k]), c.var(out.value[k])));
+      c.guardedInto(body, c.binary(p.carryOp(), position, c.lit(w)),
+                    std::move(inner));
+    }
   }
 
   // Every register, every lane. A preceding warp's total belongs to all 32
@@ -449,6 +473,10 @@ inline Result<ScanResults> emitScan(msl::Context &c, msl::Block &body,
         for (const msl::Str &s : got[(std::size_t)k])
           results[(std::size_t)k].push_back(s);
     }
+    // Close the final chain-read epoch so subsequent pool writers cannot race
+    // with slow warps reading the last segment's chain slot.
+    if (p.crossWarp && p.windowsChain())
+      body.push_back(c.barrier());
     return R::of(std::move(results));
   }
 
@@ -489,57 +517,86 @@ inline Result<ScanResults> emitScan(msl::Context &c, msl::Block &body,
     if (const Decision d = fold(body, at(r - 1), r); !d.ok())
       return R::no(d);
 
-  // The cross-lane phases run on a separate accumulator, seeded from the last
-  // register, which holds this thread's whole running total.
-  CombineNames laneScan;
-  for (int k = 0; k < nOp; ++k) {
-    const msl::Str a = nm.acc + "x" + std::to_string(k);
+  const char *inclFn = p.laneIntrinsic(p.scratch.warpSize);
+  const char *exclFn = p.prefixIntrinsic(p.scratch.warpSize);
+
+  // Single-register single-warp intrinsic scan: one `simd_prefix_inclusive_*`
+  // computes the final result directly with no dead inclusive/exclusive pair.
+  if (regs == 1 && !p.crossWarp && inclFn) {
     body.push_back(
-        c.declStmt(mslTypeOf(p.elemAt(k)), a,
-                   c.var(acc[(std::size_t)k][(std::size_t)(regs - 1)])));
-    laneScan.push_back(a);
-  }
-
-  if (const Decision d = emitScanLanes(c, body, p, laneScan, nm, combine);
-      !d.ok())
-    return R::no(d);
-
-  // Published straight after the ladder: a warp publishes its whole total,
-  // which the ladder just left in its top lane.
-  emitScanPublish(c, body, p, laneScan, nm);
-
-  // The preceding lanes' contribution, folded into every register, before the
-  // cross-warp carry. This fold is guarded (the first lane along the axis has
-  // no predecessor) while the warp carry applies to every lane, so the order
-  // matters. Shuffled by the smallest delta, one hop back.
-  if (const char *fn = p.prefixIntrinsic(p.scratch.warpSize)) {
+        c.assign(c.var(acc[0][0]), c.call(inclFn, {c.var(acc[0][0])})));
+  } else if (!p.crossWarp && exclFn) {
+    // Multi-register single-warp intrinsic scan: no warp total is published,
+    // so skip the unused inclusive lane scan and only run the exclusive prefix.
     const msl::Str a = nm.acc + "p0";
     body.push_back(
         c.declStmt(mslTypeOf(p.elemAt(0)), a,
-                   c.call(fn, {c.var(acc[0][(std::size_t)(regs - 1)])})));
-    const CombineNames prefix = {a};
-    for (int64_t r = 0; r < regs; ++r)
-      if (const Decision d = fold(body, prefix, r); !d.ok())
-        return R::no(d);
-  } else if (!p.laneSteps.empty()) {
-    const int64_t low = p.laneSteps.front().delta;
-    CombineNames prefix;
-    for (int k = 0; k < nOp; ++k) {
-      const msl::Str a = nm.acc + "p" + std::to_string(k);
-      body.push_back(
-          c.declStmt(mslTypeOf(p.elemAt(k)), a,
-                     scanShuffle(c, p, laneScan[k], low, p.elemAt(k))));
-      prefix.push_back(a);
-    }
+                   c.call(exclFn, {c.var(acc[0][(std::size_t)(regs - 1)])})));
     msl::Block inner;
+    const CombineNames prefix = {a};
     for (int64_t r = 0; r < regs; ++r)
       if (const Decision d = fold(inner, prefix, r); !d.ok())
         return R::no(d);
-    msl::Expr *cond =
-        p.fills() ? nullptr
-                  : c.binary(p.guardOp(), axisLane(c, p, nm),
-                             c.lit(p.guardBound(low, p.scratch.warpSize)));
-    c.guardedInto(body, cond, std::move(inner));
+    c.guardedInto(body, c.binary(msl::BinOp::Ne, c.var(nm.laneId), c.lit(0)),
+                  std::move(inner));
+  } else {
+    // The cross-lane phases run on a separate accumulator, seeded from the last
+    // register, which holds this thread's whole running total.
+    CombineNames laneScan;
+    for (int k = 0; k < nOp; ++k) {
+      const msl::Str a = nm.acc + "x" + std::to_string(k);
+      body.push_back(
+          c.declStmt(mslTypeOf(p.elemAt(k)), a,
+                     c.var(acc[(std::size_t)k][(std::size_t)(regs - 1)])));
+      laneScan.push_back(a);
+    }
+
+    if (const Decision d = emitScanLanes(c, body, p, laneScan, nm, combine);
+        !d.ok())
+      return R::no(d);
+
+    // Published straight after the ladder: a warp publishes its whole total,
+    // which the ladder just left in its top lane.
+    emitScanPublish(c, body, p, laneScan, nm);
+
+    // The preceding lanes' contribution, folded into every register, before the
+    // cross-warp carry. This fold is guarded (the first lane along the axis has
+    // no predecessor) while the warp carry applies to every lane, so the order
+    // matters. Shuffled by the smallest delta, one hop back.
+    if (exclFn) {
+      const msl::Str a = nm.acc + "p0";
+      body.push_back(
+          c.declStmt(mslTypeOf(p.elemAt(0)), a,
+                     c.call(exclFn, {c.var(acc[0][(std::size_t)(regs - 1)])})));
+      // Lane 0 has no predecessor: skipping the fold keeps -0.0f intact
+      // (since simd_prefix_exclusive_sum returns +0.0f on lane 0).
+      msl::Block inner;
+      const CombineNames prefix = {a};
+      for (int64_t r = 0; r < regs; ++r)
+        if (const Decision d = fold(inner, prefix, r); !d.ok())
+          return R::no(d);
+      c.guardedInto(body, c.binary(msl::BinOp::Ne, c.var(nm.laneId), c.lit(0)),
+                    std::move(inner));
+    } else if (!p.laneSteps.empty()) {
+      const int64_t low = p.laneSteps.front().delta;
+      CombineNames prefix;
+      for (int k = 0; k < nOp; ++k) {
+        const msl::Str a = nm.acc + "p" + std::to_string(k);
+        body.push_back(
+            c.declStmt(mslTypeOf(p.elemAt(k)), a,
+                       scanShuffle(c, p, laneScan[k], low, p.elemAt(k))));
+        prefix.push_back(a);
+      }
+      msl::Block inner;
+      for (int64_t r = 0; r < regs; ++r)
+        if (const Decision d = fold(inner, prefix, r); !d.ok())
+          return R::no(d);
+      msl::Expr *cond =
+          p.fills() ? nullptr
+                    : c.binary(p.guardOp(), axisLane(c, p, nm),
+                               c.lit(p.guardBound(low, p.scratch.warpSize)));
+      c.guardedInto(body, cond, std::move(inner));
+    }
   }
 
   // The warps before this one: one carry, folded into every register.

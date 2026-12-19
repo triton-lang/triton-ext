@@ -7,11 +7,14 @@
 #include "Dialect/TritonAppleGPU/IR/LinearLayoutDims.h"
 #include "agpu/bind/LayoutBind.h"
 #include "agpu/core/Units.h"
+#include "agpu/plan/ShufflePlan.h"
 
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/LinearLayout.h"
+
+#include "llvm/ADT/DenseMap.h"
 
 #include <optional>
 #include <set>
@@ -22,10 +25,9 @@ namespace mlir::triton::applegpu::bridge {
 namespace lldim = mlir::triton::applegpu::lldim;
 
 // Consumers treat a missing dimension and an all-zero-basis one alike.
-inline agpu::BasisRow basisRow(const LinearLayout &ll, MLIRContext *ctx,
-                               llvm::StringRef inDim, StringAttr outDim) {
+inline agpu::BasisRow basisRow(const LinearLayout &ll, StringAttr dim,
+                               StringAttr outDim) {
   agpu::BasisRow row;
-  const auto dim = StringAttr::get(ctx, inDim);
   if (!ll.hasInDim(dim))
     return row;
   for (int b = 0, n = ll.getInDimSizeLog2(dim); b < n; ++b)
@@ -33,14 +35,64 @@ inline agpu::BasisRow basisRow(const LinearLayout &ll, MLIRContext *ctx,
   return row;
 }
 
+inline agpu::BasisRow basisRow(const LinearLayout &ll, MLIRContext *ctx,
+                               llvm::StringRef inDim, StringAttr outDim) {
+  return basisRow(ll, StringAttr::get(ctx, inDim), outDim);
+}
+
+// Cached input-dimension StringAttrs so inner loops avoid repeated lookups.
+struct DimAttrs {
+  StringAttr reg, lane, warp, block;
+  explicit DimAttrs(MLIRContext *ctx)
+      : reg(StringAttr::get(ctx, lldim::Register)),
+        lane(StringAttr::get(ctx, lldim::Lane)),
+        warp(StringAttr::get(ctx, lldim::Warp)),
+        block(StringAttr::get(ctx, lldim::Block)) {}
+};
+
+// Cached LinearLayout + DimAttrs facade: avoids rebuilding
+// gpu::toLinearLayout(rt) and StringAttr lookups inside per-register/op loops.
+class LayoutCache {
+public:
+  explicit LayoutCache(MLIRContext *ctx) : dims_(ctx) {}
+
+  const DimAttrs &dims() const { return dims_; }
+
+  const LinearLayout &get(RankedTensorType rt) const {
+    const void *key = rt.getAsOpaquePointer();
+    if (auto it = cache_.find(key); it != cache_.end())
+      return it->second;
+    return cache_.try_emplace(key, gpu::toLinearLayout(rt)).first->second;
+  }
+
+  int64_t registerCount(RankedTensorType rt) const {
+    const LinearLayout &ll = get(rt);
+    return ll.hasInDim(dims_.reg) ? ll.getInDimSize(dims_.reg) : 1;
+  }
+
+  bool interchangeable(RankedTensorType a, RankedTensorType b) const {
+    return a.getShape() == b.getShape() && get(a) == get(b);
+  }
+
+private:
+  DimAttrs dims_;
+  mutable llvm::DenseMap<const void *, LinearLayout> cache_;
+};
+
+inline agpu::LayoutSource layoutSourceOf(const LinearLayout &ll,
+                                         const DimAttrs &dims,
+                                         StringAttr outDim) {
+  agpu::LayoutSource s;
+  s.reg = basisRow(ll, dims.reg, outDim);
+  s.lane = basisRow(ll, dims.lane, outDim);
+  s.warp = basisRow(ll, dims.warp, outDim);
+  s.block = basisRow(ll, dims.block, outDim);
+  return s;
+}
+
 inline agpu::LayoutSource layoutSourceOf(const LinearLayout &ll,
                                          MLIRContext *ctx, StringAttr outDim) {
-  agpu::LayoutSource s;
-  s.reg = basisRow(ll, ctx, lldim::Register, outDim);
-  s.lane = basisRow(ll, ctx, lldim::Lane, outDim);
-  s.warp = basisRow(ll, ctx, lldim::Warp, outDim);
-  s.block = basisRow(ll, ctx, lldim::Block, outDim);
-  return s;
+  return layoutSourceOf(ll, DimAttrs(ctx), outDim);
 }
 
 inline agpu::LayoutSource layoutSourceOf(RankedTensorType rt,
@@ -67,29 +119,35 @@ struct ScanRegisterKey {
 // LinearLayout::apply requires a dimension the layout does not have be
 // skipped.
 inline std::optional<SmallVector<int32_t>>
-applyAt(const LinearLayout &ll, MLIRContext *ctx, ArrayRef<int64_t> shape,
+applyAt(const LinearLayout &ll, const DimAttrs &dims, ArrayRef<int64_t> shape,
         int32_t reg, int32_t lane, int32_t warp, int32_t block) {
-  SmallVector<std::pair<StringAttr, int32_t>> ins;
-  ins.push_back({StringAttr::get(ctx, lldim::Register), reg});
-  const std::pair<llvm::StringRef, int32_t> rest[] = {
-      {lldim::Lane, lane}, {lldim::Warp, warp}, {lldim::Block, block}};
-  for (const auto &d : rest) {
-    const auto dim = StringAttr::get(ctx, d.first);
-    if (ll.hasInDim(dim))
-      ins.push_back({dim, d.second});
-  }
+  SmallVector<std::pair<StringAttr, int32_t>, 4> ins;
+  ins.push_back({dims.reg, reg});
+  if (ll.hasInDim(dims.lane))
+    ins.push_back({dims.lane, lane});
+  if (ll.hasInDim(dims.warp))
+    ins.push_back({dims.warp, warp});
+  if (ll.hasInDim(dims.block))
+    ins.push_back({dims.block, block});
 
   const auto outs = ll.apply(ins);
   if (outs.size() != shape.size())
     return std::nullopt;
 
   SmallVector<int32_t> coord;
+  coord.reserve(outs.size());
   for (std::size_t d = 0; d < outs.size(); ++d) {
     if (outs[d].second < 0 || outs[d].second >= shape[d])
       return std::nullopt;
     coord.push_back(outs[d].second);
   }
   return coord;
+}
+
+inline std::optional<SmallVector<int32_t>>
+applyAt(const LinearLayout &ll, MLIRContext *ctx, ArrayRef<int64_t> shape,
+        int32_t reg, int32_t lane, int32_t warp, int32_t block) {
+  return applyAt(ll, DimAttrs(ctx), shape, reg, lane, warp, block);
 }
 
 // Row-major, matching DenseElementsAttr's storage order.
@@ -116,12 +174,12 @@ inline std::optional<std::vector<int64_t>> registerCoordAt(RankedTensorType rt,
 // bases are disjoint.
 inline bool registerDeltasAreAffine(RankedTensorType rt, int regs) {
   const LinearLayout ll = gpu::toLinearLayout(rt);
+  const DimAttrs dims(rt.getContext());
   for (int axis = 0; axis < (int)rt.getRank(); ++axis) {
     const std::optional<StringAttr> dim = outDimAt(ll, axis);
     if (!dim)
       return false;
-    const agpu::LayoutBasis lb =
-        layoutSourceOf(ll, rt.getContext(), *dim).basis();
+    const agpu::LayoutBasis lb = layoutSourceOf(ll, dims, *dim).basis();
     for (int r = 0; r < regs; ++r)
       if (!lb.registerDeltasAreAffine(r))
         return false;
@@ -273,10 +331,41 @@ std::set<int64_t> elemsOfWarp(RankedTensorType rt, int32_t warp);
 bool warpsAgree(RankedTensorType srcTy, RankedTensorType resTy,
                 llvm::ArrayRef<int32_t> order);
 
-// Per register, the flat element each lane holds. Costs registers x 32
-// layout applications, so callers that ask repeatedly go through
-// AgpuEmitter::elemsPerLaneOf, which memoises it.
+// Per register, the flat element each lane of warp `warp` holds.
+std::vector<std::vector<int64_t>> elemsPerLaneAtWarp(RankedTensorType rt,
+                                                     int32_t warp);
+
+// Per register, the flat element each lane of warp 0 holds. Costs
+// registers x 32 layout applications, so callers that ask repeatedly go
+// through AgpuEmitter::elemsPerLaneOf, which memoises it.
 std::vector<std::vector<int64_t>> elemsPerLane(RankedTensorType rt);
+
+// Verifies that a register mapping computed at (lane=0, warp=0) holds for
+// every lane and warp across the full layout. `expandAxis >= 0` selects the
+// inserted size-1 dimension for `tt.expand_dims`; `isReshape` compares flat
+// row-major element indices.
+bool rebindAgreesAcrossThreads(RankedTensorType srcTy, RankedTensorType resTy,
+                               llvm::ArrayRef<int> fromReg, bool isReshape,
+                               int expandAxis = -1);
+
+// Composed layout rebind via LinearLayout::invertAndCompose: resolves
+// a pure in-register mapping across all lanes and warps in O(log N) basis
+// checks without lane-0 enumeration. Returns false when the conversion moves
+// across threads or needs a fallback check.
+bool composedRebind(const LayoutCache &cache, RankedTensorType srcTy,
+                    RankedTensorType resTy, int expandAxis,
+                    std::vector<int> &fromReg);
+
+// Composed in-warp shuffle plan via LinearLayout::invertAndCompose:
+// verifies warp agreement across all warps and constructs per-register lane
+// maps directly from the composed GF(2) basis. Sets `*needsReplicatedFallback`
+// when `srcTy` is non-invertible (replicated) so the caller can try the
+// element-table fallback.
+agpu::ShufflePlan composedShuffle(const LayoutCache &cache,
+                                  RankedTensorType srcTy,
+                                  RankedTensorType resTy,
+                                  llvm::ArrayRef<int32_t> order,
+                                  bool &needsReplicatedFallback);
 
 } // namespace mlir::triton::applegpu::bridge
 

@@ -54,39 +54,6 @@ agpu::RegionFacts AgpuEmitter::regionFactsOf(Region &region) {
   return f;
 }
 
-LogicalResult AgpuEmitter::appendDeviceReturn(triton::FuncOp func,
-                                              const agpu::DeviceFnAbi &abi,
-                                              am::Block &body) {
-  if (abi.ret == agpu::RetShape::Void)
-    return success();
-
-  auto ret = dyn_cast<triton::ReturnOp>(func.getBody().back().getTerminator());
-  if (!ret) {
-    func.emitError("AgpuEmitter: a device function must end in tt.return");
-    return failure();
-  }
-
-  std::vector<am::Str> names;
-  for (Value v : ret.getOperands()) {
-    const agpu::ValueId id = idOf(v);
-    const agpu::ValueNames *regs = body_.sym.namesOf(id);
-    if (!regs) {
-      func.emitError("AgpuEmitter: a returned value was never bound");
-      return failure();
-    }
-    for (const am::Str &n : *regs)
-      names.push_back(n);
-  }
-  if (names.size() != abi.retFields.size()) {
-    func.emitError("AgpuEmitter: the returned registers do not match the "
-                   "signature");
-    return failure();
-  }
-
-  body.push_back(agpu::emitDeviceReturn(agpu_.context(), abi, names));
-  return success();
-}
-
 // Callees-first depth-first walk; `emitting` catches a call cycle.
 LogicalResult AgpuEmitter::addDeviceFnsInCallOrder(
     const llvm::DenseSet<StringRef> &callTargets) {
@@ -135,13 +102,40 @@ LogicalResult AgpuEmitter::addDeviceFn(triton::FuncOp func) {
   f.name = agpu::deviceFnSymbol(func.getSymName());
 
   std::vector<am::Str> paramNames;
+  const agpu::CoherencePlan fnCoh = agpu::planCoherence(coherenceFactsOf(func));
+  llvm::DenseSet<unsigned> coherentParams;
+  for (unsigned i = 0; i < func.getNumArguments(); ++i)
+    if (fnCoh.needsCoherent((int)i))
+      coherentParams.insert(i);
+  // Propagate caller coherent buffers into device-function pointer parameters
+  // so Metal accepts coherent(device) arguments without dropping coherence.
+  for (auto callerFn : mod_.getOps<triton::FuncOp>()) {
+    const agpu::CoherencePlan callerCoh =
+        agpu::planCoherence(coherenceFactsOf(callerFn));
+    if (!callerCoh.any())
+      continue;
+    Block &callerEntry = callerFn.getBody().front();
+    callerFn.walk([&](triton::CallOp call) {
+      if (call.getCallee() != func.getSymName())
+        return;
+      for (auto [idx, argVal] : llvm::enumerate(call.getOperands())) {
+        for (BlockArgument base : traceToKernelArgs(argVal))
+          if (base && base.getOwner() == &callerEntry &&
+              callerCoh.needsCoherent((int)base.getArgNumber()))
+            coherentParams.insert((unsigned)idx);
+      }
+    });
+  }
+
   for (auto [i, argTy] : llvm::enumerate(func.getFunctionType().getInputs())) {
-    const std::optional<agpu::DeviceValue> v =
+    std::optional<agpu::DeviceValue> v =
         deviceValueOf(argTy, registersHeldByType(argTy));
     if (!v) {
       func.emitError("AgpuEmitter: unsupported device function argument type");
       return failure();
     }
+    if (v->isPointer && coherentParams.contains((unsigned)i))
+      v->coherent = true;
     f.params.push_back(*v);
     paramNames.push_back("p" + std::to_string(i));
   }
@@ -155,6 +149,11 @@ LogicalResult AgpuEmitter::addDeviceFn(triton::FuncOp func) {
     f.results.push_back(*v);
   }
 
+  // Compute the return ABI upfront (`ret` and `retFields` depend only on
+  // `f.results`) so multi-block device functions can emit `return` at every
+  // `tt.return` block during the walk.
+  const agpu::DeviceFnAbi retAbi = agpu::planDeviceFn(f);
+
   for (auto [i, argTy] : llvm::enumerate(func.getFunctionType().getInputs())) {
     const BlockArgument arg = func.getArgument(i);
     if (const std::optional<agpu::ElemType> e = elemTypeOf(argTy))
@@ -164,6 +163,8 @@ LogicalResult AgpuEmitter::addDeviceFn(triton::FuncOp func) {
       for (int64_t r = 0; r < f.params[i].regCount; ++r)
         regs.push_back(paramNames[i] + "_" + std::to_string(r));
       body_.sym.bindRegs(idOf(arg), std::move(regs));
+      if (f.params[i].isPointer)
+        markBasePointer(idOf(arg));
     } else {
       body_.sym.bindScalar(idOf(arg), paramNames[i]);
       if (f.params[i].isPointer)
@@ -177,11 +178,45 @@ LogicalResult AgpuEmitter::addDeviceFn(triton::FuncOp func) {
   body_.hoist = agpu::CoordHoist(tn);
   body_.pool = PoolLedger{};
 
-  am::Block walked;
   Region &region = func.getBody();
+  auto atReturn = [&](Block &b, am::Block &into) -> agpu::Decision {
+    auto ret = dyn_cast<triton::ReturnOp>(b.getTerminator());
+    if (!ret)
+      return agpu::Decision::emitted();
+    if (retAbi.ret == agpu::RetShape::Void) {
+      if (!region.hasOneBlock())
+        into.push_back(agpu::emitDeviceReturn(agpu_.context(), retAbi, {}));
+      return agpu::Decision::emitted();
+    }
+    const CurBlock here(*this, into);
+    std::vector<am::Str> names;
+    for (auto [k, v] : llvm::enumerate(ret.getOperands())) {
+      if (k >= f.results.size())
+        return declined("tt.return", "more returned values than results");
+      agpu::CarriedValue like;
+      if (const std::optional<agpu::ElemType> e = heldTypeFor(v))
+        like.elem = *e;
+      else
+        like.elem = f.results[k].elem;
+      like.regs.resize((std::size_t)f.results[k].regCount);
+      const agpu::Result<agpu::CarriedValue> mat =
+          carriedFrom(v, like, "tt.return", "a returned value was never bound");
+      if (!mat.ok())
+        return mat.why;
+      for (const am::Str &n : mat.value.regs)
+        names.push_back(n);
+    }
+    if (names.size() != retAbi.retFields.size())
+      return declined("tt.return",
+                      "the returned registers do not match the signature");
+    into.push_back(agpu::emitDeviceReturn(agpu_.context(), retAbi, names));
+    return agpu::Decision::emitted();
+  };
+
+  am::Block walked;
   const bool ok = [&] {
     CurBlock in(*this, walked);
-    return walkWholeRegion(region, walked).ok();
+    return walkWholeRegion(region, walked, atReturn).ok();
   }();
   if (!ok)
     return failure();
@@ -201,14 +236,12 @@ LogicalResult AgpuEmitter::addDeviceFn(triton::FuncOp func) {
   // after the first pool user takes it too, so callers forward one pointer.
   const int64_t poolBytes = body_.pool.usedBytes();
   f.moduleNeedsPool = agpu_.pool.anyScratch() || poolBytes > 0;
+  f.modulePrints = agpu_.prints.prints();
   f.moduleAsserts = agpu_.asserts.asserts();
   if (poolBytes > 0)
     agpu_.pool.scratch("device fn", agpu::Bytes(poolBytes));
 
   const agpu::DeviceFnAbi abi = agpu::planDeviceFn(f);
-  if (failed(appendDeviceReturn(func, abi, body)))
-    return failure();
-
   deviceFns_[func.getSymName().str()] = {f, abi};
   agpu_.addDeviceFn(std::move(f), std::move(paramNames), std::move(body));
   return success();
@@ -256,7 +289,61 @@ agpu::Decision AgpuEmitter::walkRegionCFG(Region &region, am::Block &out,
       if (const agpu::Decision d = atTerminator(b, bodies[(std::size_t)at]);
           !d.ok())
         return d;
-    if (auto cbr = dyn_cast<cf::CondBranchOp>(b.getTerminator())) {
+    // Materialise pointer offsets and narrowed types for CFG branch arguments
+    // before leaving the source block so `emitEdgeCopies` copies full values.
+    auto materializeEdgeArgs = [&](Block *dest, Operation::operand_range args,
+                                   agpu::Edge &edge) -> agpu::Decision {
+      const CurBlock here(*this, bodies[(std::size_t)at]);
+      for (std::size_t i = 0; i < args.size() && i < dest->getNumArguments() &&
+                              i < edge.args.size();
+           ++i) {
+        const Value src = args[i];
+        const agpu::ValueId srcId = idOf(src);
+        const BlockArgument dstParam = dest->getArgument((unsigned)i);
+        const std::optional<agpu::ElemType> held = heldTypeFor(dstParam);
+        const bool isPtr = held && held->isPointer();
+        bool needsMat = body_.declaredFor.count(srcId) != 0;
+        if (!needsMat && isPtr) {
+          for (int64_t r = 0, n = registersHeldByType(dstParam.getType());
+               r < n; ++r)
+            if (body_.offsetOf.count({srcId, r})) {
+              needsMat = true;
+              break;
+            }
+        }
+        if (!needsMat)
+          continue;
+        agpu::CarriedValue like;
+        like.elem = held ? *held : agpu::i32();
+        like.regs.resize((std::size_t)registersHeldByType(dstParam.getType()));
+        const agpu::Result<agpu::CarriedValue> mat = carriedFrom(
+            src, like, "cf.br", "a branch argument has no register names");
+        if (!mat.ok())
+          return mat.why;
+        const agpu::ValueId synth = nextId_++;
+        body_.sym.bindRegs(synth, mat.value.regs);
+        elemFor_[synth] = like.elem;
+        edge.args[i] = synth;
+      }
+      return agpu::Decision::emitted();
+    };
+    if (auto br = dyn_cast<cf::BranchOp>(b.getTerminator())) {
+      if (const agpu::Decision d =
+              materializeEdgeArgs(br.getDest(), br.getDestOperands(),
+                                  f.blocks[(std::size_t)at].edges[0]);
+          !d.ok())
+        return d;
+    } else if (auto cbr = dyn_cast<cf::CondBranchOp>(b.getTerminator())) {
+      if (const agpu::Decision d =
+              materializeEdgeArgs(cbr.getTrueDest(), cbr.getTrueDestOperands(),
+                                  f.blocks[(std::size_t)at].edges[0]);
+          !d.ok())
+        return d;
+      if (const agpu::Decision d = materializeEdgeArgs(
+              cbr.getFalseDest(), cbr.getFalseDestOperands(),
+              f.blocks[(std::size_t)at].edges[1]);
+          !d.ok())
+        return d;
       const am::Str *name = body_.sym.regAt(idOf(cbr.getCondition()), 0);
       if (!name)
         return agpu::Decision::failed();
@@ -331,11 +418,31 @@ agpu::Decision AgpuEmitter::emitCallOp(const agpu::OpView &o) {
   for (auto [i, operand] : llvm::enumerate(o.operands)) {
     if (i >= f.params.size())
       return declined("tt.call", "more arguments than parameters");
-    for (int64_t r = 0; r < f.params[i].regCount; ++r) {
-      const am::Str *n = body_.sym.regAt(operand, (std::size_t)r);
-      if (!n)
-        return declined("tt.call", "an argument register has no name");
-      args.push_back(*n);
+    const Value mv = mlirValueOf(operand);
+    agpu::CarriedValue like;
+    if (mv) {
+      if (const std::optional<agpu::ElemType> h = heldTypeFor(mv))
+        like.elem = *h;
+      else
+        like.elem = f.params[i].elem;
+    } else {
+      like.elem = f.params[i].elem;
+    }
+    like.regs.resize((std::size_t)f.params[i].regCount);
+    if (mv) {
+      const agpu::Result<agpu::CarriedValue> mat =
+          carriedFrom(mv, like, "tt.call", "an argument register has no name");
+      if (!mat.ok())
+        return mat.why;
+      for (const am::Str &n : mat.value.regs)
+        args.push_back(n);
+    } else {
+      for (int64_t r = 0; r < f.params[i].regCount; ++r) {
+        const am::Str *n = body_.sym.regAt(operand, (std::size_t)r);
+        if (!n)
+          return declined("tt.call", "an argument register has no name");
+        args.push_back(inIrType(operand, *n));
+      }
     }
   }
 
@@ -350,6 +457,7 @@ agpu::Decision AgpuEmitter::emitCallOp(const agpu::OpView &o) {
   caller.threadId = knm.threadId;
   caller.gridSize = knm.gridSize;
   caller.pool = knm.pool;
+  caller.printBuffer = knm.printBuffer;
   caller.assertBuffer = knm.assertBuffer;
 
   const am::Str tmp = "callret" + std::to_string(body_.callSeq++) + body_.scope;
@@ -362,15 +470,10 @@ agpu::Decision AgpuEmitter::emitCallOp(const agpu::OpView &o) {
     for (int64_t r = 0; r < f.results[k].regCount; ++r)
       regs.push_back(resultNames[at++]);
     body_.sym.bindRegs(o.results[k], std::move(regs));
+    if (f.results[k].isPointer)
+      markBasePointer(o.results[k]);
   }
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerCallHandler() {
-  // The callee's signature/ABI is looked up.
-  table_.add("call", agpu::forOps({"tt.call"}, [this](const agpu::OpView &o) {
-               return emitCallOp(o);
-             }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

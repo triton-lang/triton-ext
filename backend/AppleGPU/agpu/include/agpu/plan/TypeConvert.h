@@ -50,6 +50,7 @@ struct ConvertPlan {
   ConvertKind kind = ConvertKind::Cast;
   // The fp8 side's encoding, for the pack and unpack kinds.
   FloatKind fp8 = FloatKind::Ieee;
+  bool packsRtz = false;
 
   // The helper name depends on it.
   ElemType to;
@@ -102,6 +103,7 @@ inline ConvertPlan planConvert(ElemType from, ElemType to, Rounding r) {
   if (dstFp8) {
     p.kind = fromReachesF32 ? ConvertKind::Fp8Pack : ConvertKind::Unsupported;
     p.fp8 = *dstFp8;
+    p.packsRtz = r == Rounding::RTZ;
     p.widensOperand = from.bits < 32;
     return p;
   }
@@ -118,6 +120,18 @@ inline ConvertPlan planConvert(ElemType from, ElemType to, Rounding r) {
     return p;
   }
 
+  // AGX3 miscompiles float->bfloat `(bfloat)x` as `(half)x`, so every
+  // floating conversion targeting bfloat routes through the helper via float.
+  // Integer->bfloat stays a direct cast to avoid double-rounding i64/u64
+  // through f32's 24-bit mantissa.
+  if (from.kind == ElemType::Kind::Float && to.kind == ElemType::Kind::Float &&
+      to.floatKind == FloatKind::Brain) {
+    p.kind =
+        r == Rounding::RTZ ? ConvertKind::NarrowRtz : ConvertKind::NarrowRtne;
+    p.widensOperand = !(from == f32());
+    return p;
+  }
+
   // MSL offers no way to ask for RTZ, so that always needs the helper. RTNE
   // asks for it explicitly.
   if (narrowsFloat(from, to)) {
@@ -125,8 +139,7 @@ inline ConvertPlan planConvert(ElemType from, ElemType to, Rounding r) {
       p.kind = ConvertKind::NarrowRtz;
       return p;
     }
-    // Default too for bfloat: AGX3 miscompiles `(bfloat)x` as `(half)x`.
-    if (r == Rounding::RTNE || to.floatKind == FloatKind::Brain) {
+    if (r == Rounding::RTNE) {
       p.kind = ConvertKind::NarrowRtne;
       return p;
     }

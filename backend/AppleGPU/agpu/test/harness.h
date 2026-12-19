@@ -52,16 +52,6 @@ template <class T> std::string show(const std::vector<T> &v) {
 template <class A, class B> std::string show(const std::pair<A, B> &p) {
   return "(" + show(p.first) + ", " + show(p.second) + ")";
 }
-template <class T, unsigned N>
-std::string show(const agpu::msl::SmallVector<T, N> &v) {
-  std::string s = "{";
-  for (std::size_t i = 0; i < v.size(); ++i) {
-    if (i)
-      s += ", ";
-    s += show(v[i]);
-  }
-  return s + "}";
-}
 
 template <class A, class B>
 void checkEq(const A &a, const B &b, const char *ea, const char *eb,

@@ -23,12 +23,11 @@ int fragLoads(const std::string &out) {
 }
 
 OperandSource operandFrom(msl::Str buffer, int64_t leadingDim,
-                          OperandSource::FragAxis axis, int64_t bandFrags = 0) {
+                          OperandSource::FragAxis axis) {
   OperandSource s;
   s.buffer = std::move(buffer);
   s.leadingDim = leadingDim;
   s.fragAxis = axis;
-  s.bandFrags = bandFrags;
   return s;
 }
 
@@ -335,36 +334,6 @@ int main() {
     CHECK_EQ(countOf(inner, "simdgroup_multiply_accumulate"), 2 * 2);
   }
 
-  CASE("a banded device operand reads band-relative rows");
-  {
-    OperandSource banded =
-        operandFrom("dA", 64, OperandSource::FragAxis::Rows, /*bandFrags=*/2);
-    CHECK_EQ(banded.rowOf(SlotCoord::fixed(0)).constant, 0);
-    CHECK_EQ(banded.rowOf(SlotCoord::fixed(1)).constant, 1);
-    CHECK_EQ(banded.rowOf(SlotCoord::fixed(2)).constant, 0);
-    CHECK_EQ(banded.rowOf(SlotCoord::fixed(5)).constant, 1);
-
-    OperandSource plain = operandFrom("pA", 64, OperandSource::FragAxis::Rows);
-    CHECK_EQ(plain.rowOf(SlotCoord::fixed(5)).constant, 5);
-  }
-
-  CASE("two slots on one banded row share a fragment");
-  {
-    msl::Context c;
-    msl::Block body;
-    std::vector<WarpSlot> slots = {
-        {SlotCoord::fixed(0), SlotCoord::fixed(0), 0},
-        {SlotCoord::fixed(2), SlotCoord::fixed(1), 1}};
-    DirectInputs in;
-    in.a =
-        operandFrom("dA", 64, OperandSource::FragAxis::Rows, /*bandFrags=*/2);
-    in.b = operandFrom("pB", 16, OperandSource::FragAxis::Rows);
-    in.kT = 1;
-    int counter = 0;
-    emitDirectMma(c, body, slots, in, nm, counter);
-    CHECK_EQ(fragLoads(render(body)), 3);
-  }
-
   CASE("the two operands index different axes");
   {
     msl::Context c;
@@ -380,15 +349,6 @@ int main() {
     CHECK_HAS(out, "(pB + 8 + (fragRow");
     CHECK_HAS(out, "(pA + 520 + (fragRow");
     CHECK_HAS(out, "(pB + 520 + (fragRow");
-  }
-
-  CASE("banding does not fold an affine row");
-  {
-    // An affine row is already band-relative, so rowOf leaves it alone.
-    OperandSource banded =
-        operandFrom("dA", 64, OperandSource::FragAxis::Rows, /*bandFrags=*/2);
-    CHECK(!banded.rowOf(SlotCoord::affine(2, 1)).isConst());
-    CHECK_EQ(banded.rowOf(SlotCoord::affine(2, 1)).warpScale, 2);
   }
 
   // ── idle hardware warps ────────────────────────────────────────────────
@@ -588,7 +548,7 @@ int main() {
     const std::string out = render(body);
     CHECK_HAS(out, "half fr0 = bptr[");
     CHECK_LACKS(out, "float fr0");
-    CHECK_EQ(countOf(out, "+ fr0)"), 2);
+    CHECK_EQ(countOf(out, "+ fr0"), 2);
   }
 
   CASE("a narrowing target stores through a fragment of the tensor's type");
@@ -611,6 +571,24 @@ int main() {
     CHECK_EQ(countOf(out, "simdgroup_store(acc0,"), 0);
   }
 
+  CASE("a bfloat16 narrowing fragment is zero-initialised before RTNE writes");
+  {
+    msl::Context c;
+    msl::Block body;
+    std::vector<WarpSlot> slots = {
+        {SlotCoord::fixed(0), SlotCoord::fixed(0), 0}};
+    DeviceStoreTarget t;
+    t.base = "cptr";
+    t.leadingDim = Stride::runtime("ldc");
+    t.elem = bf16();
+    emitAccumDeviceStores(c, body, slots, t, {}, nm);
+    const std::string out = render(body);
+    CHECK_HAS(out,
+              "simdgroup_bfloat8x8 acc0n = simdgroup_bfloat8x8(bfloat(0.0f))");
+    CHECK_EQ(countOf(out, "__agpu_rtne_bfloat("), 2);
+    CHECK_EQ(countOf(out, "simdgroup_store(acc0n,"), 1);
+  }
+
   CASE("a relu splat over a narrowing target keeps the target's type");
   {
     msl::Context c;
@@ -629,7 +607,7 @@ int main() {
     const std::string out = render(body);
     // `metal::max(half, 0.0f)` matches neither overload.
     CHECK_EQ(countOf(out, ", 0.0f)"), 0);
-    CHECK_EQ(countOf(out, "__agpu_f32_max("), 2);
+    CHECK_EQ(countOf(out, "__agpu_f32_max_nan("), 2);
   }
 
   CASE("a NaN-propagating relu folds with the guarded spelling");
@@ -647,10 +625,9 @@ int main() {
     relu.operand.splat = c.litF(0.0);
     emitAccumDeviceStores(c, body, slots, t, {relu}, nm);
     const std::string out = render(body);
-    // A bare max drops a NaN accumulator, hence the guarded ternary.
-    CHECK_EQ(countOf(out, "__agpu_f32_max("), 2);
-    CHECK_EQ(countOf(out, "metal::isnan("), 4);
-    CHECK_EQ(countOf(out, "?"), 2);
+    // A bare max drops a NaN accumulator, hence the NaN-propagating helper.
+    CHECK_EQ(countOf(out, "__agpu_f32_max_nan("), 2);
+    CHECK_EQ(countOf(out, "metal::isnan("), 0);
   }
 
   CASE("a branch hangs off the running value its base names");

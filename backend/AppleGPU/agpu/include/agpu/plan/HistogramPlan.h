@@ -14,6 +14,7 @@ struct HistogramPlan {
   int64_t bins = 0;
   int64_t threads = kWarpSize;
   ThreadElection election; // which threads own a source element
+  ReplicaMap replicas;     // replicated registers inside one thread
 
   int64_t zeroSteps() const {
     return threads > 0 ? (bins + threads - 1) / threads : bins;
@@ -21,7 +22,8 @@ struct HistogramPlan {
 };
 
 inline HistogramPlan planHistogram(int64_t bins, int64_t numWarps,
-                                   unsigned laneFree, unsigned warpFree) {
+                                   unsigned laneFree, unsigned warpFree,
+                                   unsigned regFree = 0) {
   HistogramPlan p;
   p.bins = bins;
   p.threads = threadsFor(numWarps);
@@ -32,6 +34,7 @@ inline HistogramPlan planHistogram(int64_t bins, int64_t numWarps,
   f.laneFree = laneFree;
   f.warpFree = warpFree;
   p.election = electFor(f);
+  p.replicas.regFree = regFree;
   return p;
 }
 

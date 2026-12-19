@@ -115,3 +115,36 @@ def _header_constant(header: str, name: str) -> int:
 ])
 def test_hardware_constants_match_the_cxx_owner(py_name, header, cxx_name):
     assert getattr(hw_constants, py_name) == _header_constant(header, cxx_name)
+
+
+def test_no_compile_env_changes_backend_cache_hash(monkeypatch):
+    from triton.backends.compiler import GPUTarget
+    from triton_apple_backend.compiler import MetalBackend
+
+    backend = MetalBackend(GPUTarget("mps", 0, 32))
+    monkeypatch.delenv("TRITON_MSL_NO_COMPILE", raising=False)
+    h_normal = backend.hash()
+    monkeypatch.setenv("TRITON_MSL_NO_COMPILE", "1")
+    h_nocompile = backend.hash()
+    assert h_normal != h_nocompile
+
+
+def test_launcher_strips_middle_undeclared_constexpr_in_order():
+    from types import SimpleNamespace
+    from triton_apple_backend.driver import MetalLauncher
+
+    src = SimpleNamespace(
+        signature={
+            "x_ptr": "*fp32",
+            "out_ptr": "*fp32",
+            "n": "i32"
+        },
+        constants={},
+        fn=SimpleNamespace(arg_names=("x_ptr", "BLOCK", "out_ptr", "n")),
+    )
+    meta = SimpleNamespace(num_warps=4, shared=0)
+    launcher = MetalLauncher(src, meta)
+    assert launcher.constexpr_py_slots == frozenset({1})
+    assert launcher._flat_arg_keep == [True, True, True]
+    assert launcher.ptr_indices == [0, 1]
+    assert launcher.scalar_indices == [2]

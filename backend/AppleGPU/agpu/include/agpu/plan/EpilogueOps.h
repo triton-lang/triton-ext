@@ -23,6 +23,7 @@ enum class EpilogueBinOp {
   Sub,
   Mul,
   Div,
+  PreciseDiv,
   // `metal::max`/`min` implement IEEE maxNum/minNum: a NaN operand is dropped.
   Max,
   Min,
@@ -42,7 +43,7 @@ inline constexpr EpilogueBinary kEpilogueBinary[] = {
     {"arith.subf", EpilogueBinOp::Sub},
     {"arith.mulf", EpilogueBinOp::Mul},
     {"arith.divf", EpilogueBinOp::Div},
-    {"tt.precise_divf", EpilogueBinOp::Div},
+    {"tt.precise_divf", EpilogueBinOp::PreciseDiv},
     {"arith.maxnumf", EpilogueBinOp::Max},
     {"arith.minnumf", EpilogueBinOp::Min},
     {"arith.maximumf", EpilogueBinOp::MaxPropagate},
@@ -158,6 +159,38 @@ inline constexpr std::size_t epilogueUnaryCount() {
 // `isEpilogueUnary(op, true)`.
 inline bool isEpilogueOp(std::string_view op) {
   return isEpilogueBinary(op) || isEpilogueUnary(op, /*fusableOnly=*/false);
+}
+
+// Typed epilogue operation so plans and emitters carry an enum rather than
+// rescanning string op names on every fragment/lane.
+struct EpilogueOp {
+  enum class Kind { Invalid, Binary, Unary };
+  Kind kind = Kind::Invalid;
+  EpilogueBinOp bin = EpilogueBinOp::Add;
+  MathFn unary = MathFn::Abs;
+
+  static constexpr EpilogueOp binary(EpilogueBinOp b) {
+    return {Kind::Binary, b, MathFn::Abs};
+  }
+  static constexpr EpilogueOp fromUnary(MathFn u) {
+    return {Kind::Unary, EpilogueBinOp::Add, u};
+  }
+
+  constexpr bool valid() const { return kind != Kind::Invalid; }
+  constexpr bool isBinary() const { return kind == Kind::Binary; }
+  constexpr bool isUnary() const { return kind == Kind::Unary; }
+  constexpr bool propagatesNan() const {
+    return kind == Kind::Binary && (bin == EpilogueBinOp::MaxPropagate ||
+                                    bin == EpilogueBinOp::MinPropagate);
+  }
+};
+
+inline EpilogueOp epilogueOpOf(std::string_view op) {
+  if (EpilogueBinOp b; epilogueBinOpOf(op, b))
+    return EpilogueOp::binary(b);
+  if (MathFn u; epilogueUnaryFnOf(op, u))
+    return EpilogueOp::fromUnary(u);
+  return {};
 }
 
 } // namespace agpu

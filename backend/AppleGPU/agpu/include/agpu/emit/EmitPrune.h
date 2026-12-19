@@ -52,27 +52,44 @@ inline void pruneDead(msl::Block &body) {
 // declared threadgroup, of a pointer into it, or of a cast to one (the pool is
 // declared outside the body). A hard barrier is never dropped but still fences
 // what follows it; one ordering device memory neither goes nor fences.
-inline void pruneRedundantBarriers(msl::Block &body) {
-  const msl::PtrSet<msl::Str> shared = msl::threadgroupNames(body);
+inline void pruneRedundantBarriers(
+    msl::Block &body,
+    const std::vector<std::pair<msl::Str, msl::Type>> &params = {}) {
+  msl::PtrSet<msl::Str> shared = msl::threadgroupNames(body);
+  // The pool is declared outside the body; treat references to it and any
+  // threadgroup-space parameter as shared.
+  shared.insert("pool");
+  for (const auto &[name, ty] : params)
+    if (ty.addrSpace() == msl::AddrSpace::Threadgroup)
+      shared.insert(name);
 
-  bool hit = false;
-  const auto onExpr = [&](msl::Expr *e) {
-    if (e->kind == msl::ExprKind::VarRef)
-      hit = hit || shared.count(static_cast<msl::VarRef *>(e)->name);
-    else if (e->kind == msl::ExprKind::Cast)
-      hit = hit || static_cast<msl::Cast *>(e)->to.addrSpace() ==
-                       msl::AddrSpace::Threadgroup;
+  const auto exprTouches = [&](msl::Expr *e) {
+    const msl::ExprEffect eff = msl::analyzeExpr(e, &shared);
+    return eff.touchesShared || eff.hasStateCall;
   };
   const auto touches = [&](msl::Stmt *s) {
-    hit = false;
-    msl::visitBlock(msl::Block{s}, [](msl::Stmt *) {}, onExpr);
+    bool hit = false;
+    msl::visitStmtsOnly(s, [&](msl::Stmt *n) {
+      if (hit)
+        return;
+      // Any store through a subscript or dereference (including device memory)
+      // can be ordered by a threadgroup execution barrier.
+      if (n->kind == msl::StmtKind::Assign) {
+        const auto *a = static_cast<const msl::Assign *>(n);
+        if (a->target && (a->target->kind == msl::ExprKind::Subscript ||
+                          a->target->kind == msl::ExprKind::Deref)) {
+          hit = true;
+          return;
+        }
+      }
+      msl::forEachOwnExpr(n, [&](msl::Expr *e) {
+        if (!hit && exprTouches(e))
+          hit = true;
+      });
+    });
     return hit;
   };
-  const auto condTouches = [&](msl::If *s) {
-    hit = false;
-    msl::visitExprs(s->cond, onExpr);
-    return hit;
-  };
+  const auto condTouches = [&](msl::If *s) { return exprTouches(s->cond); };
 
   // Whether the block leaves no threadgroup access after its last barrier,
   // given whether it is entered that way. Each arm of an `if` is entered as

@@ -46,7 +46,8 @@ Value throughBroadcast(Value v) {
 // `(start + iota) % bound`, accepted only when `tt.contiguity` guarantees the
 // run does not wrap; the bound lands in `*mod`.
 bool windowIota(Value v, int axis, int64_t extent, Value &start,
-                int64_t *mod = nullptr);
+                int64_t *mod = nullptr, Value *modVal = nullptr,
+                bool *wideIndex = nullptr);
 
 // The scalar every element of a splat holds, or null.
 Value splatScalar(Value v) {
@@ -62,7 +63,21 @@ PtrAndOffset addPtrParts(Value v) {
 
 bool denseIntSplatOf(Value v, int64_t &out);
 
-bool windowIota(Value v, int axis, int64_t extent, Value &start, int64_t *mod) {
+// Peel broadcasts, layout changes, and optional sign-extensions while noting
+// whether any 64-bit widening occurred.
+Value peelIndex(Value v, bool *wideIndex) {
+  v = throughBroadcast(v);
+  if (auto ext = v.getDefiningOp<arith::ExtSIOp>()) {
+    if (wideIndex)
+      *wideIndex = true;
+    v = throughBroadcast(ext.getIn());
+  }
+  return v;
+}
+
+bool windowIota(Value v, int axis, int64_t extent, Value &start, int64_t *mod,
+                Value *modVal, bool *wideIndex) {
+  v = peelIndex(v, wideIndex);
   if (auto add = v.getDefiningOp<arith::AddIOp>()) {
     Value s = splatScalar(add.getLhs());
     Value rest = add.getRhs();
@@ -70,9 +85,9 @@ bool windowIota(Value v, int axis, int64_t extent, Value &start, int64_t *mod) {
       s = splatScalar(add.getRhs());
       rest = add.getLhs();
     }
-    if (!s || !windowIota(throughBroadcast(rest), axis, extent, start, mod))
+    if (!s || !windowIota(rest, axis, extent, start, mod, modVal, wideIndex))
       return false;
-    if (start || (mod && *mod))
+    if (start || (mod && *mod) || (modVal && *modVal))
       return false;
     start = s;
     return true;
@@ -81,18 +96,27 @@ bool windowIota(Value v, int axis, int64_t extent, Value &start, int64_t *mod) {
   auto ed = v.getDefiningOp<ExpandDimsOp>();
   if (!ed || (int)ed.getAxis() == axis)
     return false;
-  Value src = throughBroadcast(ed.getSrc());
+  Value src = peelIndex(ed.getSrc(), wideIndex);
 
-  if (auto rem = src.getDefiningOp<arith::RemSIOp>(); rem && mod) {
+  if (auto rem = src.getDefiningOp<arith::RemSIOp>(); rem && (mod || modVal)) {
     int64_t bound = 0;
-    if (!denseIntSplatOf(rem.getRhs(), bound))
+    Value dynBound;
+    if (mod && denseIntSplatOf(rem.getRhs(), bound)) {
+      // Constant modulus.
+    } else if (modVal && (dynBound = splatScalar(rem.getRhs()))) {
+      // Runtime modulus (e.g. `rm % M`).
+    } else {
       return false;
+    }
     auto contig = rem->getAttrOfType<DenseElementsAttr>("tt.contiguity");
     if (!contig || !contig.isSplat() ||
         contig.getSplatValue<APInt>().getSExtValue() < extent)
       return false;
-    *mod = bound;
-    src = throughBroadcast(rem.getLhs());
+    if (dynBound)
+      *modVal = dynBound;
+    else
+      *mod = bound;
+    src = peelIndex(rem.getLhs(), wideIndex);
   }
 
   if (auto mr = src.getDefiningOp<MakeRangeOp>())
@@ -107,8 +131,8 @@ bool windowIota(Value v, int axis, int64_t extent, Value &start, int64_t *mod) {
     start = splatScalar(add.getRhs());
     rest = add.getLhs();
   }
-  auto mr = rest ? throughBroadcast(rest).getDefiningOp<MakeRangeOp>()
-                 : MakeRangeOp();
+  Value inner = rest ? peelIndex(rest, wideIndex) : Value();
+  auto mr = inner ? inner.getDefiningOp<MakeRangeOp>() : MakeRangeOp();
   return start && mr && mr.getStart() == 0 && mr.getEnd() == (uint32_t)extent;
 }
 
@@ -141,10 +165,13 @@ bool denseIntSplatOf(Value v, int64_t &out) {
   return true;
 }
 
-// `muli(rowIota, stride)` in either order, stride a splat scalar or dense
-// constant. Fills the row half of `t` on success.
-bool rowHalfOf(Value v, int64_t rows, DeviceTile &t) {
-  auto mul = throughBroadcast(v).getDefiningOp<arith::MulIOp>();
+// `muli(axisIota, stride)` in either order, stride a splat scalar or dense
+// constant. Matches either row-major (`axis == 0`) or transposed (`axis == 1`).
+bool stridedAxisHalfOf(Value v, int axis, int64_t extent, Value &strideOut,
+                       int64_t &strideKOut, Value &startOut, int64_t *modOut,
+                       Value *modValOut, bool &wideIndex) {
+  v = peelIndex(v, &wideIndex);
+  auto mul = v.getDefiningOp<arith::MulIOp>();
   if (!mul)
     return false;
   for (int side = 0; side < 2; ++side) {
@@ -152,18 +179,30 @@ bool rowHalfOf(Value v, int64_t rows, DeviceTile &t) {
     const Value iota = side ? mul.getRhs() : mul.getLhs();
     Value stride = splatScalar(sv);
     int64_t strideK = 0;
-    if (!stride && !denseIntSplatOf(sv, strideK))
+    // simdgroup_load/store take unsigned elements_per_row; reject zero or
+    // negative constant strides so they never wrap to ~2^64.
+    if (!stride && (!denseIntSplatOf(sv, strideK) || strideK <= 0))
       continue;
-    Value rowStart;
+    Value start;
     int64_t mod = 0;
-    if (!windowIota(throughBroadcast(iota), 0, rows, rowStart, &mod))
+    Value modVal;
+    bool wi = wideIndex;
+    if (!windowIota(throughBroadcast(iota), axis, extent, start,
+                    modOut ? &mod : nullptr, modValOut ? &modVal : nullptr,
+                    &wi))
       continue;
-    if (mod && !rowStart)
+    if ((mod || modVal) && !start) {
       mod = 0;
-    t.rowStride = stride;
-    t.rowStrideK = stride ? 0 : strideK;
-    t.rowStart = rowStart;
-    t.rowStartMod = mod;
+      modVal = Value();
+    }
+    strideOut = stride;
+    strideKOut = stride ? 0 : strideK;
+    startOut = start;
+    if (modOut)
+      *modOut = mod;
+    if (modValOut)
+      *modValOut = modVal;
+    wideIndex = wi;
     return true;
   }
   return false;
@@ -212,29 +251,57 @@ DeviceTile deviceWindowOf(Value ptrTensor) {
   if (!t.base)
     return {};
 
-  // Exactly one row half and one column half. A term that is neither is
-  // uniform and shifts the base.
-  bool haveRow = false, haveCol = false;
-  Value uniform;
-  for (Value term : terms) {
-    if (!haveCol && windowIota(term, 1, cols, t.colStart)) {
-      haveCol = true;
-      continue;
+  // Match either a row-major window (`row * stride + col`) or a column-major
+  // transposed window (`row + col * stride`), collecting any number of uniform
+  // offset addends (`b * stride_b + h * stride_h`, etc.) into `baseOffsets`.
+  const auto matchLayout = [&](bool transposed) -> std::optional<DeviceTile> {
+    DeviceTile cand;
+    cand.base = t.base;
+    cand.transposed = transposed;
+    bool haveRow = false, haveCol = false;
+    for (Value term : terms) {
+      if (!transposed) {
+        if (!haveCol && windowIota(term, 1, cols, cand.colStart, nullptr,
+                                   nullptr, &cand.wideIndex)) {
+          haveCol = true;
+          continue;
+        }
+        if (!haveRow &&
+            stridedAxisHalfOf(term, 0, rows, cand.rowStride, cand.rowStrideK,
+                              cand.rowStart, &cand.rowStartMod,
+                              &cand.rowStartModVal, cand.wideIndex)) {
+          haveRow = true;
+          continue;
+        }
+      } else {
+        if (!haveRow &&
+            windowIota(term, 0, rows, cand.rowStart, &cand.rowStartMod,
+                       &cand.rowStartModVal, &cand.wideIndex)) {
+          haveRow = true;
+          continue;
+        }
+        if (!haveCol && stridedAxisHalfOf(term, 1, cols, cand.rowStride,
+                                          cand.rowStrideK, cand.colStart,
+                                          nullptr, nullptr, cand.wideIndex)) {
+          haveCol = true;
+          continue;
+        }
+      }
+      Value u = splatScalar(term);
+      if (!u)
+        return std::nullopt;
+      cand.baseOffsets.push_back(u);
     }
-    if (!haveRow && rowHalfOf(term, rows, t)) {
-      haveRow = true;
-      continue;
-    }
-    if (uniform)
-      return {};
-    uniform = splatScalar(term);
-    if (!uniform)
-      return {};
-  }
-  if (!haveRow || !haveCol)
-    return {};
-  t.baseOffset = uniform;
-  return t;
+    if (!haveRow || !haveCol)
+      return std::nullopt;
+    return cand;
+  };
+
+  if (auto rm = matchLayout(/*transposed=*/false))
+    return *rm;
+  if (auto cm = matchLayout(/*transposed=*/true))
+    return *cm;
+  return {};
 }
 
 Value splatScalarOf(Value v) { return splatScalar(throughLayoutChange(v)); }
@@ -275,11 +342,14 @@ bool multipleOf(Value v, int64_t blk) {
   return false;
 }
 
-// Whether a bound can never cut through the tile: limit and start both
-// multiples of the extent make it all-in or all-out and the exact grid never
-// launches an all-out tile. A null start is a window at zero.
+// Whether a bound can never cut through the tile: limit a positive multiple of
+// the extent and start a multiple of the extent make the tile all-in or
+// all-out. When `start` is null (tile starts at 0) and `constant >= extent`,
+// the tile is unconditionally all-in; otherwise the caller emits a single
+// tile-level `start < constant` uniform guard so over-launched grids cannot
+// write out of bounds.
 bool neverRagged(const AxisBound &b, Value start, int64_t extent) {
-  return !b.limit && extent > 0 && b.constant % extent == 0 &&
+  return !b.limit && extent > 0 && b.constant > 0 && b.constant % extent == 0 &&
          (!start || multipleOf(start, extent));
 }
 
@@ -312,10 +382,14 @@ bool boundConjunct(Value term, const DeviceTile &w, int64_t rows, int64_t cols,
   if (windowIota(throughBroadcast(idx), 0, rows, start)) {
     // A row start wrapped by the licensed modulo reads from `rm % M` while
     // the mask compares the un-wrapped `rm`.
-    if (start != w.rowStart || w.rowStartMod || out.row.present)
+    if (start != w.rowStart || w.rowStartMod || w.rowStartModVal ||
+        out.row.present)
       return false;
-    if (neverRagged(b, start, rows))
+    if (neverRagged(b, start, rows)) {
+      if (start)
+        out.uniformBounds.push_back({start, b.constant});
       return true;
+    }
     // Clamp candidate: dropped at the drain only once the scalar's definition
     // is shown to take the min.
     if (!b.limit && start && b.constant >= rows)
@@ -327,8 +401,11 @@ bool boundConjunct(Value term, const DeviceTile &w, int64_t rows, int64_t cols,
   if (windowIota(throughBroadcast(idx), 1, cols, start)) {
     if (start != w.colStart || out.col.present)
       return false;
-    if (neverRagged(b, start, cols))
+    if (neverRagged(b, start, cols)) {
+      if (start)
+        out.uniformBounds.push_back({start, b.constant});
       return true;
+    }
     if (!b.limit && start && b.constant >= cols)
       out.clamps.push_back({start, b.constant - cols});
     out.col = b;
@@ -376,7 +453,8 @@ DrainAddend drainAddendOf(Value v, const DeviceTile &at) {
   // coordinate and must match too.
   if (DeviceTile w = deviceWindowOf(load.getPtr()); w.base) {
     if (w.rowStart != at.rowStart || w.colStart != at.colStart ||
-        w.rowStartMod != at.rowStartMod)
+        w.rowStartMod != at.rowStartMod ||
+        w.rowStartModVal != at.rowStartModVal)
       return {};
     return {DrainAddend::Form::Tile, load, w};
   }
@@ -405,14 +483,17 @@ DrainAddend drainAddendOf(Value v, const DeviceTile &at) {
 
   Value rowStart;
   int64_t mod = 0;
+  Value modVal;
   if (windowIota(throughBroadcast(parts.offset), 0, ptrTy.getShape()[0],
-                 rowStart, &mod)) {
-    if (rowStart != at.rowStart || mod != at.rowStartMod)
+                 rowStart, &mod, &modVal)) {
+    if (rowStart != at.rowStart || mod != at.rowStartMod ||
+        modVal != at.rowStartModVal)
       return {};
     DeviceTile col;
     col.base = base;
     col.rowStart = rowStart;
     col.rowStartMod = mod;
+    col.rowStartModVal = modVal;
     return {DrainAddend::Form::Col, load, col};
   }
   return {};
@@ -427,14 +508,15 @@ DeviceTile deviceTileOf(Value operand) {
     return load.getOther() ? DeviceTile{} : t;
 
   // Rows past a bound read the fill, per lane; any other mask reads
-  // something other than the tile.
+  // something other than the tile. Masked A uses row-major lane loads.
   auto ty = dyn_cast<RankedTensorType>(load.getType());
-  if (!ty || ty.getRank() != 2 || t.rowStartMod != 0)
+  if (!ty || ty.getRank() != 2 || t.rowStartMod != 0 || t.rowStartModVal ||
+      t.transposed)
     return {};
   const WindowBounds b =
       windowBoundsOf(load.getMask(), t, ty.getShape()[0], ty.getShape()[1]);
   if (!b.ok || !b.row.present || b.col.present || !b.clamps.empty() ||
-      b.uniform)
+      b.uniform || !b.uniformBounds.empty())
     return {};
   if (load.getOther() && !splatConstantOf(load.getOther(), t.fill))
     return {};

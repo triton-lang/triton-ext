@@ -48,33 +48,59 @@ static std::optional<agpu::TileView> paddedView(gpu::PaddedSharedEncodingAttr p,
   return v;
 }
 
+// Precomputed offset -> coordinate table for a MemDescType's LinearLayout,
+// avoiding rebuilding `toLinearLayout(mt)` inside swizzle search loops.
+struct MemDescCoordTable {
+  std::vector<agpu::TileView::Coord> coords;
+
+  static std::optional<MemDescCoordTable> build(gpu::MemDescType mt) {
+    MLIRContext *ctx = mt.getContext();
+    const LinearLayout ll = gpu::toLinearLayout(mt);
+    const auto kOffset = StringAttr::get(ctx, "offset");
+    if (!ll.hasInDim(kOffset))
+      return std::nullopt;
+
+    const int rank = mt.getRank();
+    const int32_t offsets = ll.getInDimSize(kOffset);
+    SmallVector<std::pair<StringAttr, int32_t>, 4> in;
+    int offsetIdx = -1;
+    for (StringAttr d : ll.getInDimNames()) {
+      if (d == kOffset)
+        offsetIdx = (int)in.size();
+      in.push_back({d, 0});
+    }
+    if (offsetIdx < 0)
+      return std::nullopt;
+
+    MemDescCoordTable tbl;
+    tbl.coords.reserve((std::size_t)offsets);
+    for (int32_t off = 0; off < offsets; ++off) {
+      in[(std::size_t)offsetIdx].second = off;
+      const SmallVector<std::pair<StringAttr, int32_t>> out = ll.apply(in);
+      if ((int)out.size() != rank)
+        return std::nullopt;
+      agpu::TileView::Coord at(rank, 0);
+      for (int d = 0; d < rank; ++d)
+        at[d] = out[d].second;
+      tbl.coords.push_back(std::move(at));
+    }
+    return tbl;
+  }
+
+  bool matches(const agpu::TileView &v) const {
+    for (std::size_t off = 0; off < coords.size(); ++off)
+      if (v.offsetOf(coords[off]) != (int64_t)off)
+        return false;
+    return true;
+  }
+};
+
 // Whether `v` reproduces the encoding's own offset map, checked over the whole
 // range: an encoding whose addressing this does not model would otherwise
 // silently address the wrong element.
 static bool viewMatchesLayout(const agpu::TileView &v, gpu::MemDescType mt) {
-  MLIRContext *ctx = mt.getContext();
-  const LinearLayout ll = gpu::toLinearLayout(mt);
-  const auto kOffset = StringAttr::get(ctx, "offset");
-  if (!ll.hasInDim(kOffset))
-    return false;
-
-  const int rank = mt.getRank();
-  const int32_t offsets = ll.getInDimSize(kOffset);
-  for (int32_t off = 0; off < offsets; ++off) {
-    // apply() requires every in-dim the layout declares, in its own order.
-    SmallVector<std::pair<StringAttr, int32_t>> in;
-    for (StringAttr d : ll.getInDimNames())
-      in.push_back({d, d == kOffset ? off : 0});
-    const SmallVector<std::pair<StringAttr, int32_t>> out = ll.apply(in);
-    if ((int)out.size() != rank)
-      return false;
-    agpu::TileView::Coord at(rank, 0);
-    for (int d = 0; d < rank; ++d)
-      at[d] = out[d].second;
-    if (v.offsetOf(at) != off)
-      return false;
-  }
-  return true;
+  const std::optional<MemDescCoordTable> tbl = MemDescCoordTable::build(mt);
+  return tbl && tbl->matches(v);
 }
 
 // A strided tile, accepted only when it reproduces the encoding's offsets.
@@ -94,6 +120,9 @@ static std::optional<agpu::TileView>
 probedSwizzledView(gpu::MemDescType mt, ArrayRef<unsigned> ord) {
   std::optional<agpu::TileView> base = stridedView(mt, ord);
   if (!base || mt.getRank() < 2)
+    return std::nullopt;
+  const std::optional<MemDescCoordTable> tbl = MemDescCoordTable::build(mt);
+  if (!tbl)
     return std::nullopt;
 
   const int64_t rowWidth = base->extentAt((int)ord[0]);
@@ -121,20 +150,20 @@ probedSwizzledView(gpu::MemDescType mt, ArrayRef<unsigned> ord) {
 
           agpu::TileView inline_ = *base;
           inline_.setSwizzle(sw);
-          if (viewMatchesLayout(inline_, mt))
+          if (tbl->matches(inline_))
             return inline_;
 
           sw.tileStride = slowExtent * span;
           agpu::TileView panelled = panels;
           panelled.setSwizzle(sw);
-          if (viewMatchesLayout(panelled, mt))
+          if (tbl->matches(panelled))
             return panelled;
         }
   }
   return std::nullopt;
 }
 
-static std::optional<agpu::TileView> tileViewOfMemDesc(gpu::MemDescType mt) {
+std::optional<agpu::TileView> tileViewOfMemDesc(gpu::MemDescType mt) {
   // A multi-buffered allocation: the encoding lays out one buffer, the
   // trailing dimensions, and the leading ones index whole buffers placed one
   // after another. Padding counted over the whole allocation would make the
@@ -296,8 +325,12 @@ agpu::Decision AgpuEmitter::emitLocalAlloc(const agpu::OpView &o) {
   if (!elem)
     return declined("ttg.local_alloc", "the element has no representation");
 
-  const agpu::MemDesc md{"md" + std::to_string(o.results[0]), *view};
-  cur_->push_back(agpu::memDescDecl(mc, md, agpu::mslTypeOf(*elem)));
+  if (!body_.declaresThreadgroup)
+    return declined("ttg.local_alloc",
+                    "threadgroup memory is only available in kernels");
+  const agpu::MemDesc md{"md" + std::to_string(o.results[0]) + body_.scope,
+                         *view};
+  body_.liveDecls.push_back(agpu::memDescDecl(mc, md, agpu::mslTypeOf(*elem)));
 
   if (const Value src = alloc.getSrc()) {
     auto srcTy = dyn_cast<RankedTensorType>(src.getType());
@@ -404,7 +437,7 @@ agpu::Decision AgpuEmitter::emitMemDescViewOp(const agpu::OpView &o) {
       if (!elem)
         return declined("ttg.memdesc_index",
                         "the element has no representation");
-      const am::Str name = "md" + std::to_string(o.results[0]);
+      const am::Str name = "md" + std::to_string(o.results[0]) + body_.scope;
       cur_->push_back(agpu_.context().declStmt(
           agpu::mslTypeOf(*elem).pointerTo(am::AddrSpace::Threadgroup), name,
           agpu_.context().binary(
@@ -447,36 +480,6 @@ agpu::Decision AgpuEmitter::emitLocalStore(const agpu::OpView &o) {
     return d;
   cur_->push_back(mc.hardBarrier());
   return agpu::Decision::emitted();
-}
-
-void AgpuEmitter::registerMemDescHandler() {
-  table_.add("localAlloc",
-             agpu::forOps({"ttg.local_alloc"}, [this](const agpu::OpView &o) {
-               if (o.results.size() != 1)
-                 return declined("ttg.local_alloc", "expected one result");
-               return emitLocalAlloc(o);
-             }));
-
-  table_.add("localLoad",
-             agpu::forOps({"ttg.local_load"}, [this](const agpu::OpView &o) {
-               if (o.operands.size() != 1 || o.results.size() != 1)
-                 return declined("ttg.local_load",
-                                 "unexpected operand or result count");
-               return emitLocalLoad(o);
-             }));
-
-  table_.add("localStore",
-             agpu::forOps({"ttg.local_store"}, [this](const agpu::OpView &o) {
-               if (o.operands.size() != 2)
-                 return declined("ttg.local_store", "unexpected operand count");
-               return emitLocalStore(o);
-             }));
-
-  table_.add("memdescView",
-             agpu::forOps({"ttg.memdesc_subslice", "ttg.memdesc_index"},
-                          [this](const agpu::OpView &o) {
-                            return emitMemDescViewOp(o);
-                          }));
 }
 
 } // namespace mlir::triton::applegpu::bridge

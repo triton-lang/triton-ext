@@ -3,7 +3,7 @@
 #include "agpu/bind/Dispatch.h"
 #include "agpu/bind/SymbolTable.h"
 #include "agpu/emit/EmitElementwise.h"
-#include "agpu/emit/EmitRange.h"
+#include "agpu/emit/LayoutExpr.h"
 #include "agpu/msl/Printer.h"
 #include "fixtures.h"
 #include "harness.h"
@@ -36,9 +36,12 @@ bool runFixture(msl::Context &c, msl::Block &body, SymbolTable &sym,
       ValueNames names;
       for (int r = 0; r < regs; ++r) {
         const msl::Str n = fresh();
-        body.push_back(
-            c.declStmt(mslTypeOf(i32()), n,
-                       rangeElem(c, lb, r, op.rangeStart, "lane", "warp")));
+        msl::Expr *coord = coordExpr(c, lb, r, "lane", "warp");
+        msl::Expr *elem = op.rangeStart == 0
+                              ? coord
+                              : c.binary(msl::BinOp::Add,
+                                         c.lit((int32_t)op.rangeStart), coord);
+        body.push_back(c.declStmt(mslTypeOf(i32()), n, elem));
         names.push_back(n);
       }
       sym.bindRegs(op.result, std::move(names));
@@ -71,7 +74,9 @@ bool runFixture(msl::Context &c, msl::Block &body, SymbolTable &sym,
         if (!a || !b)
           return false;
         const msl::Str n = fresh();
-        body.push_back(emitEw(c, op.binOp, f32(), n, c.var(*a), c.var(*b)));
+        body.push_back(
+            c.declStmt(mslTypeOf(f32()), n,
+                       ewExpr(c, op.binOp, f32(), c.var(*a), c.var(*b))));
         names.push_back(n);
       }
       sym.bindRegs(op.result, std::move(names));
@@ -241,9 +246,12 @@ int main() {
             ValueNames ns;
             for (int r = 0; r < regs; ++r) {
               const msl::Str n = fresh();
-              body.push_back(
-                  c.declStmt(mslTypeOf(i32()), n,
-                             rangeElem(c, lb, r, o.intAt(0), "lane", "warp")));
+              msl::Expr *coord = coordExpr(c, lb, r, "lane", "warp");
+              msl::Expr *elem =
+                  o.intAt(0) == 0 ? coord
+                                  : c.binary(msl::BinOp::Add,
+                                             c.lit((int32_t)o.intAt(0)), coord);
+              body.push_back(c.declStmt(mslTypeOf(i32()), n, elem));
               ns.push_back(n);
             }
             sym.bindRegs(o.results[0], std::move(ns));
@@ -274,8 +282,9 @@ int main() {
               if (!a || !b)
                 return Decision::failed();
               const msl::Str n = fresh();
-              body.push_back(
-                  emitEw(c, EwOp::Add, f32(), n, c.var(*a), c.var(*b)));
+              body.push_back(c.declStmt(
+                  mslTypeOf(f32()), n,
+                  ewExpr(c, EwOp::Add, f32(), c.var(*a), c.var(*b))));
               ns.push_back(n);
             }
             sym.bindRegs(o.results[0], std::move(ns));

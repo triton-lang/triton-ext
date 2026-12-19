@@ -172,5 +172,24 @@ int main() {
     CHECK_EQ(barriers(closed), 2);
   }
 
+  CASE("a device store, atomic call, or pool reference keeps both barriers");
+  {
+    Context c;
+    Block devStore;
+    devStore.push_back(c.barrier());
+    devStore.push_back(
+        c.assign(c.subscript(c.var("flag"), c.lit(0)), c.lit(1)));
+    devStore.push_back(c.barrier());
+    pruneRedundantBarriers(devStore);
+    CHECK_EQ(barriers(devStore), 2);
+
+    Block callee;
+    callee.push_back(c.barrier());
+    callee.push_back(c.exprStmt(c.call("fn_helper", {c.var("pool")})));
+    callee.push_back(c.barrier());
+    pruneRedundantBarriers(callee);
+    CHECK_EQ(barriers(callee), 2);
+  }
+
   return ::agpu_test::report("Prune");
 }

@@ -139,6 +139,10 @@ inline MaskedInit initFor(const MoveFacts &f) {
 }
 
 struct MovePlan {
+  int64_t regCount = 1;
+  bool isStore = false;
+  bool hasMask = false;
+
   RunPlan runs;
   bool peel = false;
   // Every run lies in one group the mask is constant over, so the guard of
@@ -160,8 +164,12 @@ struct MovePlan {
 
 inline MovePlan planMove(const MoveFacts &f) {
   MovePlan p;
-  p.elem = vecElemOf(f.elemBits);
-  p.access = planAccess(f.bases, f.runtime, f.ptr, p.elem);
+  p.regCount = f.regCount;
+  p.isStore = f.isStore;
+  p.hasMask = f.hasMask;
+  p.elem =
+      maxMoveWidthOf(f.elemBits) > 1 ? VecElem::Packable : VecElem::Unsupported;
+  p.access = planMoveAccess(f.bases, f.runtime, f.ptr, f.elemBits);
   p.runs = planRuns(f, p.access);
   p.guards = planMaskGuards(f);
   p.peel = peelsFastPath(f, p.guards);

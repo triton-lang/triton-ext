@@ -176,5 +176,163 @@ int main() {
     CHECK(has(t, "o = i"));
   }
 
+  CASE("shadowing an outer holder does not alias a later equal value to it");
+  {
+    msl::Context c;
+    msl::Block inner{
+        c.declStmt(i32, "a", c.lit(2)),
+        c.declStmt(i32, "b", c.lit(1)),
+        c.assign(c.var("o"), c.var("b")),
+    };
+    msl::Block body{
+        c.declStmt(i32, "a", c.lit(1)),
+        c.scope(std::move(inner)),
+    };
+    msl::reuseEqualValues(body);
+    const std::string t = render(body);
+    CHECK(has(t, "int b = 1"));
+    CHECK(has(t, "o = b"));
+  }
+
+  CASE("an indirect write through a pointer invalidates address-taken locals");
+  {
+    msl::Context c;
+    const msl::Type i32Ptr = i32.pointerTo(msl::AddrSpace::Thread);
+    msl::Block body{
+        c.declStmt(i32, "x", c.lit(1)),
+        c.declStmt(i32Ptr, "p", c.addrOf(c.var("x"))),
+        c.declStmt(i32, "a", plus(c, c.var("x"), c.lit(1))),
+        c.assign(c.deref(c.var("p")), c.lit(2)),
+        c.declStmt(i32, "b", plus(c, c.var("x"), c.lit(1))),
+        c.assign(c.var("o"), plus(c, c.var("a"), c.var("b"))),
+    };
+    msl::reuseEqualValues(body);
+    CHECK(has(render(body), "int b = x + 1"));
+  }
+
+  CASE("user device functions and pointer-expression calls are never CSE'd");
+  {
+    msl::Context c;
+    msl::Block body{
+        c.declStmt(i32, "a", c.call("fn_side_effect", {c.lit(1)})),
+        c.declStmt(i32, "b", c.call("fn_side_effect", {c.lit(1)})),
+        c.assign(c.var("o"), plus(c, c.var("a"), c.var("b"))),
+    };
+    msl::reuseEqualValues(body);
+    CHECK(has(render(body), "int b = fn_side_effect"));
+  }
+
+  CASE("a lane collective is not reused across a conditional exit");
+  {
+    msl::Context c;
+    const auto sum = [&] { return c.call("simd_sum", {c.var("v")}); };
+    msl::Block body{
+        c.declStmt(i32, "v", c.var("x")),
+        c.declStmt(i32, "a", sum()),
+        c.ifStmt(c.var("p"), msl::Block{c.returnStmt()}),
+        c.declStmt(i32, "b", sum()),
+        c.assign(c.var("o"), plus(c, c.var("a"), c.var("b"))),
+    };
+    msl::reuseEqualValues(body);
+    CHECK(has(render(body), "int b = simd_sum"));
+  }
+
+  CASE("integer constant folding collapses x*1 + y*0 and bool xor -1");
+  {
+    msl::Context c;
+    const msl::Type bTy = msl::Context::boolTy();
+    msl::Block body{
+        c.declStmt(i32, "k0", c.lit(0)),
+        c.declStmt(i32, "k1", c.lit(1)),
+        c.declStmt(i32, "p1",
+                   c.binary(msl::BinOp::Mul, c.var("x"), c.var("k1"))),
+        c.declStmt(i32, "p0",
+                   c.binary(msl::BinOp::Mul, c.var("y"), c.var("k0"))),
+        c.declStmt(i32, "s", plus(c, c.var("p0"), c.var("p1"))),
+        c.declStmt(bTy, "ktrue", c.lit(-1)),
+        c.declStmt(bTy, "neg",
+                   c.binary(msl::BinOp::Xor, c.var("flag"), c.var("ktrue"))),
+        c.assign(c.var("o"), c.var("s")),
+        c.assign(c.var("ob"), c.var("neg")),
+    };
+    msl::reuseEqualValues(c, body, {{"x", i32}, {"y", i32}, {"flag", bTy}});
+    const std::string t = render(body);
+    CHECK(!has(t, "int p1"));
+    CHECK(!has(t, "int p0"));
+    CHECK(!has(t, "int s"));
+    CHECK(has(t, "o = x"));
+    CHECK(has(t, "bool neg = !flag"));
+  }
+
+  CASE("float mul by 0.0f is never folded");
+  {
+    msl::Context c;
+    msl::Block body{
+        c.declStmt(f32, "z", c.litF(0.0)),
+        c.declStmt(f32, "m", c.binary(msl::BinOp::Mul, c.var("x"), c.var("z"))),
+        c.assign(c.var("o"), c.var("m")),
+    };
+    msl::reuseEqualValues(c, body, {{"x", f32}});
+    CHECK(has(render(body), "float m = x * z"));
+  }
+
+  CASE("repeated isnan and float compare keys are reused once per pair");
+  {
+    msl::Context c;
+    const msl::Type bTy = msl::Context::boolTy();
+    const auto makeCmp = [&](msl::BinOp op) {
+      msl::Expr *nanOr =
+          c.binary(msl::BinOp::LOr, c.call("metal::isnan", {c.var("a")}),
+                   c.call("metal::isnan", {c.var("b")}));
+      msl::Expr *rel = c.binary(op, c.call("__agpu_f32_key", {c.var("a")}),
+                                c.call("__agpu_f32_key", {c.var("b")}));
+      return c.binary(msl::BinOp::LAnd, c.unary(msl::UnOp::LNot, nanOr), rel);
+    };
+    msl::Block body{
+        c.declStmt(bTy, "na", c.call("metal::isnan", {c.var("a")})),
+        c.declStmt(bTy, "nb", c.call("metal::isnan", {c.var("b")})),
+        c.declStmt(bTy, "eq", makeCmp(msl::BinOp::Eq)),
+        c.declStmt(bTy, "lt", makeCmp(msl::BinOp::Lt)),
+        c.assign(c.var("o1"), c.var("eq")),
+        c.assign(c.var("o2"), c.var("lt")),
+    };
+    msl::reuseEqualValues(c, body, {{"a", f32}, {"b", f32}});
+    const std::string t = render(body);
+    auto count = [&](const std::string &needle) {
+      std::size_t n = 0, pos = 0;
+      while ((pos = t.find(needle, pos)) != std::string::npos) {
+        ++n;
+        pos += needle.size();
+      }
+      return n;
+    };
+    CHECK(count("metal::isnan(a)") == 1);
+    CHECK(count("metal::isnan(b)") == 1);
+    CHECK(count("__agpu_f32_key(a)") == 1);
+    CHECK(count("__agpu_f32_key(b)") == 1);
+    CHECK(has(t, "!(na || nb)"));
+  }
+
+  CASE("single-use fcmp is not split into extra decls");
+  {
+    msl::Context c;
+    const msl::Type bTy = msl::Context::boolTy();
+    msl::Expr *nanOr =
+        c.binary(msl::BinOp::LOr, c.call("metal::isnan", {c.var("a")}),
+                 c.call("metal::isnan", {c.var("b")}));
+    msl::Expr *rel =
+        c.binary(msl::BinOp::Lt, c.call("__agpu_f32_key", {c.var("a")}),
+                 c.call("__agpu_f32_key", {c.var("b")}));
+    msl::Block body{
+        c.declStmt(
+            bTy, "lt",
+            c.binary(msl::BinOp::LAnd, c.unary(msl::UnOp::LNot, nanOr), rel)),
+        c.assign(c.var("o"), c.var("lt")),
+    };
+    msl::reuseEqualValues(c, body, {{"a", f32}, {"b", f32}});
+    const std::string t = render(body);
+    CHECK(!has(t, "_vn"));
+  }
+
   return ::agpu_test::report("ValueNumber");
 }

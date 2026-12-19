@@ -71,6 +71,14 @@ poolDecision(const FunctionPool &p,
 // to prune a config.
 inline constexpr const char *kPoolNeededAttr = "applegpu.pool_needed_bytes";
 inline constexpr const char *kPoolLimitAttr = "applegpu.pool_limit_bytes";
+// Static threadgroup bytes actually emitted for the kernel; host reports this
+// as `metadata["shared"]` without re-allocating dynamic threadgroup memory.
+inline constexpr const char *kPoolBytesAttr = "applegpu.pool_bytes";
+// Whether `#pragma METAL fp contract(fast)` or `(off)` should be emitted.
+inline constexpr const char *kFpFusionAttr = "applegpu.enable_fp_fusion";
+inline constexpr const char *kGpuFamilyAttr = "applegpu.gpu_family";
+inline constexpr const char *kFastMathAttr = "applegpu.fast_math";
+inline constexpr const char *kReflectFtzAttr = "applegpu.reflect_ftz";
 
 // A module's pool is the largest any of its functions needs. MSL forbids
 // declaring threadgroup memory outside a kernel, so a kernel calling device
@@ -101,6 +109,7 @@ public:
   // Declared outside the pool (`ttg.local_alloc`). Live buffers coexist with
   // each other and with scratch, so these sum.
   void live(Bytes bytes) { live_ = live_ + bytes; }
+  void setLive(Bytes bytes) { live_ = bytes; }
 
   // Answerable before the max is settled. A device function's signature needs
   // it, since a function in a module with a pool takes the pool pointer.

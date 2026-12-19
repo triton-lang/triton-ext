@@ -12,7 +12,10 @@ namespace agpu {
 
 inline msl::Type deviceValueType(const DeviceValue &v) {
   const msl::Type base = mslTypeOf(v.elem);
-  return v.isPointer ? base.pointerTo(msl::AddrSpace::Device) : base;
+  if (!v.isPointer)
+    return base;
+  return base.pointerTo(msl::AddrSpace::Device,
+                        v.coherent ? msl::Type::Coherent : msl::Type::QualNone);
 }
 
 inline msl::Stmt *emitRetStruct(msl::Context &c, const DeviceFnFacts &f,
@@ -45,7 +48,7 @@ inline msl::Type implicitType(ImplicitArg a) {
   if (a == ImplicitArg::Pool)
     return msl::Type::scalar(msl::Scalar::I8)
         .pointerTo(msl::AddrSpace::Threadgroup);
-  if (a == ImplicitArg::Asserts)
+  if (a == ImplicitArg::Prints || a == ImplicitArg::Asserts)
     return msl::Type::named(msl::builtin::atomic::Uint)
         .pointerTo(msl::AddrSpace::Device);
   return msl::Type::vector(msl::Scalar::U32, 3);

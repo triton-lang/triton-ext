@@ -43,6 +43,16 @@ inline constexpr int64_t kTGResidentBudgetBytes = 32768;
 // access).
 inline constexpr int64_t kTGPoolAlignBytes = 16;
 
+// Round a pool region's byte size up to `align` (shared by `DotPlan` and
+// `PoolNeed`/`PoolLedger` so planned reservations match carved offsets).
+inline constexpr int64_t alignPoolBytes(int64_t bytes,
+                                        int64_t align = kTGPoolAlignBytes) {
+  return bytes <= 0 ? 0 : ((bytes + align - 1) / align) * align;
+}
+inline Bytes alignPoolBytes(Bytes b, int64_t align = kTGPoolAlignBytes) {
+  return Bytes(alignPoolBytes(b.count(), align));
+}
+
 inline constexpr int64_t kWarpSize = 32;
 
 inline constexpr int64_t threadsFor(int64_t numWarps) {
@@ -67,6 +77,30 @@ inline constexpr int64_t kAccBytes = 4;
 
 // `planTileActions` takes this as its bit-width argument.
 inline constexpr int64_t kAccBits = kAccBytes * 8;
+
+// Single source of truth for Apple simdgroup 8x8 `thread_elements()` lane map:
+//   row(lane)    = ((lane >> 1) & 3) | (((lane >> 4) & 1) << 2)
+//   col(lane, i) = ((lane & 1) << 1) | (((lane >> 3) & 1) << 2) | i
+inline constexpr int64_t kFragElemsPerLane = 2;
+inline constexpr int32_t kFragLaneRowBasis[5] = {0, 1, 2, 0, 4};
+inline constexpr int32_t kFragLaneColBasis[5] = {2, 0, 0, 4, 0};
+inline constexpr int64_t kFragElemBit = 1;
+
+inline constexpr int64_t fragLaneRow(int64_t lane) {
+  int64_t r = 0;
+  for (int b = 0; b < 5; ++b)
+    if (lane & (int64_t(1) << b))
+      r ^= kFragLaneRowBasis[b];
+  return r;
+}
+
+inline constexpr int64_t fragLaneCol(int64_t lane, int64_t elem) {
+  int64_t c = elem ? kFragElemBit : 0;
+  for (int b = 0; b < 5; ++b)
+    if (lane & (int64_t(1) << b))
+      c ^= kFragLaneColBasis[b];
+  return c;
+}
 
 } // namespace agpu
 

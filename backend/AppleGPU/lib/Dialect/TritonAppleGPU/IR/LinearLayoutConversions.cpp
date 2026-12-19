@@ -4,6 +4,7 @@
 
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "Dialect/TritonAppleGPU/IR/Dialect.h"
+#include "agpu/core/Units.h"
 #include "mlir/IR/MLIRContext.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
@@ -38,15 +39,15 @@ AppleMmaEncodingAttr::toLinearLayout(llvm::ArrayRef<int64_t> shape) const {
     return v;
   };
 
-  // Must match simdgroup_matrix per-lane storage.
-  std::vector<std::vector<int32_t>> registerBases{rc(0, 1)};
-  std::vector<std::vector<int32_t>> laneBases{
-      rc(0, 2), // L0 -> col bit1
-      rc(1, 0), // L1 -> row bit0
-      rc(2, 0), // L2 -> row bit1
-      rc(0, 4), // L3 -> col bit2
-      rc(4, 0), // L4 -> row bit2
-  };
+  // Derived from `agpu::kFragLaneRowBasis`/`kFragLaneColBasis`/`kFragElemBit`
+  // so MLIR and MSL emission share one simdgroup 8x8 lane map.
+  std::vector<std::vector<int32_t>> registerBases{
+      rc(0, static_cast<int32_t>(agpu::kFragElemBit))};
+  std::vector<std::vector<int32_t>> laneBases;
+  laneBases.reserve(5);
+  for (int b = 0; b < 5; ++b)
+    laneBases.push_back(
+        rc(agpu::kFragLaneRowBasis[b], agpu::kFragLaneColBasis[b]));
   LinearLayout ctaLayout(
       SmallVector<std::pair<StringAttr, std::vector<std::vector<int32_t>>>>{
           {S(lldim::Register), registerBases}, {S(lldim::Lane), laneBases}},

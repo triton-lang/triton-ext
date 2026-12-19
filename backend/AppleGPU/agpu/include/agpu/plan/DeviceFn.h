@@ -25,6 +25,7 @@ struct DeviceValue {
   ElemType elem = i32();
   bool isPointer = false;
   int64_t regCount = 1;
+  bool coherent = false;
 
   bool isTensor() const { return regCount > 1; }
 };
@@ -43,6 +44,7 @@ enum class ImplicitArg {
   ThreadId,
   ThreadgroupCount,
   Pool,    // only when the module needs one; see DeviceFnAbi::needsPool
+  Prints,  // only when the module prints; see DeviceFnAbi::needsPrints
   Asserts, // only when the module asserts; see DeviceFnAbi::needsAsserts
 };
 
@@ -52,6 +54,7 @@ struct DeviceFnNames : ThreadNames {
   msl::Str threadgroupPos = "tgid";
   msl::Str gridSize = "tgcount";
   msl::Str pool = "pool";
+  msl::Str printBuffer = "prints";
   msl::Str assertBuffer = "asserts";
 
   // Prefix for a returned struct's fields and for the struct type itself.
@@ -68,6 +71,8 @@ struct DeviceFnNames : ThreadNames {
       return gridSize;
     case ImplicitArg::Pool:
       return pool;
+    case ImplicitArg::Prints:
+      return printBuffer;
     case ImplicitArg::Asserts:
       return assertBuffer;
     }
@@ -84,6 +89,10 @@ struct DeviceFnFacts {
   // of the calling convention, so every
   // device function in a module with a pool takes it.
   bool moduleNeedsPool = false;
+
+  // Same convention as the pool: a module that prints passes the print buffer
+  // to every device function.
+  bool modulePrints = false;
 
   // Same convention as the pool: a module that asserts passes the buffer to
   // every device function, since the assert can sit in any of them.
@@ -103,6 +112,13 @@ struct DeviceFnAbi {
   bool needsPool() const {
     for (ImplicitArg a : implicit)
       if (a == ImplicitArg::Pool)
+        return true;
+    return false;
+  }
+
+  bool needsPrints() const {
+    for (ImplicitArg a : implicit)
+      if (a == ImplicitArg::Prints)
         return true;
     return false;
   }
@@ -148,6 +164,8 @@ inline DeviceFnAbi planDeviceFn(const DeviceFnFacts &f) {
                   ImplicitArg::ThreadgroupCount};
   if (f.moduleNeedsPool)
     abi.implicit.push_back(ImplicitArg::Pool);
+  if (f.modulePrints)
+    abi.implicit.push_back(ImplicitArg::Prints);
   if (f.moduleAsserts)
     abi.implicit.push_back(ImplicitArg::Asserts);
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 namespace agpu::msl {
@@ -115,7 +116,7 @@ public:
   const Type &pointee() const { return *pointee_; }
 
   bool operator==(const Type &o) const {
-    if (form_ != o.form_ || addrSpace_ != o.addrSpace_)
+    if (form_ != o.form_ || addrSpace_ != o.addrSpace_ || quals_ != o.quals_)
       return false;
     switch (form_) {
     case Form::Scalar:
@@ -126,7 +127,7 @@ public:
     case Form::Matrix:
       return named_ == o.named_;
     case Form::Pointer:
-      return *pointee_ == *o.pointee_ && quals_ == o.quals_;
+      return *pointee_ == *o.pointee_;
     }
     return false;
   }
@@ -205,7 +206,7 @@ struct Literal : Expr {
     case Form::Bool:
       return intValue == o.intValue;
     case Form::Float:
-      return floatValue == o.floatValue;
+      return std::memcmp(&floatValue, &o.floatValue, sizeof(double)) == 0;
     case Form::Null:
       return true;
     }
@@ -303,6 +304,7 @@ struct ArrayDecl : Stmt {
   Type elem;
   Str name;
   int64_t count = 0;
+  int64_t align = 0;
   SmallVec<Expr *, 4> init;
   ArrayDecl(Type e, Str n, int64_t c)
       : Stmt(StmtKind::ArrayDecl), elem(std::move(e)), name(std::move(n)),
@@ -467,12 +469,6 @@ struct Function : Stmt {
   // Signature terminated by `;`, no body. Distinct from an empty body, which
   // is a legal function that does nothing.
   bool isPrototype = false;
-  // Type parameters, printed as `template <typename A, typename B>`. Empty
-  // with `isSpecialization` set prints the explicit form, `template <>`.
-  SmallVec<Str, 2> templateParams;
-  bool isSpecialization = false;
-  // Arguments on the function's own name, as in `f<half>(...)`.
-  SmallVec<Str, 2> templateArgs;
   Type returnType = Type::named("void");
   Str name;
   SmallVec<Param, 8> params;

@@ -48,11 +48,15 @@ static std::pair<std::string, int> sourceLocOf(Operation *op) {
   return {"unknown", 0};
 }
 
-// Whether anything after this op synchronises the threadgroup. Conservative:
-// a barrier some threads skip is undefined in Metal.
-static bool barrierSynchronises(Operation *o) {
+// Whether an op may synchronise the threadgroup. Conservative: a barrier some
+// threads skip is undefined in Metal.
+bool AgpuEmitter::opMaySynchronize(Operation *o) {
   return isa<mlir::gpu::BarrierOp, triton::gpu::BarrierOp, triton::ReduceOp,
-             triton::ScanOp>(o);
+             triton::ScanOp, triton::DotOp, triton::gpu::ConvertLayoutOp,
+             triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp,
+             triton::TransOp, triton::ReshapeOp, triton::GatherOp,
+             triton::HistogramOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+             triton::AtomicPollOp, triton::AtomicStoreOp, triton::CallOp>(o);
 }
 
 static bool barrierFollowsIn(Operation *op) {
@@ -60,10 +64,11 @@ static bool barrierFollowsIn(Operation *op) {
   if (!func)
     return true;
 
-  // Inside a loop, "after" includes what the next iteration reaches, so any
-  // barrier in the function counts.
-  const bool inLoop =
-      op->getParentOfType<scf::ForOp>() || op->getParentOfType<scf::WhileOp>();
+  // Inside a loop or unstructured multi-block CFG, "after" may reach back to
+  // any barrier in the function.
+  const bool inLoop = !func.getBody().hasOneBlock() ||
+                      op->getParentOfType<scf::ForOp>() ||
+                      op->getParentOfType<scf::WhileOp>();
 
   bool seenOp = false;
   bool barrier = false;
@@ -74,7 +79,7 @@ static bool barrierFollowsIn(Operation *op) {
     }
     if (!seenOp && !inLoop)
       return;
-    if (barrierSynchronises(o))
+    if (AgpuEmitter::opMaySynchronize(o))
       barrier = true;
   });
   return barrier;
@@ -151,7 +156,26 @@ agpu::Decision AgpuEmitter::emitPrintOp(triton::PrintOp pr) {
         indices[o][r] = mc.lit(0);
         continue;
       }
-      indices[o][r] = coordOf(pr.getArgs()[o], (int)r);
+      const Value arg = pr.getArgs()[o];
+      auto rt = dyn_cast<RankedTensorType>(arg.getType());
+      if (!rt || rt.getRank() <= 1) {
+        indices[o][r] = coordOf(arg, (int)r);
+      } else {
+        am::Expr *flat = nullptr;
+        for (int d = 0; d < rt.getRank(); ++d) {
+          am::Expr *cd = coordOf(arg, (int)r, d);
+          if (!cd) {
+            flat = nullptr;
+            break;
+          }
+          flat = flat ? mc.binary(am::BinOp::Add,
+                                  mc.binary(am::BinOp::Mul, flat,
+                                            mc.lit(rt.getDimSize(d))),
+                                  cd)
+                      : cd;
+        }
+        indices[o][r] = flat;
+      }
       if (!indices[o][r])
         return declined("tt.print",
                         "an operand's layout has no element coordinate");

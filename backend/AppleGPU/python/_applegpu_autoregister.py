@@ -21,9 +21,13 @@ OPT_OUT_ENV = "TRITON_APPLE_NO_AUTOREGISTER"
 
 def register():
     here = os.path.dirname(os.path.abspath(__file__))
-    library = os.path.join(here, "triton_apple_backend",
-                           "libapplegpu_backend.dylib")
-    if not os.path.isfile(library):
+    library = None
+    for name in ("libapplegpu_backend.dylib", "libapplegpu_backend.so"):
+        cand = os.path.join(here, "triton_apple_backend", name)
+        if os.path.isfile(cand):
+            library = cand
+            break
+    if library is None:
         return
 
     paths = [

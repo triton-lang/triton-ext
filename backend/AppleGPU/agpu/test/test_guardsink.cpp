@@ -64,7 +64,7 @@ int main() {
         guardedStore(c, c.var("p"), "out", 4, c.var("z")),
     };
     std::size_t to = 0;
-    CHECK(sinkTarget(b, 0, to, literalCoords) == SinkStop::ClobbersCond);
+    CHECK(sinkTarget(b, 0, to, literalCoords) == SinkStop::ModifiesCond);
     CHECK_EQ(sinkGuardedStores(b, literalCoords), 0);
   }
 
@@ -227,6 +227,77 @@ int main() {
     }
     fuseGuards(c, b);
     CHECK_EQ(countOf(render(b), "if ("), 8u);
+  }
+
+  CASE("mutating the store's subscript index or base blocks the sink");
+  {
+    Context c;
+    Block idxB{
+        c.ifStmt(c.var("p"),
+                 Block{c.assign(c.subscript(c.var("out"), c.var("idx")),
+                                c.var("x"))}),
+        c.assign(c.var("idx"), c.binary(BinOp::Add, c.var("idx"), c.lit(1))),
+        c.ifStmt(c.var("p"),
+                 Block{c.assign(c.subscript(c.var("out"), c.var("idx")),
+                                c.var("z"))}),
+    };
+    std::size_t to = 0;
+    CHECK(sinkTarget(idxB, 0, to, literalCoords) == SinkStop::FeedsStore);
+    CHECK_EQ(sinkGuardedStores(idxB, literalCoords), 0);
+
+    Block baseB{
+        guardedStore(c, c.var("p"), "out", 0, c.var("x")),
+        c.assign(c.var("out"), c.binary(BinOp::Add, c.var("out"), c.lit(8))),
+        guardedStore(c, c.var("p"), "out", 4, c.var("z")),
+    };
+    CHECK(sinkTarget(baseB, 0, to, literalCoords) == SinkStop::FeedsStore);
+    CHECK_EQ(sinkGuardedStores(baseB, literalCoords), 0);
+  }
+
+  CASE("an intervening read from the stored buffer or side-effecting decl "
+       "blocks the sink");
+  {
+    Context c;
+    Block warB{
+        guardedStore(c, c.var("p"), "out", 0, c.var("x")),
+        c.declStmt(Context::i32(), "r", c.subscript(c.var("out"), c.lit(0))),
+        guardedStore(c, c.var("p"), "out", 4, c.var("z")),
+    };
+    std::size_t to = 0;
+    CHECK(sinkTarget(warB, 0, to, literalCoords) == SinkStop::Opaque);
+    CHECK_EQ(sinkGuardedStores(warB, literalCoords), 0);
+
+    Block callB{
+        guardedStore(c, c.var("p"), "out", 0, c.var("x")),
+        c.declStmt(Context::i32(), "r", c.call("atomic_load", {c.var("out")})),
+        guardedStore(c, c.var("p"), "out", 4, c.var("z")),
+    };
+    CHECK(sinkTarget(callB, 0, to, literalCoords) != SinkStop::Merged);
+    CHECK_EQ(sinkGuardedStores(callB, literalCoords), 0);
+  }
+
+  CASE("GuardFuse never merges duplicate local declarations or impure guards");
+  {
+    Context c;
+    Block dupDecl{
+        c.ifStmt(c.var("p"), Block{c.declStmt(Context::i32(), "tmp", c.lit(1)),
+                                   c.assign(c.var("a"), c.var("tmp"))}),
+        c.ifStmt(c.var("p"), Block{c.declStmt(Context::i32(), "tmp", c.lit(2)),
+                                   c.assign(c.var("b"), c.var("tmp"))}),
+    };
+    CHECK_EQ(fuseGuards(c, dupDecl), 0);
+    CHECK_EQ(dupDecl.size(), 2u);
+
+    Block incGuard{
+        c.ifStmt(
+            c.binary(BinOp::Lt, c.unary(UnOp::PreInc, c.var("i")), c.var("n")),
+            Block{c.assign(c.var("a"), c.lit(1))}),
+        c.ifStmt(
+            c.binary(BinOp::Lt, c.unary(UnOp::PreInc, c.var("i")), c.var("n")),
+            Block{c.assign(c.var("b"), c.lit(2))}),
+    };
+    CHECK_EQ(fuseGuards(c, incGuard), 0);
+    CHECK_EQ(incGuard.size(), 2u);
   }
 
   return ::agpu_test::report("GuardSink");

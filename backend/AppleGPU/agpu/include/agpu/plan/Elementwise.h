@@ -358,80 +358,97 @@ struct FCmpPlan {
   bool wantNan = false;            // NanTest: Uno true, Ord false
 };
 
+// One row per `FCmp` enumerator: general lowering, orderedness, and self-cmp.
+struct FCmpRow {
+  FCmpPlan::Kind kind;
+  msl::BinOp op;
+  NanGuard guard;
+  bool flag; // constantValue (Constant) or wantNan (NanTest)
+  bool ordered;
+  FCmpPlan::Kind selfKind;
+  bool selfFlag; // constantValue or wantNan when lhs == rhs
+};
+
+inline constexpr FCmpRow kFCmpTable[] = {
+    //               kind                       op              guard flag   ord
+    //               selfKind                   selfFlag
+    /* False */ {FCmpPlan::Kind::Constant, msl::BinOp::Eq, NanGuard::None,
+                 false, false, FCmpPlan::Kind::Constant, false},
+    /* OEq   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Eq, NanGuard::None, false, true,
+     FCmpPlan::Kind::NanTest, false},
+    /* OGt   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Gt, NanGuard::None, false, true,
+     FCmpPlan::Kind::Constant, false},
+    /* OGe   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Ge, NanGuard::None, false, true,
+     FCmpPlan::Kind::NanTest, false},
+    /* OLt   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Lt, NanGuard::None, false, true,
+     FCmpPlan::Kind::Constant, false},
+    /* OLe   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Le, NanGuard::None, false, true,
+     FCmpPlan::Kind::NanTest, false},
+    /* ONe   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Ne, NanGuard::MaskOut, false, true,
+     FCmpPlan::Kind::Constant, false},
+    /* Ord   */
+    {FCmpPlan::Kind::NanTest, msl::BinOp::Eq, NanGuard::None, false, false,
+     FCmpPlan::Kind::NanTest, false},
+    /* UEq   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Eq, NanGuard::OrIn, false, false,
+     FCmpPlan::Kind::Constant, true},
+    /* UGt   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Gt, NanGuard::OrIn, false, false,
+     FCmpPlan::Kind::NanTest, true},
+    /* UGe   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Ge, NanGuard::OrIn, false, false,
+     FCmpPlan::Kind::Constant, true},
+    /* ULt   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Lt, NanGuard::OrIn, false, false,
+     FCmpPlan::Kind::NanTest, true},
+    /* ULe   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Le, NanGuard::OrIn, false, false,
+     FCmpPlan::Kind::Constant, true},
+    /* UNe   */
+    {FCmpPlan::Kind::Relation, msl::BinOp::Ne, NanGuard::None, false, false,
+     FCmpPlan::Kind::NanTest, true},
+    /* Uno   */
+    {FCmpPlan::Kind::NanTest, msl::BinOp::Eq, NanGuard::None, true, false,
+     FCmpPlan::Kind::NanTest, true},
+    /* True  */
+    {FCmpPlan::Kind::Constant, msl::BinOp::Eq, NanGuard::None, true, false,
+     FCmpPlan::Kind::Constant, true},
+};
+
+inline const FCmpRow &fcmpRow(FCmp p) {
+  const std::size_t idx = static_cast<std::size_t>(p);
+  return idx < (sizeof(kFCmpTable) / sizeof(kFCmpTable[0])) ? kFCmpTable[idx]
+                                                            : kFCmpTable[0];
+}
+
 inline FCmpPlan planFCmp(FCmp p) {
+  const FCmpRow &row = fcmpRow(p);
   FCmpPlan r;
-  switch (p) {
-  case FCmp::False:
-    r.kind = FCmpPlan::Kind::Constant;
-    r.constantValue = false;
-    return r;
-  case FCmp::True:
-    r.kind = FCmpPlan::Kind::Constant;
-    r.constantValue = true;
-    return r;
-  case FCmp::Ord:
-    r.kind = FCmpPlan::Kind::NanTest;
-    r.wantNan = false;
-    return r;
-  case FCmp::Uno:
-    r.kind = FCmpPlan::Kind::NanTest;
-    r.wantNan = true;
-    return r;
-
-  // The ordered relations map onto MSL's operators, except ONe: `!=` is the
-  // one unordered operator MSL has.
-  case FCmp::OEq:
-    r.op = msl::BinOp::Eq;
-    return r;
-  case FCmp::OGt:
-    r.op = msl::BinOp::Gt;
-    return r;
-  case FCmp::OGe:
-    r.op = msl::BinOp::Ge;
-    return r;
-  case FCmp::OLt:
-    r.op = msl::BinOp::Lt;
-    return r;
-  case FCmp::OLe:
-    r.op = msl::BinOp::Le;
-    return r;
-  case FCmp::ONe:
-    r.op = msl::BinOp::Ne;
-    r.guard = NanGuard::MaskOut;
-    return r;
-
-  // Unordered relations need the NaN cases or'd back in, except UNe.
-  case FCmp::UEq:
-    r.op = msl::BinOp::Eq;
-    r.guard = NanGuard::OrIn;
-    return r;
-  case FCmp::UGt:
-    r.op = msl::BinOp::Gt;
-    r.guard = NanGuard::OrIn;
-    return r;
-  case FCmp::UGe:
-    r.op = msl::BinOp::Ge;
-    r.guard = NanGuard::OrIn;
-    return r;
-  case FCmp::ULt:
-    r.op = msl::BinOp::Lt;
-    r.guard = NanGuard::OrIn;
-    return r;
-  case FCmp::ULe:
-    r.op = msl::BinOp::Le;
-    r.guard = NanGuard::OrIn;
-    return r;
-  case FCmp::UNe:
-    r.op = msl::BinOp::Ne;
-    return r;
-  }
+  r.kind = row.kind;
+  r.op = row.op;
+  r.guard = row.guard;
+  r.constantValue = row.flag;
+  r.wantNan = row.flag;
   return r;
 }
+
+// Strict preserves subnormal IEEE semantics across Apple GPU FTZ ALUs;
+// Fast emits native Metal compares, min/max, /, sqrt and fma.
+enum class MathPolicy { Strict, Fast };
 
 // The f32 ALU compares a subnormal as zero; half's are normal once widened.
 enum class CompareBy { Value, F32Key, Bf16Key };
 
-inline CompareBy compareByFor(ElemType elem) {
+inline CompareBy compareByFor(ElemType elem,
+                              MathPolicy policy = MathPolicy::Strict) {
+  if (policy == MathPolicy::Fast)
+    return CompareBy::Value;
   if (elem.kind != ElemType::Kind::Float)
     return CompareBy::Value;
   if (elem.floatKind == FloatKind::Brain)
@@ -439,50 +456,16 @@ inline CompareBy compareByFor(ElemType elem) {
   return elem.bits >= 32 ? CompareBy::F32Key : CompareBy::Value;
 }
 
-inline bool fcmpOrdered(FCmp p) {
-  switch (p) {
-  case FCmp::OEq:
-  case FCmp::OGt:
-  case FCmp::OGe:
-  case FCmp::OLt:
-  case FCmp::OLe:
-  case FCmp::ONe:
-    return true;
-  default:
-    return false;
-  }
-}
+inline bool fcmpOrdered(FCmp p) { return fcmpRow(p).ordered; }
 
 // A value compared with itself only asks whether it is NaN.
 inline FCmpPlan planFCmpSelf(FCmp p) {
+  const FCmpRow &row = fcmpRow(p);
   FCmpPlan r;
-  switch (p) {
-  case FCmp::OEq:
-  case FCmp::OGe:
-  case FCmp::OLe:
-  case FCmp::Ord:
-    r.kind = FCmpPlan::Kind::NanTest;
-    r.wantNan = false;
-    return r;
-  case FCmp::UGt:
-  case FCmp::ULt:
-  case FCmp::UNe:
-  case FCmp::Uno:
-    r.kind = FCmpPlan::Kind::NanTest;
-    r.wantNan = true;
-    return r;
-  case FCmp::UEq:
-  case FCmp::UGe:
-  case FCmp::ULe:
-  case FCmp::True:
-    r.kind = FCmpPlan::Kind::Constant;
-    r.constantValue = true;
-    return r;
-  default:
-    r.kind = FCmpPlan::Kind::Constant;
-    r.constantValue = false;
-    return r;
-  }
+  r.kind = row.selfKind;
+  r.constantValue = row.selfFlag;
+  r.wantNan = row.selfFlag;
+  return r;
 }
 
 // A key orders NaN like a number, so every relation needs its NaN term.

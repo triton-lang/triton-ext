@@ -32,7 +32,16 @@ struct PrintIdentity {
 
 inline PrintIdentity printIdentity(msl::Context &c, const KernelNames &nm) {
   PrintIdentity id;
-  id.pid = c.member(c.var(nm.threadgroupPos), msl::builtin::comp::X);
+  // Linearise (x, y, z) so 2-D and 3-D grids keep distinct threadgroups apart
+  // in the print buffer; 1-D grids (y == 0, z == 0) still evaluate to tgid.x.
+  msl::Expr *px = c.member(c.var(nm.threadgroupPos), msl::builtin::comp::X);
+  msl::Expr *py = c.member(c.var(nm.threadgroupPos), msl::builtin::comp::Y);
+  msl::Expr *pz = c.member(c.var(nm.threadgroupPos), msl::builtin::comp::Z);
+  msl::Expr *gx = c.member(c.var(nm.gridSize), msl::builtin::comp::X);
+  msl::Expr *gy = c.member(c.var(nm.gridSize), msl::builtin::comp::Y);
+  msl::Expr *yz =
+      c.binary(msl::BinOp::Add, py, c.binary(msl::BinOp::Mul, gy, pz));
+  id.pid = c.binary(msl::BinOp::Add, px, c.binary(msl::BinOp::Mul, gx, yz));
   id.tid = c.member(c.var(nm.threadId), msl::builtin::comp::X);
   return id;
 }

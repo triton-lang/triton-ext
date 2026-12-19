@@ -118,15 +118,21 @@ struct DrainStepFact {
   agpu::msl::SmallVec<DrainBranchLinkFact, 4> branch;
   int branchBase = 0;
   bool roundBefore = false;
+  std::optional<agpu::ElemType> roundBeforeTo;
+  agpu::ElemType stepElem = agpu::f32();
+  // Optional epilogue op name override (e.g. "arith.maxnumf" for select/cmpf
+  // ReLU).
+  std::string opOverride;
 };
 
 struct DotShape {
   RankedTensorType aTy, bTy, cTy;
   agpu::ElemType aElem, bElem, cElem;
 
-  // A's device residency, when it has one: base pointer and row stride, so
+  // A's and B's device residency, when present: base pointer and row stride, so
   // the MMA reads fragments in place and never stages them into the pool.
   DeviceTile aDevice;
+  DeviceTile bDevice;
 
   // The shared buffers A and B already sit in, laid out as a staged operand
   // would be, so the MMA reads their fragments there. Null otherwise.
@@ -170,6 +176,7 @@ struct DotShape {
   // A conjunct of the same mask that is uniform across the tile: one guard
   // around the whole drain.
   Value cUniformGuard;
+  llvm::SmallVector<WindowBounds::UniformBound, 2> cUniformBounds;
 
   // The elementwise ops between the loop result and the store, in order: the
   // chain the direct drain folds. Each step's second operand is readable at

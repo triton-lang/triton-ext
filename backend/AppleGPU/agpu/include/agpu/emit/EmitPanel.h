@@ -144,17 +144,25 @@ private:
 // `simdgroup_load` rebuilds the lane's address on every call and never folds a
 // constant offset into the load. With an even leading dimension every lane's
 // pair starts at an even element, so it reads as one aligned 2-vector.
+inline msl::Scalar opScalarOf(const msl::Str &opElem) {
+  if (opElem == "half")
+    return msl::Scalar::F16;
+  if (opElem == "bfloat")
+    return msl::Scalar::BF16;
+  return msl::Scalar::F32;
+}
+
 inline bool loadsByLane(const OperandSource &src, const msl::Str &opElem) {
-  return src.space == msl::AddrSpace::Threadgroup && src.leadingDim.isConst() &&
-         src.leadingDim.constant() % 2 == 0 &&
-         (opElem == "float" || opElem == "half");
+  return !src.transpose && src.space == msl::AddrSpace::Threadgroup &&
+         src.leadingDim.isConst() && src.leadingDim.constant() % 2 == 0 &&
+         (opElem == "float" || opElem == "half" || opElem == "bfloat");
 }
 
 inline msl::Str loadFrag(msl::Context &c, msl::Block &into, msl::Block &decls,
                          FragCache &cache, const OperandSource &src,
                          SlotCoord pos, int64_t kIndex, msl::Expr *kTerm,
                          const DirectNames &nm, int &counter) {
-  const SlotCoord row = src.rowOf(pos);
+  const SlotCoord row = pos;
   if (msl::Str hit = cache.lookup(row, kIndex); !hit.empty())
     return hit;
 
@@ -170,8 +178,10 @@ inline msl::Str loadFrag(msl::Context &c, msl::Block &into, msl::Block &decls,
     // Each lane reads its own pair at a row clamped into the tensor, so no
     // address leaves it, and takes the fill where the row is past the bound.
     const msl::Str laneRow = name + "_row", inRows = name + "_in";
+    const msl::Type rowTy = src.wideBound ? msl::Type::scalar(msl::Scalar::I64)
+                                          : msl::Context::i32();
     into.push_back(c.declStmt(
-        msl::Context::i32(), laneRow,
+        rowTy, laneRow,
         c.binary(msl::BinOp::Add,
                  c.binary(msl::BinOp::Add,
                           c.binary(msl::BinOp::Mul, coordOf(c, row, nm.warpId),
@@ -198,8 +208,7 @@ inline msl::Str loadFrag(msl::Context &c, msl::Block &into, msl::Block &decls,
     };
     if (src.pairAligned) {
       const msl::Str pair = name + "_v";
-      const msl::Type pairTy = msl::Type::vector(
-          nm.opElem == "half" ? msl::Scalar::F16 : msl::Scalar::F32, 2);
+      const msl::Type pairTy = msl::Type::vector(opScalarOf(nm.opElem), 2);
       into.push_back(c.declStmt(
           pairTy, pair, c.deref(c.cast(pairTy.pointerTo(src.space), at(0)))));
       keep(0, c.member(c.var(pair), "x"));
@@ -209,8 +218,7 @@ inline msl::Str loadFrag(msl::Context &c, msl::Block &into, msl::Block &decls,
       keep(1, c.deref(at(1)));
     }
   } else if (loadsByLane(src, nm.opElem)) {
-    const msl::Type pair = msl::Type::vector(
-        nm.opElem == "half" ? msl::Scalar::F16 : msl::Scalar::F32, 2);
+    const msl::Type pair = msl::Type::vector(opScalarOf(nm.opElem), 2);
     // One read per element keeps the declaration count `predictPanelDotSize`
     // forecasts; the two reads of one address merge into a single load.
     const auto pairAt = [&] {
@@ -223,6 +231,11 @@ inline msl::Str loadFrag(msl::Context &c, msl::Block &into, msl::Block &decls,
     };
     into.push_back(c.assign(fragElemExpr(c, name, 0), c.member(pairAt(), "x")));
     into.push_back(c.assign(fragElemExpr(c, name, 1), c.member(pairAt(), "y")));
+  } else if (src.transpose) {
+    into.push_back(
+        c.exprStmt(c.call(msl::builtin::sg::Load,
+                          {c.var(name), fragAt(), src.leadingDim.expr(c),
+                           c.call("ulong2", {c.lit(0)}), c.litBool(true)})));
   } else {
     into.push_back(
         c.exprStmt(c.call(msl::builtin::sg::Load,
@@ -237,17 +250,6 @@ inline msl::Expr *kTermExpr(msl::Context &c, KStep::Offset o,
   if (!o.fromLoopVar)
     return c.lit(o.constant);
   return c.binary(msl::BinOp::Mul, c.var(loopVar), c.lit(o.scale));
-}
-
-inline msl::Stmt *sgLoad(msl::Context &c, const msl::Str &frag,
-                         const msl::Str &buf, msl::Expr *off, msl::Expr *ld) {
-  return c.exprStmt(
-      c.call(msl::builtin::sg::Load,
-             {c.var(frag), c.binary(msl::BinOp::Add, c.var(buf), off), ld}));
-}
-inline msl::Stmt *sgLoad(msl::Context &c, const msl::Str &frag,
-                         const msl::Str &buf, msl::Expr *off, int64_t ld) {
-  return sgLoad(c, frag, buf, off, (msl::Expr *)c.lit(ld));
 }
 
 inline msl::Stmt *sgStore(msl::Context &c, const msl::Str &frag,
@@ -294,15 +296,46 @@ inline msl::Str panelAccName(const PanelTile &t, const PanelNames &nm,
   return nm.acc + join + std::to_string(acc);
 }
 
+// Distinct accumulator count a panel tile declares across all warp blocks.
+// Shared by emitPanelAccumDecls and predictPanelDotSize so they never drift.
+inline int panelAccCount(const WarpProgram &prog, const WarpGrid &grid) {
+  int accCount = 0;
+  for (int64_t w = 0; w < prog.blockCount(grid.numWarps); ++w)
+    for (const WarpSlot &s : prog.slots(w, grid.mT, grid.nT, grid.numWarps))
+      accCount = std::max(accCount, s.acc + 1);
+  return accCount;
+}
+
+// Unified rolled/unrolled K-loop emitter shared by EmitDirect and EmitPanel.
+template <class StepFn>
+inline void emitMmaKLoop(msl::Context &c, msl::Block &body,
+                         const std::vector<WarpSlot> &slots, int64_t kSteps,
+                         int64_t kLimitElems, bool rollK, const msl::Str &kVar,
+                         StepFn &&emitStep) {
+  if (rollK) {
+    msl::Block inner;
+    emitStep(inner, KStep::rolled(), 0);
+    msl::For *loop =
+        c.forStmt(c.declStmt(msl::Context::i32(), kVar, c.lit(0)),
+                  c.binary(msl::BinOp::Lt, c.var(kVar), c.lit(kLimitElems)),
+                  c.assignOp(msl::BinOp::Add, c.var(kVar), c.lit(kSgFragDim)),
+                  std::move(inner));
+    const int64_t perTrip = std::max<int64_t>(1, (int64_t)slots.size());
+    loop->unrollCount = std::min<int64_t>(
+        std::max<int64_t>(1, cost::kUnrollCount / perTrip), kSteps);
+    body.push_back(loop);
+  } else {
+    for (int64_t ki = 0; ki < kSteps; ++ki)
+      emitStep(body, KStep::unrolled(ki), ki);
+  }
+}
+
 // Individually named because an array of fragments defeats SROA and lands in
 // stack memory.
 inline void emitPanelAccumDecls(msl::Context &c, msl::Block &body,
                                 const PanelTile &t, const PanelNames &nm,
                                 const WarpProgram &prog, const WarpGrid &grid) {
-  int accCount = 0;
-  for (int64_t w = 0; w < prog.blockCount(grid.numWarps); ++w)
-    for (const WarpSlot &s : prog.slots(w, grid.mT, grid.nT, grid.numWarps))
-      accCount = std::max(accCount, s.acc + 1);
+  const int accCount = panelAccCount(prog, grid);
   for (int a = 0; a < accCount; ++a)
     body.push_back(c.declStmt(
         kSimdgroup8x8.mslTypeNode(nm.accElem), panelAccName(t, nm, a),
@@ -343,32 +376,26 @@ inline void emitPanelMma(msl::Context &c, msl::Block &body, const PanelTile &t,
 
   auto step = [&](msl::Block &into, KStep k, int64_t kIndex) {
     msl::Block &decls = shared ? *share.decls : into;
-    for (const WarpSlot &s : slots) {
+    // Two passes: issue every distinct fragment load before the MMAs to hide
+    // threadgroup load latency, matching EmitDirect's schedule. The second pass
+    // hits the fragment cache populated by the first.
+    const auto frags = [&](const WarpSlot &s) {
       msl::Expr *kFrags = kTermExpr(c, k.kOffset(1), nm.kVar);
       const msl::Str fa = loadFrag(c, into, decls, aCache, a, s.mi, kIndex,
                                    a.kOffsetOf(c, kFrags), na, counter);
       const msl::Str fb = loadFrag(c, into, decls, bCache, b, s.ni, kIndex,
                                    b.kOffsetOf(c, kFrags), nb, counter);
+      return std::pair(fa, fb);
+    };
+    for (const WarpSlot &s : slots)
+      frags(s);
+    for (const WarpSlot &s : slots) {
+      const auto [fa, fb] = frags(s);
       into.push_back(sgMma(c, accNameOf(s), fa, fb));
     }
   };
 
-  if (rollK) {
-    msl::Block inner;
-    step(inner, KStep::rolled(), 0);
-    msl::For *loop = c.forStmt(
-        c.declStmt(msl::Context::i32(), nm.kVar, c.lit(0)),
-        c.binary(msl::BinOp::Lt, c.var(nm.kVar), c.lit(t.k.size())),
-        c.assignOp(msl::BinOp::Add, c.var(nm.kVar), c.lit(kSgFragDim)),
-        std::move(inner));
-    const int64_t perTrip = std::max<int64_t>(1, (int64_t)slots.size());
-    loop->unrollCount = std::min<int64_t>(
-        std::max<int64_t>(1, cost::kUnrollCount / perTrip), t.kSteps());
-    body.push_back(loop);
-  } else {
-    for (int64_t ki = 0; ki < t.kSteps(); ++ki)
-      step(body, KStep::unrolled(ki), ki);
-  }
+  emitMmaKLoop(c, body, slots, t.kSteps(), t.k.size(), rollK, nm.kVar, step);
 }
 
 // Must count exactly what the emitDot panel walk makes emitPanelMma emit for
@@ -383,10 +410,7 @@ inline PanelMmaSize predictPanelDotSize(const DotFacts &f, const Panel &p,
     const WarpGrid grid = panelWarpGrid(t, warpsFor(f), f.numWarps);
     const WarpProgram prog = planWarpProgram(grid);
     if (t.k.lo == 0) {
-      int accCount = 0;
-      for (int64_t w = 0; w < prog.blockCount(grid.numWarps); ++w)
-        for (const WarpSlot &s : prog.slots(w, grid.mT, grid.nT, grid.numWarps))
-          accCount = std::max(accCount, s.acc + 1);
+      const int accCount = panelAccCount(prog, grid);
       out.decls += accCount;
       out.fragDecls += accCount;
     }

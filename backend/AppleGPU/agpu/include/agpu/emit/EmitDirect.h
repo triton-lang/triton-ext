@@ -146,19 +146,8 @@ inline void emitDirectMma(msl::Context &c, msl::Block &body,
     }
   };
 
-  if (in.rollK) {
-    msl::Block inner;
-    accumulate(inner, KStep::rolled(), 0);
-    body.push_back(c.forStmt(
-        c.declStmt(msl::Context::i32(), nm.kVar, c.lit(0)),
-        c.binary(msl::BinOp::Lt, c.var(nm.kVar), c.lit(in.kT * kSgFragDim)),
-        c.assignOp(msl::BinOp::Add, c.var(nm.kVar), c.lit(kSgFragDim)),
-        std::move(inner)));
-    return;
-  }
-
-  for (int64_t ki = 0; ki < in.kT; ++ki)
-    accumulate(body, KStep::unrolled(ki), ki);
+  emitMmaKLoop(c, body, rslots, in.kT, in.kT * kSgFragDim, in.rollK, nm.kVar,
+               accumulate);
 }
 
 inline void emitAccumDecls(msl::Context &c, msl::Block &body,
@@ -273,7 +262,9 @@ inline void emitScratchEdgeStores(msl::Context &c, msl::Block &edge,
       guard = c.binary(msl::BinOp::LAnd, guard,
                        c.binary(msl::BinOp::Lt, colAbs, t.colBound));
     msl::Expr *off =
-        c.binary(msl::BinOp::Add, t.leadingDim.scale(c, rowAbs), colAbs);
+        t.transposed
+            ? c.binary(msl::BinOp::Add, t.leadingDim.scale(c, colAbs), rowAbs)
+            : c.binary(msl::BinOp::Add, t.leadingDim.scale(c, rowAbs), colAbs);
     msl::Expr *value = chainAt(
         c.subscript(c.var(scr), c.binary(msl::BinOp::Add, c.lit(r * kSgFragDim),
                                          c.var(nm.laneId))),
@@ -303,7 +294,10 @@ emitGuardedScalarEdgeStores(msl::Context &c, msl::Block &edge,
       guardAlso(c.binary(msl::BinOp::Lt, elemRow(i), t.rowBound));
     if (t.colBound)
       guardAlso(c.binary(msl::BinOp::Lt, elemCol(i), t.colBound));
-    msl::Expr *off = c.binary(msl::BinOp::Add, t.leadingDim.scale(c, row), col);
+    msl::Expr *off =
+        t.transposed
+            ? c.binary(msl::BinOp::Add, t.leadingDim.scale(c, col), row)
+            : c.binary(msl::BinOp::Add, t.leadingDim.scale(c, row), col);
     msl::Expr *value = chainAt(fragElemExpr(c, acc, i), row, col);
     msl::Block one;
     one.push_back(
@@ -334,35 +328,73 @@ public:
     ElemType curElem = f32();
     int stepIdx = 0;
     std::vector<msl::Expr *> ran{value};
+    auto narrowTo = [&](ElemType dst, msl::Expr *e) -> msl::Expr * {
+      if (dst == bf16())
+        return c_.call(msl::builtin::helper::RtneBfloat, {e});
+      return c_.cast(mslTypeOf(dst), e);
+    };
+    auto bindOnce = [&](msl::Expr *e, ElemType ty,
+                        const std::string &tag) -> msl::Expr * {
+      if (!memoInto_ || !e || e->kind == msl::ExprKind::VarRef ||
+          e->kind == msl::ExprKind::Literal)
+        return e;
+      const msl::Str tmp =
+          nm_.frag + "_mm" + tag + "_" + std::to_string(mmSeq_++);
+      memoInto_->push_back(c_.declStmt(mslTypeOf(ty), tmp, e));
+      return c_.var(tmp);
+    };
+    auto applyStep = [&](EpilogueOp op, msl::Expr *lhs, msl::Expr *rhs,
+                         ElemType ty, const std::string &tag) {
+      if (op.propagatesNan()) {
+        lhs = bindOnce(lhs, ty, tag + "a");
+        rhs = bindOnce(rhs, ty, tag + "b");
+      }
+      return epilogueExpr(c_, op, rhs, lhs, ty, t_.mathPolicy);
+    };
     for (const DrainStep &st : steps_) {
-      if (st.roundBefore) {
-        cur = c_.cast(mslTypeOf(t_.elem), cur);
+      if (st.roundBeforeTo) {
+        if (curElem != *st.roundBeforeTo) {
+          cur = narrowTo(*st.roundBeforeTo, cur);
+          curElem = *st.roundBeforeTo;
+        }
+      } else if (st.roundBefore) {
+        cur = narrowTo(t_.elem, cur);
         curElem = t_.elem;
+      }
+      if (st.stepElem && curElem != *st.stepElem) {
+        cur = (*st.stepElem == f32())
+                  ? static_cast<msl::Expr *>(c_.cast(mslTypeOf(f32()), cur))
+                  : narrowTo(*st.stepElem, cur);
+        curElem = *st.stepElem;
       }
       msl::Expr *rhs = nullptr;
       if (st.operand.kind == DrainOperand::Kind::AccChain) {
         const int at = st.branchBase < stepIdx ? st.branchBase : stepIdx;
         msl::Expr *b = ran[(std::size_t)(at < 0 ? 0 : at)];
+        if (st.branch.empty() && b == cur) {
+          cur = bindOnce(cur, curElem, std::to_string(stepIdx) + "s");
+          b = cur;
+        }
         int li = 0;
-        for (const DrainBranchLink &lk : st.branch)
-          b = epilogueExpr(
-              c_,
-              {std::string_view(lk.op),
-               operandRead(s, lk.operand,
-                           std::to_string(stepIdx) + "b" + std::to_string(li++),
-                           row, col, memoElem)},
-              b);
+        for (const DrainBranchLink &lk : st.branch) {
+          const std::string ltag =
+              std::to_string(stepIdx) + "b" + std::to_string(li++);
+          b = applyStep(lk.effectiveOp(), b,
+                        operandRead(s, lk.operand, ltag, row, col, memoElem),
+                        f32(), ltag);
+        }
         rhs = b;
       } else {
         rhs = operandRead(s, st.operand, std::to_string(stepIdx), row, col,
                           memoElem);
       }
-      cur = epilogueExpr(c_, {std::string_view(st.op), rhs}, cur, curElem);
+      cur = applyStep(st.effectiveOp(), cur, rhs, curElem,
+                      std::to_string(stepIdx));
       ++stepIdx;
       ran.push_back(cur);
     }
-    if (t_.narrows())
-      cur = c_.cast(mslTypeOf(t_.elem), cur);
+    if (t_.narrows() && curElem != t_.elem)
+      cur = narrowTo(t_.elem, cur);
     return cur;
   }
 
@@ -383,11 +415,14 @@ private:
     case DrainOperand::Kind::Col:
       rhs = c_.subscript(basePtr(c_, od.base, od.baseOffset), row);
       break;
-    case DrainOperand::Kind::Tile:
-      rhs = c_.subscript(
-          basePtr(c_, od.base, od.baseOffset),
-          c_.binary(msl::BinOp::Add, od.leadingDim.scale(c_, row), col));
+    case DrainOperand::Kind::Tile: {
+      msl::Expr *tileOff =
+          od.transposed
+              ? c_.binary(msl::BinOp::Add, od.leadingDim.scale(c_, col), row)
+              : c_.binary(msl::BinOp::Add, od.leadingDim.scale(c_, row), col);
+      rhs = c_.subscript(basePtr(c_, od.base, od.baseOffset), tileOff);
       break;
+    }
     }
     if (!rhs || memoElem.empty() || od.kind == DrainOperand::Kind::Splat)
       return rhs;
@@ -413,6 +448,7 @@ private:
   const DirectNames &nm_;
   std::map<std::string, msl::Str> reads_;
   int readSeq_ = 0;
+  int mmSeq_ = 0;
   msl::Block *memoInto_ = nullptr;
 };
 
@@ -454,12 +490,20 @@ inline void emitAccumDeviceStores(msl::Context &c, msl::Block &body,
     const msl::Str acc = nm.acc + std::to_string(s.acc);
     const auto sgStore = [&](msl::Block &into, const msl::Str &frag) {
       msl::Expr *off =
-          c.binary(msl::BinOp::Add, t.leadingDim.scale(c, rowE()), colE());
-      into.push_back(c.exprStmt(c.call(
-          msl::builtin::sg::Store,
-          {c.var(frag),
-           c.binary(msl::BinOp::Add, basePtr(c, t.base, t.baseOffset), off),
-           t.leadingDim.expr(c)})));
+          t.transposed
+              ? c.binary(msl::BinOp::Add, t.leadingDim.scale(c, colE()), rowE())
+              : c.binary(msl::BinOp::Add, t.leadingDim.scale(c, rowE()),
+                         colE());
+      msl::SmallVec<msl::Expr *, 4> args{
+          c.var(frag),
+          c.binary(msl::BinOp::Add, basePtr(c, t.base, t.baseOffset), off),
+          t.leadingDim.expr(c)};
+      if (t.transposed) {
+        args.push_back(c.call("ulong2", {c.lit(0)}));
+        args.push_back(c.litBool(true));
+      }
+      into.push_back(
+          c.exprStmt(c.call(msl::builtin::sg::Store, std::move(args))));
     };
 
     const auto elemRow = [&](int64_t) {
@@ -470,10 +514,30 @@ inline void emitAccumDeviceStores(msl::Context &c, msl::Block &body,
                       fragLaneColExpr(c, nm.laneId, i));
     };
 
+    // Only defer stores past the slot loop when an epilogue step reads from
+    // device memory (where a store could alias or force a reload). Otherwise
+    // store immediately so narrowed f16/bf16 fragments do not stay live across
+    // every slot.
+    const bool hasMemRead = [&] {
+      auto isRead = [](DrainOperand::Kind k) {
+        return k == DrainOperand::Kind::Row || k == DrainOperand::Kind::Col ||
+               k == DrainOperand::Kind::Tile;
+      };
+      for (const DrainStep &st : steps) {
+        if (isRead(st.operand.kind))
+          return true;
+        for (const DrainBranchLink &lk : st.branch)
+          if (isRead(lk.operand.kind))
+            return true;
+      }
+      return false;
+    }();
+
     // Steps applied in place, then one simdgroup_store. A narrowing target
     // converts into a fragment of the tensor's element first:
     // `simdgroup_store` deduces its pointer type from the fragment.
     const auto wholeFragment = [&](msl::Block &into, bool memo) {
+      const bool defer = memo && hasMemRead;
       if (memo)
         chain.memoInto(into);
       const auto chained = [&](int64_t i) {
@@ -484,16 +548,25 @@ inline void emitAccumDeviceStores(msl::Context &c, msl::Block &body,
         if (!steps.empty())
           for (int64_t i = 0; i < kFragElemsPerLane; ++i)
             into.push_back(c.assign(fragElemExpr(c, acc, i), chained(i)));
-        sgStore(memo ? memoStores : into, acc);
+        sgStore(defer ? memoStores : into, acc);
         return;
       }
       const msl::Str narrow = acc + "n";
-      into.push_back(c.declStmt(
-          kSimdgroup8x8.mslTypeNode(msl::spell(mslTypeOf(t.elem).scalarKind())),
-          narrow, nullptr));
+      const std::string elemSpell = msl::spell(mslTypeOf(t.elem).scalarKind());
+      // Apple's Metal compiler miscompiles an uninitialised
+      // `simdgroup_bfloat8x8` whose `thread_elements()` are filled via
+      // `as_type<bfloat>(...)` (the subsequent `simdgroup_store` writes all
+      // zeros on Apple7/M1 Pro). Zero-initialising the fragment avoids the
+      // miscompile.
+      msl::Expr *narrowInit = t.elem == bf16()
+                                  ? c.call(kSimdgroup8x8.zeroCtor(elemSpell),
+                                           {c.call("bfloat", {c.litF(0.0)})})
+                                  : nullptr;
+      into.push_back(
+          c.declStmt(kSimdgroup8x8.mslTypeNode(elemSpell), narrow, narrowInit));
       for (int64_t i = 0; i < kFragElemsPerLane; ++i)
         into.push_back(c.assign(fragElemExpr(c, narrow, i), chained(i)));
-      sgStore(memo ? memoStores : into, narrow);
+      sgStore(defer ? memoStores : into, narrow);
     };
 
     if (!t.bounded()) {

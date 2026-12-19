@@ -21,51 +21,51 @@ int main() {
     // A declaration disagreeing with the promotion compiles and gives the
     // wrong quotient over half the input range.
     msl::Context c;
-    const std::string s =
-        render(emitEw(c, EwOp::DivU, i32(), "d", c.var("a"), c.var("b")));
+    const EwTypes t = typesFor(EwOp::DivU, i32());
+    const std::string s = render(
+        c.declStmt(mslTypeOf(evalWidthFor(t.result)), "d",
+                   ewExpr(c, EwOp::DivU, i32(), c.var("a"), c.var("b"))));
     CHECK_EQ(s, std::string("uint d = (uint)a / (uint)b;\n"));
   }
 
   CASE("a signed operation promotes nothing");
   {
     msl::Context c;
-    CHECK_EQ(render(emitEw(c, EwOp::DivS, i32(), "d", c.var("a"), c.var("b"))),
-             std::string("int d = a / b;\n"));
-    CHECK_EQ(render(emitEw(c, EwOp::Add, f32(), "d", c.var("a"), c.var("b"))),
-             std::string("float d = a + b;\n"));
+    CHECK_EQ(render(ewExpr(c, EwOp::DivS, i32(), c.var("a"), c.var("b"))),
+             std::string("a / b"));
+    CHECK_EQ(render(ewExpr(c, EwOp::Add, f32(), c.var("a"), c.var("b"))),
+             std::string("a + b"));
   }
 
   CASE("an already-unsigned operand is not cast again");
   {
     msl::Context c;
-    CHECK_EQ(render(emitEw(c, EwOp::DivU, u32(), "d", c.var("a"), c.var("b"))),
-             std::string("uint d = a / b;\n"));
+    CHECK_EQ(render(ewExpr(c, EwOp::DivU, u32(), c.var("a"), c.var("b"))),
+             std::string("a / b"));
   }
 
   CASE("an emitted comparison yields bool whatever it consumed");
   {
     msl::Context c;
-    CHECK_EQ(
-        render(emitEw(c, EwOp::CmpLtU, i32(), "d", c.var("a"), c.var("b"))),
-        std::string("bool d = (uint)a < (uint)b;\n"));
+    CHECK(typesFor(EwOp::CmpLtU, i32()).result == i1());
+    CHECK_EQ(render(ewExpr(c, EwOp::CmpLtU, i32(), c.var("a"), c.var("b"))),
+             std::string("(uint)a < (uint)b"));
   }
 
   CASE("greater-than exists in both signednesses");
   {
     msl::Context c;
-    CHECK_EQ(
-        render(emitEw(c, EwOp::CmpGtS, i32(), "d", c.var("a"), c.var("b"))),
-        std::string("bool d = a > b;\n"));
-    CHECK_EQ(
-        render(emitEw(c, EwOp::CmpGeU, i32(), "d", c.var("a"), c.var("b"))),
-        std::string("bool d = (uint)a >= (uint)b;\n"));
+    CHECK_EQ(render(ewExpr(c, EwOp::CmpGtS, i32(), c.var("a"), c.var("b"))),
+             std::string("a > b"));
+    CHECK_EQ(render(ewExpr(c, EwOp::CmpGeU, i32(), c.var("a"), c.var("b"))),
+             std::string("(uint)a >= (uint)b"));
   }
 
   CASE("float division is its own distinct operation");
   {
     msl::Context c;
-    CHECK_EQ(render(emitEw(c, EwOp::DivF, f32(), "d", c.var("a"), c.var("b"))),
-             std::string("float d = __agpu_div(a, b);\n"));
+    CHECK_EQ(render(ewExpr(c, EwOp::DivF, f32(), c.var("a"), c.var("b"))),
+             std::string("__agpu_div(a, b)"));
     CHECK(checkEw(EwOp::DivS, f32()).isDecline());
     CHECK(checkEw(EwOp::DivF, i32()).isDecline());
   }
@@ -240,10 +240,10 @@ int main() {
     msl::Context c;
     CHECK(mathResultType(MathFn::Isnan, f32()) == i1());
     CHECK(mathResultType(MathFn::Exp, f32()) == f32());
-    CHECK_EQ(render(emitMath(c, MathFn::Isnan, f32(), "d", c.var("v"))),
-             std::string("bool d = metal::isnan(v);\n"));
-    CHECK_EQ(render(emitMath(c, MathFn::Exp, f32(), "d", c.var("v"))),
-             std::string("float d = metal::exp(v);\n"));
+    CHECK_EQ(render(mathExpr(c, MathFn::Isnan, f32(), c.var("v"))),
+             std::string("metal::isnan(v)"));
+    CHECK_EQ(render(mathExpr(c, MathFn::Exp, f32(), c.var("v"))),
+             std::string("metal::exp(v)"));
   }
 
   CASE("the binary and ternary math families have spellings");
@@ -267,13 +267,15 @@ int main() {
     CHECK_EQ(render(minMaxExprOf(c, MathFn2::Max, bf16(), c.var("a"),
                                  c.var("b"), false)),
              std::string("__agpu_bf16_max(a, b)"));
+    CHECK_EQ(render(mathExpr(c, MathFn3::Clamp, bf16(), c.var("v"), c.var("lo"),
+                             c.var("hi"))),
+             std::string("__agpu_rtne_bfloat(metal::clamp((float)v, (float)lo, "
+                         "(float)hi))"));
     CHECK_EQ(
-        render(mathExpr(c, MathFn3::Clamp, bf16(), c.var("v"), c.var("lo"),
-                        c.var("hi"))),
-        std::string("(bfloat)metal::clamp((float)v, (float)lo, (float)hi)"));
-    CHECK_EQ(render(mathExpr(c, MathFn3::Fma, bf16(), c.var("a"), c.var("b"),
-                             c.var("d"))),
-             std::string("(bfloat)metal::fma((float)a, (float)b, (float)d)"));
+        render(mathExpr(c, MathFn3::Fma, bf16(), c.var("a"), c.var("b"),
+                        c.var("d"))),
+        std::string(
+            "__agpu_rtne_bfloat(metal::fma((float)a, (float)b, (float)d))"));
     CHECK_EQ(render(minMaxExprOf(c, MathFn2::Max, f16(), c.var("a"), c.var("b"),
                                  false)),
              std::string("metal::max(a, b)"));
@@ -291,40 +293,33 @@ int main() {
     CHECK(checkMath3(MathFn3::Fma, i32()).isDecline());
   }
 
-  CASE("select renders as a ternary expression");
-  {
-    // Both arms are already in registers; a branch would only add divergence.
-    msl::Context c;
-    CHECK_EQ(
-        render(emitSelect(c, f32(), "d", c.var("p"), c.var("t"), c.var("f"))),
-        std::string("float d = p ? t : f;\n"));
-  }
-
-  CASE("a bf16 operation casts both operands and declares f32");
+  CASE("a bf16 operation casts both operands and evaluates in f32");
   {
     // `bfloat d = a * b` leaves the evaluation width unspecified, and AGX2 and
     // AGX3 read it differently. Widening the declaration alone changes
     // nothing: the operands are what carry the ambiguity.
     msl::Context c;
-    CHECK_EQ(render(emitEw(c, EwOp::Mul, bf16(), "d", c.var("a"), c.var("b"))),
-             std::string("float d = (float)a * (float)b;\n"));
-    CHECK_EQ(render(emitEw(c, EwOp::Add, f16(), "d", c.var("a"), c.var("b"))),
-             std::string("float d = (float)a + (float)b;\n"));
+    CHECK(evalWidthFor(typesFor(EwOp::Mul, bf16()).result) == f32());
+    CHECK_EQ(render(ewExpr(c, EwOp::Mul, bf16(), c.var("a"), c.var("b"))),
+             std::string("(float)a * (float)b"));
+    CHECK_EQ(render(ewExpr(c, EwOp::Add, f16(), c.var("a"), c.var("b"))),
+             std::string("(float)a + (float)b"));
   }
 
-  CASE("a bf16 comparison widens its operands but still declares bool");
+  CASE("a bf16 comparison widens its operands but still yields bool");
   {
     msl::Context c;
-    CHECK_EQ(
-        render(emitEw(c, EwOp::CmpLtS, bf16(), "d", c.var("a"), c.var("b"))),
-        std::string("bool d = (float)a < (float)b;\n"));
+    CHECK(evalWidthFor(typesFor(EwOp::CmpLtS, bf16()).result) == i1());
+    CHECK_EQ(render(ewExpr(c, EwOp::CmpLtS, bf16(), c.var("a"), c.var("b"))),
+             std::string("(float)a < (float)b"));
   }
 
   CASE("an fp8 operation is left alone: it is spelled as a byte");
   {
     msl::Context c;
-    CHECK_EQ(render(emitEw(c, EwOp::Mul, e4m3(), "d", c.var("a"), c.var("b"))),
-             std::string("uchar d = a * b;\n"));
+    CHECK(evalWidthFor(typesFor(EwOp::Mul, e4m3()).result) == e4m3());
+    CHECK_EQ(render(ewExpr(c, EwOp::Mul, e4m3(), c.var("a"), c.var("b"))),
+             std::string("a * b"));
   }
 
   return ::agpu_test::report("EmitElementwise");

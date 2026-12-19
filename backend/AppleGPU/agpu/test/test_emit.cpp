@@ -427,5 +427,31 @@ int main() {
     CHECK_LACKS(render(plain), "(int)");
   }
 
+  CASE("offsetExprOf keeps the tile term on a shifted window of one span");
+  {
+    agpu::Swizzle sw;
+    sw.vec = 2;
+    sw.perPhase = 1;
+    sw.maxPhase = 4;
+    sw.phaseDim = 0;
+    sw.groupDim = 1;
+    sw.groupExtent = 16;
+    TileView parent({8, 32}, {32, 1}, sw);
+    TileView win = parent.window({0, 16}, {8, 16});
+    msl::Context ctx;
+    for (int r = 0; r < 8; ++r)
+      for (int c = 0; c < 16; ++c) {
+        CoordSource cs;
+        LayoutBasis rb, cb;
+        rb.reg = {r};
+        cb.reg = {c};
+        cs.dims = {rb, cb};
+        msl::Expr *e = agpu::offsetExprOf(ctx, win, /*reg=*/1, cs);
+        CHECK(e->kind == msl::ExprKind::Literal);
+        CHECK_EQ(static_cast<msl::Literal *>(e)->intValue,
+                 win.offsetOf({r, c}));
+      }
+  }
+
   return ::agpu_test::report("Emit");
 }

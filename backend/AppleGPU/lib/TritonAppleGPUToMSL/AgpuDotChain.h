@@ -6,6 +6,7 @@
 
 #include "AgpuFacts.h"
 
+#include "agpu/cost/CodeSize.h"
 #include "agpu/plan/EpilogueOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -104,6 +105,7 @@ struct FusedDrain {
   llvm::SmallVector<WindowBounds::Clamp, 2> clamps;
   // A tile-wide predicate the whole drain sits under. Null: none.
   Value uniformGuard;
+  llvm::SmallVector<WindowBounds::UniformBound, 2> uniformBounds;
   agpu::msl::SmallVec<DrainStepFact, 4> steps;
   // Ops a direct drain keeps the walk from emitting: chain converts, folded
   // ops, operands' single-use converts, any solely-folded operand load. The
@@ -114,7 +116,7 @@ struct FusedDrain {
 };
 
 // The loop result a drain-chain value hangs off, or null.
-Value drainChainRootOf(Value v, int depth = 12);
+Value drainChainRootOf(Value v, int depth = agpu::cost::kDrainChainMaxDepth);
 
 // One attempt at proving a drain, from one consumer of the root. The state the
 // proof threads through its stages lives here so the stages can be named
@@ -136,7 +138,10 @@ private:
   struct FoldedOp {
     Operation *op;
     Value operand;
-    bool roundBefore;
+    std::optional<agpu::ElemType> roundBeforeTo;
+    agpu::ElemType stepElem = agpu::f32();
+    std::string opOverride;
+    bool selfCombine = false;
   };
 
   // One link of an operand's own chain back to the accumulator, before it is
@@ -180,10 +185,10 @@ private:
   // at which it was reached.
   Value fanOut_;
   int fanOutStep_ = 0;
-  // A truncf, or a step computed on f16 tensors, rounds the running value. A
-  // rounding not yet consumed by a step is pending; the consuming step records
-  // it so the drain replays it in place.
-  bool pendingRound_ = false;
+  // A truncf rounds the running value to its target element (f16 or bf16).
+  // A rounding not yet consumed by a step is pending; the consuming step
+  // records it so the drain replays it in place before any subsequent extf.
+  std::optional<agpu::ElemType> pendingRoundTo_;
   int64_t rows_ = 0, cols_ = 0;
   std::string why_;
 };

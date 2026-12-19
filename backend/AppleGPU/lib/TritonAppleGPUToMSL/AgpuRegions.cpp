@@ -37,6 +37,9 @@ static Operation *singleScanCombiner(triton::ScanOp scan) {
   if (scan.getNumOperands() != 1 || scan.getNumResults() != 1)
     return nullptr;
   Block &blk = scan.getCombineOp().front();
+  if (std::distance(blk.without_terminator().begin(),
+                    blk.without_terminator().end()) != 1)
+    return nullptr;
   Operation *term = blk.getTerminator();
   if (term->getNumOperands() != 1)
     return nullptr;
@@ -45,8 +48,14 @@ static Operation *singleScanCombiner(triton::ScanOp scan) {
     return nullptr;
   const Value a = blk.getArgument(0), b = blk.getArgument(1);
   const Value lhs = op->getOperand(0), rhs = op->getOperand(1);
-  const bool reversed =
-      lhs == b && rhs == a && op->hasTrait<OpTrait::IsCommutative>();
+  // Explicit op check instead of `hasTrait<IsCommutative>()` which can miss
+  // across plugin/host TypeID boundaries.
+  const bool isCommutative =
+      isa<arith::AddFOp, arith::MulFOp, arith::AddIOp, arith::MulIOp,
+          arith::MinNumFOp, arith::MaxNumFOp, arith::MinSIOp, arith::MaxSIOp,
+          arith::MinUIOp, arith::MaxUIOp, arith::AndIOp, arith::OrIOp,
+          arith::XOrIOp>(op);
+  const bool reversed = lhs == b && rhs == a && isCommutative;
   if (!(lhs == a && rhs == b) && !reversed)
     return nullptr;
   return op;
@@ -83,19 +92,12 @@ AgpuEmitter::reductionPlanOf(triton::ReduceOp red, RankedTensorType srcTy) {
   facts.warpBases.assign(warpB.begin(), warpB.end());
   facts.numWarps = numWarps();
   facts.combiner = combinerOf(red.getSingleCombiner());
+  facts.mathPolicy = mathPolicy();
 
-  // Accumulator element type is carried per operand: an integer reduction
-  // through float is exact only to 2^24.
-  for (Value s : red.getSrcs()) {
-    const std::optional<agpu::ElemType> e = elemTypeOf(s.getType());
-    if (!e)
-      return R::no(declined("tt.reduce", "an operand has no element type"));
-    facts.elems.push_back(*e);
-    auto ty = dyn_cast<RankedTensorType>(s.getType());
-    if (!ty)
-      return R::no(declined("tt.reduce", "an operand is not a ranked tensor"));
-    facts.regsPerOperand.push_back(registerCount(ty));
-  }
+  if (const agpu::Decision d = collectRegionOperands(
+          red.getSrcs(), "tt.reduce", facts.elems, facts.regsPerOperand);
+      !d.ok())
+    return R::no(d);
 
   if (const agpu::Decision d = agpu::reductionDecline(facts); !d.ok())
     return R::no(d);
@@ -179,6 +181,25 @@ RegionSources AgpuEmitter::regionSourcesOf(ValueRange srcs, ResultRange results,
   return rs;
 }
 
+agpu::Decision
+AgpuEmitter::collectRegionOperands(ValueRange srcs, std::string_view where,
+                                   std::vector<agpu::ElemType> &elems,
+                                   std::vector<int64_t> &regsPerOperand) {
+  // Carried per operand: an integer reduce/scan through float is exact only to
+  // 2^24.
+  for (Value s : srcs) {
+    const std::optional<agpu::ElemType> e = elemTypeOf(s.getType());
+    if (!e)
+      return declined(where, "an operand has no element type");
+    elems.push_back(*e);
+    auto ty = dyn_cast<RankedTensorType>(s.getType());
+    if (!ty)
+      return declined(where, "an operand is not a ranked tensor");
+    regsPerOperand.push_back(registerCount(ty));
+  }
+  return agpu::Decision::emitted();
+}
+
 agpu::Decision AgpuEmitter::gatherRegionNames(ValueRange srcs,
                                               llvm::ArrayRef<int> order,
                                               std::string_view where,
@@ -244,8 +265,7 @@ agpu::Decision AgpuEmitter::emitReduceOp(triton::ReduceOp red) {
         !s.ok())
       return s;
 
-  if (plan.laneFoldsKeys(plan.scratch.warpSize))
-    agpu_.helpers.requireKeyedFold();
+  agpu_.helpers.require(plan);
 
   const agpu::Result<agpu::ReduceResults> reduced =
       agpu::emitReduce(agpu_.context(), *cur_, plan, numWarps(), srcNames, nm,
@@ -329,18 +349,10 @@ agpu::Result<agpu::ScanFacts> AgpuEmitter::scanPlanOf(triton::ScanOp scan,
   out.reverse = scan.getReverse();
   out.combiner = combinerOf(singleScanCombiner(scan));
 
-  // Carried per operand for the same reason as the reduction: an integer scan
-  // through f32 is exact only to 2^24.
-  for (Value s : scan.getSrcs()) {
-    const std::optional<agpu::ElemType> e = elemTypeOf(s.getType());
-    if (!e)
-      return R::no(declined("tt.scan", "an operand has no element type"));
-    out.elems.push_back(*e);
-    auto ty = dyn_cast<RankedTensorType>(s.getType());
-    if (!ty)
-      return R::no(declined("tt.scan", "an operand is not a ranked tensor"));
-    out.regsPerOperand.push_back(registerCount(ty));
-  }
+  if (const agpu::Decision d = collectRegionOperands(
+          scan.getSrcs(), "tt.scan", out.elems, out.regsPerOperand);
+      !d.ok())
+    return R::no(d);
 
   return R::of(std::move(out));
 }
@@ -519,8 +531,10 @@ agpu::Decision AgpuEmitter::emitMapOp(triton::MapElementwiseOp map) {
 
   // emitMap owns the group loop and index arithmetic; this binds block
   // arguments and walks the region.
+  const agpu::MapNames mapNm{"mp" + std::to_string(body_.mapSeq++) +
+                             body_.scope + "_"};
   const agpu::Decision d = agpu::emitMap(
-      mc, *cur_, plan, sources, resultTypes, results, agpu::MapNames{},
+      mc, *cur_, plan, sources, resultTypes, results, mapNm,
       [&](const agpu::MapBody &in, am::Block &body) {
         std::vector<am::Str> yielded;
         if (!bodyOk)

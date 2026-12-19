@@ -95,18 +95,20 @@ int main() {
     CHECK_EQ(countOf(out, "simd_shuffle"), 2);
   }
 
-  CASE("differing permutations cannot be spelled at all");
+  CASE("differing permutations emit one lane index per unique permutation");
   {
-    // The lane index is built once, so two registers wanting different
-    // permutations have no single form.
     ShufflePlan p = planShuffle({0, 1}, {xorLanes(4), xorLanes(8)});
-    CHECK(!p.usable());
+    CHECK(p.usable());
+    CHECK_EQ(p.perms.size(), 2u);
 
     msl::Context c;
     msl::Block body;
-    CHECK(emitShuffle(c, body, p, names("v", 2), names("d", 2), elem, nm)
-              .empty());
-    CHECK_EQ(body.size(), 0u);
+    auto out = emitShuffle(c, body, p, names("v", 2), names("d", 2), elem, nm);
+    CHECK_EQ(out.size(), 2u);
+    const std::string text = render(body);
+    CHECK_EQ(countOf(text, "simd_shuffle"), 2);
+    CHECK_HAS(text, "int sl =");
+    CHECK_HAS(text, "int sl_1 =");
   }
 
   CASE("a non-linear permutation falls back to a table");

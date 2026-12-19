@@ -58,6 +58,9 @@ inline constexpr AccuracyPair Rsqrt{"metal::rsqrt", "metal::precise::rsqrt"};
 
 inline constexpr AccuracyPair Sinh{"metal::sinh", "metal::precise::sinh"};
 inline constexpr AccuracyPair Cosh{"metal::cosh", "metal::precise::cosh"};
+inline constexpr AccuracyPair Asinh{"metal::asinh", "metal::precise::asinh"};
+inline constexpr AccuracyPair Acosh{"metal::acosh", "metal::precise::acosh"};
+inline constexpr AccuracyPair Atanh{"metal::atanh", "metal::precise::atanh"};
 inline constexpr AccuracyPair Tan{"metal::tan", "metal::precise::tan"};
 inline constexpr AccuracyPair Asin{"metal::asin", "metal::precise::asin"};
 inline constexpr AccuracyPair Acos{"metal::acos", "metal::precise::acos"};
@@ -143,44 +146,10 @@ inline constexpr const char *Assume = "__builtin_assume";
 // also emitting the body, through Prelude.h's `HelperSet`. Named here because
 // plan/ picks some as a lowering and may not include emit/.
 namespace helper {
-inline constexpr const char *AtomicRmwF32 = "__agpu_atomic_rmw_f32";
-inline constexpr const char *AtomicRmwPacked16 = "__agpu_atomic_rmw_packed16";
 // Defined inside AtomicRmwPacked16's body, which is its only caller.
 inline constexpr const char *Narrow16 = "__agpu_narrow16";
-inline constexpr const char *Erf = "__agpu_erf";
-inline constexpr const char *Cbrt = "__agpu_cbrt";
-inline constexpr const char *RtneHalf = "__agpu_rtne_half";
-inline constexpr const char *RtneBfloat = "__agpu_rtne_bfloat";
-inline constexpr const char *RtneIntHalf = "__agpu_rtne_int_half";
-inline constexpr const char *RtneIntBfloat = "__agpu_rtne_int_bfloat";
-inline constexpr const char *RtzHalf = "__agpu_rtz_half";
-inline constexpr const char *RtzBfloat = "__agpu_rtz_bfloat";
-inline constexpr const char *Fp8PackE4M3 = "__agpu_f32_to_e4m3";
-inline constexpr const char *Fp8UnpackE4M3 = "__agpu_e4m3_to_f32";
-inline constexpr const char *Fp8PackE5M2 = "__agpu_f32_to_e5m2";
-inline constexpr const char *Fp8UnpackE5M2 = "__agpu_e5m2_to_f32";
-inline constexpr const char *Fp8PackE4B8 = "__agpu_f32_to_e4b8";
-inline constexpr const char *Fp8UnpackE4B8 = "__agpu_e4b8_to_f32";
-inline constexpr const char *Fp8PackE5B16 = "__agpu_f32_to_e5b16";
-inline constexpr const char *Fp8UnpackE5B16 = "__agpu_e5b16_to_f32";
-inline constexpr const char *Fp4Unpack = "__agpu_e2m1_to_f32";
-inline constexpr const char *PrintAppend = "__agpu_print_append";
-inline constexpr const char *AssertRecord = "__agpu_assert_record";
-inline constexpr const char *NarrowF64 = "__agpu_f64_to_f32";
-inline constexpr const char *SoftFma = "__agpu_soft_fma";
-inline constexpr const char *Fma = "__agpu_fma";
-inline constexpr const char *SoftDivF = "__agpu_soft_div";
-inline constexpr const char *DivF = "__agpu_div";
-inline constexpr const char *SqrtF = "__agpu_sqrt";
-inline constexpr const char *SoftMulF32 = "__agpu_soft_mul";
-inline constexpr const char *SoftMulBf16 = "__agpu_bf16_soft_mul";
-inline constexpr const char *F32Key = "__agpu_f32_key";
-inline constexpr const char *Bf16Key = "__agpu_bf16_key";
-inline constexpr const char *F32Unkey = "__agpu_f32_unkey";
-inline constexpr const char *F32Min = "__agpu_f32_min";
-inline constexpr const char *F32Max = "__agpu_f32_max";
-inline constexpr const char *Bf16Min = "__agpu_bf16_min";
-inline constexpr const char *Bf16Max = "__agpu_bf16_max";
+#define HELPER(Name, Symbol, Deps) inline constexpr const char *Name = Symbol;
+#include "agpu/msl/Helpers.def"
 } // namespace helper
 
 namespace comp {

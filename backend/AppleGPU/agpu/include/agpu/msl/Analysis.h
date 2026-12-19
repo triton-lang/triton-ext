@@ -145,30 +145,48 @@ inline PtrSet<Str> collectReads(const Block &body,
   return used;
 }
 
-// A call counts as an effect: an atomic whose result is ignored still has to
-// run.
-inline bool hasSideEffect(const Expr *e) {
-  if (!e)
-    return false;
-  bool impure = false;
-  visitExprs(const_cast<Expr *>(e), [&](Expr *n) {
-    if (n->kind == ExprKind::Call)
-      impure = true;
-  });
-  return impure;
-}
-
 // Besides computing from its arguments: reads other lanes, or changes state
-// (atomic, barrier, result written through a reference argument).
+// (atomic, barrier, result written through a reference argument, or an unknown
+// device function). Uses an allowlist for pure builtins so user functions and
+// record-buffer helpers are never assumed pure.
 enum class CallEffect { None, Lanes, State };
 inline CallEffect callEffect(const Str &callee) {
   for (const char *s : {"atomic", "barrier", "sincos", "modf", "frexp"})
     if (callee.find(s) != Str::npos)
       return CallEffect::State;
+  if (callee.rfind("simdgroup_", 0) == 0)
+    return CallEffect::State;
   for (const char *s : {"simd_", "quad_"})
     if (callee.find(s) != Str::npos)
       return CallEffect::Lanes;
-  return CallEffect::None;
+  if (callee.rfind("metal::", 0) == 0 || callee == "__builtin_expect" ||
+      callee == "as_type")
+    return CallEffect::None;
+  if (callee.rfind("__agpu_", 0) == 0) {
+    for (const char *s : {"print", "assert", "atomic"})
+      if (callee.find(s) != Str::npos)
+        return CallEffect::State;
+    return CallEffect::None;
+  }
+  return CallEffect::State;
+}
+
+// A stateful call or pre-increment counts as an effect: an atomic, unknown
+// device function, or `++i` whose result is ignored still has to run. Pure
+// math/helper calls and lane reads (`simd_*`) have no side effect when dead.
+inline bool hasSideEffect(const Expr *e) {
+  if (!e)
+    return false;
+  bool impure = false;
+  visitExprs(const_cast<Expr *>(e), [&](Expr *n) {
+    if ((n->kind == ExprKind::Call &&
+         callEffect(static_cast<const Call *>(n)->callee) ==
+             CallEffect::State) ||
+        (n->kind == ExprKind::Unary &&
+         static_cast<const Unary *>(n)->op == UnOp::PreInc))
+      impure = true;
+  });
+  return impure;
 }
 
 // The initialiser of a declaration, or null for one without.
@@ -220,11 +238,101 @@ inline Str writtenName(const Stmt *s, bool &escapes) {
   }
 }
 
+// Unified expression effect summary shared by GuardFuse, GuardSink,
+// ValueNumber, and EmitPrune so AST side-effect/aliasing rules stay in sync.
+struct ExprEffect {
+  PtrSet<Str> reads;
+  bool hasCall = false;
+  bool hasDeref = false;
+  bool hasSubscript = false;
+  bool hasPreInc = false;
+  bool hasAddrOf = false;
+  bool hasStateCall = false;
+  bool hasLaneCall = false;
+  bool touchesShared = false;
+
+  bool mayWrite() const { return hasAddrOf || hasPreInc || hasStateCall; }
+  bool sideEffect() const { return hasStateCall || hasPreInc; }
+  bool opaqueRead() const {
+    return hasCall || hasDeref || hasSubscript || hasPreInc;
+  }
+};
+
+// True when a single expression node may mutate state or its operands.
+inline bool exprNodeMayWrite(const Expr *n) {
+  if (!n)
+    return false;
+  return n->kind == ExprKind::AddrOf ||
+         (n->kind == ExprKind::Unary &&
+          static_cast<const Unary *>(n)->op == UnOp::PreInc) ||
+         (n->kind == ExprKind::Call &&
+          callEffect(static_cast<const Call *>(n)->callee) ==
+              CallEffect::State);
+}
+
+inline ExprEffect analyzeExpr(const Expr *e,
+                              const PtrSet<Str> *shared = nullptr) {
+  ExprEffect out;
+  if (!e)
+    return out;
+  visitExprs(const_cast<Expr *>(e), [&](Expr *n) {
+    switch (n->kind) {
+    case ExprKind::VarRef: {
+      const Str &nm = static_cast<const VarRef *>(n)->name;
+      out.reads.insert(nm);
+      if (shared && shared->count(nm))
+        out.touchesShared = true;
+      return;
+    }
+    case ExprKind::Call: {
+      out.hasCall = true;
+      const CallEffect ce = callEffect(static_cast<const Call *>(n)->callee);
+      if (ce == CallEffect::State)
+        out.hasStateCall = true;
+      else if (ce == CallEffect::Lanes)
+        out.hasLaneCall = true;
+      return;
+    }
+    case ExprKind::Deref:
+      out.hasDeref = true;
+      return;
+    case ExprKind::Subscript:
+      out.hasSubscript = true;
+      return;
+    case ExprKind::AddrOf:
+      out.hasAddrOf = true;
+      return;
+    case ExprKind::Unary:
+      if (static_cast<const Unary *>(n)->op == UnOp::PreInc)
+        out.hasPreInc = true;
+      return;
+    case ExprKind::Cast:
+      if (static_cast<const Cast *>(n)->to.addrSpace() ==
+          AddrSpace::Threadgroup)
+        out.touchesShared = true;
+      return;
+    default:
+      return;
+    }
+  });
+  return out;
+}
+
+inline bool exprMayWrite(Expr *e) { return analyzeExpr(e).mayWrite(); }
+
 // Defaults to true for anything not modelled (bare call, barrier, return), so
 // a new statement kind inherits the safe answer.
 inline bool writesTo(Stmt *s, const PtrSet<Str> &names) {
   bool hit = false;
   visitStmtsOnly(s, [&](Stmt *n) {
+    if (hit)
+      return;
+    forEachOwnExpr(n, [&](Expr *e) {
+      if (!hit && exprMayWrite(e))
+        hit = true;
+    });
+    if (hit)
+      return;
     switch (n->kind) {
     case StmtKind::Assign:
     case StmtKind::Decl:
@@ -336,12 +444,38 @@ inline SmallVec<Stmt *, 8> findDeadDecls(const Block &body) {
   SmallVec<Stmt *, 8> dead;
   PtrSet<Stmt *> removed;
 
+  // `eraseStmts` only removes statements from Blocks, never `For::init` or
+  // `For::step`. Never condemn a loop header clause or `pruneDead` would loop.
+  PtrSet<Stmt *> headerStmts;
+  for (Stmt *top : body)
+    visitStmtsOnly(top, [&](Stmt *s) {
+      if (s->kind != StmtKind::For)
+        return;
+      auto *f = static_cast<For *>(s);
+      if (f->init)
+        headerStmts.insert(f->init);
+      if (f->step)
+        headerStmts.insert(f->step);
+    });
+
+  const auto declHasEffect = [](const Stmt *s) {
+    if (s->kind == StmtKind::Decl)
+      return hasSideEffect(static_cast<const Decl *>(s)->init);
+    if (s->kind == StmtKind::ArrayDecl) {
+      for (const Expr *e : static_cast<const ArrayDecl *>(s)->init)
+        if (hasSideEffect(e))
+          return true;
+    }
+    return false;
+  };
+
   for (;;) {
     const PtrSet<Str> used = collectReads(body, removed);
     const PtrSet<Str> cyclic = findDeadCycle(body, removed);
 
     // Names whose declaration cannot go because an assignment to them must
-    // stay: `v = f(x);` runs for its effect even when nothing reads v.
+    // stay: `v = f(x);` runs for its effect even when nothing reads v, and a
+    // `For::step` assignment cannot be erased without rewriting the loop.
     PtrSet<Str> pinned;
     for (Stmt *top : body)
       visitStmtsOnly(top, [&](Stmt *s) {
@@ -350,7 +484,7 @@ inline SmallVec<Stmt *, 8> findDeadDecls(const Block &body) {
         auto *a = static_cast<Assign *>(s);
         if (a->target->kind != ExprKind::VarRef)
           return;
-        if (hasSideEffect(a->value))
+        if (hasSideEffect(a->value) || headerStmts.count(s))
           pinned.insert(static_cast<VarRef *>(a->target)->name);
       });
 
@@ -358,7 +492,7 @@ inline SmallVec<Stmt *, 8> findDeadDecls(const Block &body) {
     PtrSet<Str> condemned;
     for (Stmt *top : body)
       visitStmtsOnly(top, [&](Stmt *s) {
-        if (removed.count(s))
+        if (removed.count(s) || headerStmts.count(s))
           return;
         Str name;
         if (s->kind == StmtKind::Decl)
@@ -369,7 +503,7 @@ inline SmallVec<Stmt *, 8> findDeadDecls(const Block &body) {
           return;
         if ((used.count(name) && !cyclic.count(name)) || pinned.count(name))
           return;
-        if (hasSideEffect(initOf(s)))
+        if (declHasEffect(s))
           return;
         round.push_back(s);
         condemned.insert(name);
@@ -378,7 +512,8 @@ inline SmallVec<Stmt *, 8> findDeadDecls(const Block &body) {
     // An assignment to a condemned name goes with it.
     for (Stmt *top : body)
       visitStmtsOnly(top, [&](Stmt *s) {
-        if (removed.count(s) || s->kind != StmtKind::Assign)
+        if (removed.count(s) || headerStmts.count(s) ||
+            s->kind != StmtKind::Assign)
           return;
         auto *a = static_cast<Assign *>(s);
         if (a->target->kind != ExprKind::VarRef)

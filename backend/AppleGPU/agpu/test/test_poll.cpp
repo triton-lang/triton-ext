@@ -243,7 +243,7 @@ int main() {
     CHECK_EQ(countOf(out, "atomic_compare_exchange_weak_explicit"), 2);
   }
 
-  CASE("a tensor poll barriers once, not once per element");
+  CASE("a tensor poll barriers once per phase, not once per element");
   {
     msl::Context c;
     msl::Block body;
@@ -252,7 +252,10 @@ int main() {
     emitPollTensor(c, body, planPoll(pollOf(32, /*timeout=*/true)), tn,
                    {"p0", "p1", "p2"}, {"w0", "w1", "w2"}, ReplicaMap{}, e, {},
                    [&](int64_t) { return electionExpr(c, e, tn); });
-    CHECK_EQ(countOf(render(body), "threadgroup_barrier"), 2);
+    const std::string out = render(body);
+    // Seed barrier, publish barrier, and closing barrier after reading `seen`.
+    CHECK_EQ(countOf(out, "threadgroup_barrier"), 3);
+    CHECK(out.find("ready2 = seen2") < out.rfind("threadgroup_barrier"));
   }
 
   CASE("a replicated register takes the answer of the one that owns it");
@@ -268,6 +271,15 @@ int main() {
     CHECK_EQ(outs.size(), 2u);
     CHECK_EQ(outs[0], outs[1]);
     CHECK_EQ(countOf(render(body), "atomic_compare_exchange_weak_explicit"), 1);
+  }
+
+  CASE("a 16-bit expected value masks to 16 bits so negative shorts match");
+  {
+    msl::Context c;
+    msl::Block body;
+    emitOne(c, body, planPoll(pollOf(16)), nm, "hi");
+    const std::string out = render(body);
+    CHECK_HAS(out, "& 0xffffu");
   }
 
   return ::agpu_test::report("Poll");

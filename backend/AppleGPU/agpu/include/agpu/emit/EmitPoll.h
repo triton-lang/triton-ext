@@ -35,14 +35,19 @@ inline msl::Expr *emitPollRead(msl::Context &c, msl::Block &body,
   msl::Expr *const relaxed = c.var(msl::builtin::order::Relaxed);
   auto word = [&](int64_t half) {
     const msl::Str seen = nm.expected + "_r" + std::to_string(half);
-    body.push_back(c.declStmt(u32, seen, c.cast(u32, c.lit(0))));
+    // For a 32-bit word poll, seeding CAS with `expected_w` makes every spin
+    // miss fail read-only instead of writing 0 back and thrashing the cache
+    // line.
+    msl::Expr *init = p.load == PollLoad::AtomicWord
+                          ? static_cast<msl::Expr *>(c.var(nm.expected + "_w"))
+                          : static_cast<msl::Expr *>(c.cast(u32, c.lit(0)));
+    body.push_back(c.declStmt(u32, seen, init));
     msl::Expr *ptr = half
                          ? c.binary(msl::BinOp::Add, c.var(nm.ptr), c.lit(half))
                          : c.var(nm.ptr);
-    body.push_back(
-        c.exprStmt(c.call(msl::builtin::atomic::CompareExchangeWeak,
-                          {ptr, c.addrOf(c.var(seen)), c.cast(u32, c.lit(0)),
-                           relaxed, relaxed})));
+    body.push_back(c.exprStmt(
+        c.call(msl::builtin::atomic::CompareExchangeWeak,
+               {ptr, c.addrOf(c.var(seen)), init, relaxed, relaxed})));
     return c.var(seen);
   };
   switch (p.load) {
@@ -70,13 +75,15 @@ inline msl::Type pollPtrType(const PollPlan &) {
 // the wait so a barrier can close every seed before any thread polls. An
 // element only its own thread reads needs no threadgroup slot.
 inline void emitPollSeed(msl::Context &c, msl::Block &body, const PollPlan &p,
-                         const PollNames &nm, bool shared = true) {
+                         const PollNames &nm, bool shared = true,
+                         msl::Block *sharedDecls = nullptr) {
   if (p.spins)
     return;
   msl::Type ty = msl::Type::scalar(msl::Scalar::Bool);
   if (shared)
     ty = ty.inAddrSpace(msl::AddrSpace::Threadgroup);
-  body.push_back(c.declStmt(ty, nm.flag));
+  msl::Block &declTarget = (shared && sharedDecls) ? *sharedDecls : body;
+  declTarget.push_back(c.declStmt(ty, nm.flag));
   body.push_back(c.assign(c.var(nm.flag), c.litBool(false)));
 }
 
@@ -90,8 +97,10 @@ inline void emitPollElement(msl::Context &c, msl::Block &body,
   const msl::Type wordTy = msl::Type::scalar(p.word);
 
   msl::Block inner;
-  inner.push_back(c.declStmt(wordTy, nm.expected + "_w",
-                             c.cast(wordTy, c.var(nm.expected))));
+  msl::Expr *wantExpr = c.cast(wordTy, c.var(nm.expected));
+  if (p.load == PollLoad::PackedHalf)
+    wantExpr = c.binary(msl::BinOp::And, wantExpr, c.litHex(0xffff));
+  inner.push_back(c.declStmt(wordTy, nm.expected + "_w", wantExpr));
 
   if (p.spins) {
     msl::Block loop;
@@ -140,7 +149,8 @@ emitPollTensor(msl::Context &c, msl::Block &body, const PollPlan &p,
                const msl::SmallVec<msl::Str, 8> &expecteds,
                const ReplicaMap &replicas, const ThreadElection &election,
                const msl::SmallVec<msl::Str, 8> &highs = {},
-               const std::function<msl::Expr *(int64_t)> &owner = {}) {
+               const std::function<msl::Expr *(int64_t)> &owner = {},
+               msl::Block *sharedDecls = nullptr) {
   msl::SmallVec<msl::Str, 8> results(ptrs.size());
   const bool shared = election.any();
 
@@ -154,7 +164,7 @@ emitPollTensor(msl::Context &c, msl::Block &body, const PollPlan &p,
     rn.result = nm.result + std::to_string(r);
     rn.flag = nm.flag + std::to_string(r);
     perReg[r] = rn;
-    emitPollSeed(c, body, p, rn, shared);
+    emitPollSeed(c, body, p, rn, shared, sharedDecls);
   }
 
   if (!p.spins && shared)
@@ -178,6 +188,10 @@ emitPollTensor(msl::Context &c, msl::Block &body, const PollPlan &p,
     bindPollResult(c, body, p, perReg[r]);
     results[r] = perReg[r].result;
   }
+  // A timeout poll on a shared slot runs inside loops too: close the read so
+  // fast warps cannot re-zero `seen` before slow warps read it.
+  if (!p.spins && shared)
+    body.push_back(c.hardBarrier());
   return results;
 }
 

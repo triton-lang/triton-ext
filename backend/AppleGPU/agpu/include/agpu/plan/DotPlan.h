@@ -21,6 +21,12 @@ namespace agpu {
 
 // ── what the IR tells us ──────────────────────────────────────────────────
 
+// Explicit operand source & C drain classifications (single source of truth
+// instead of inspecting scattered booleans).
+enum class ASource { Staged, InPlace, Direct, Regs };
+enum class BSource { Staged, InPlace, Direct };
+enum class CDrain { Pool, Direct, Rename };
+
 // Facts about one dot, derived from TTGIR once and never recomputed.
 struct DotFacts {
   int rank = 2;
@@ -34,6 +40,7 @@ struct DotFacts {
   bool aInPlace = false; // A already resident in a threadgroup buffer
   bool bInPlace = false;
   bool aDirect = false;    // A readable straight from device memory
+  bool bDirect = false;    // B readable straight from device memory
   bool aFromRegs = false;  // A's registers are its fragments' own lanes
   bool carriedAcc = false; // C is loop-carried: this dot runs per iteration
   bool aRestagedEachTrip = false; // loop-invariant A the loop keeps no copy of
@@ -41,7 +48,7 @@ struct DotFacts {
   bool cInitNonzero = false;      // the fused loop's init is not zeros
   bool cInitContinues = false; // ... and arrives in an earlier loop's fragments
   bool cDirect = false;        // C stores straight to device
-  bool cFallback = false;      // ... but keeps a pool arm for ragged tiles
+  bool cBounded = false;       // direct store has runtime row/col bounds
   bool cRename = false;        // C's consumers read the fragment's own lanes
   bool aSeedGranted = false;   // the kernel lets A's seed move the warp cover
   bool rollK = false;          // this build rolls K loops
@@ -50,9 +57,39 @@ struct DotFacts {
 
   std::vector<LayoutBasis> cDims;
   int64_t cRegs = 0;
+  // Post-loop landing layout when `fusedAcc` is true and the plan chooses
+  // Fused. Empty falls back to `cDims`/`cRegs`.
+  std::vector<LayoutBasis> fusedCDims;
+  int64_t fusedCRegs = 0;
   // A's layout and register count, when A is held in registers.
   std::vector<LayoutBasis> aDims;
   int64_t aRegs = 0;
+
+  ASource aSource() const {
+    if (aDirect)
+      return ASource::Direct;
+    if (aFromRegs)
+      return ASource::Regs;
+    if (aInPlace)
+      return ASource::InPlace;
+    return ASource::Staged;
+  }
+
+  BSource bSource() const {
+    if (bDirect)
+      return BSource::Direct;
+    if (bInPlace)
+      return BSource::InPlace;
+    return BSource::Staged;
+  }
+
+  CDrain cDrain() const {
+    if (cDirect)
+      return CDrain::Direct;
+    if (cRename)
+      return CDrain::Rename;
+    return CDrain::Pool;
+  }
 
   // Fragment grid, rounded up: there is no MMA smaller than 8x8. The readback
   // guards against storing a partial fragment past the edge.
@@ -63,7 +100,7 @@ struct DotFacts {
 
   // Facts-space form of `cDrainSkipsPool`, for fit tests that run before a
   // strategy is chosen. The two must agree.
-  bool cCostsPoolNothing() const { return (cDirect && !cFallback) || cRename; }
+  bool cCostsPoolNothing() const { return cDirect || cRename; }
 
   bool raggedM() const { return M % kSgFragDim != 0; }
   bool raggedN() const { return N % kSgFragDim != 0; }
@@ -136,9 +173,9 @@ inline TileView stagedTileView(int64_t rows, int64_t cols, int64_t elemBytes,
 inline Bytes stagedTileBytes(int64_t rows, int64_t cols, int64_t elemBytes,
                              bool pad = true,
                              const StageTraffic &traffic = {}) {
-  return Bytes(
-      stagedTileView(rows, cols, elemBytes, pad, traffic).cosizeElems() *
-      elemBytes);
+  return alignPoolBytes(
+      Bytes(stagedTileView(rows, cols, elemBytes, pad, traffic).cosizeElems() *
+            elemBytes));
 }
 
 // The whole C tile as staged: whole fragments, fp32 accumulators. Every
@@ -153,7 +190,8 @@ inline Bytes cTileBytes(const DotFacts &f, bool pad = true) {
 
 // One band of C: 8 rows, what simdgroup_store writes at a time.
 inline Bytes cBandBytes(const DotFacts &f, bool pad = true) {
-  return Bytes(kSgFragDim * cTileView(f, pad).strideAt(0) * kAccBytes);
+  return alignPoolBytes(
+      Bytes(kSgFragDim * cTileView(f, pad).strideAt(0) * kAccBytes));
 }
 
 // The whole staged operand, batch axis included: Bd slices laid back to back,
@@ -172,9 +210,9 @@ inline TileView stagedOperandView(const DotFacts &f, int64_t rows, int64_t cols,
 inline Bytes stagedOperandBytes(const DotFacts &f, int64_t rows, int64_t cols,
                                 int64_t elemBytes, bool pad = true,
                                 const StageTraffic &traffic = {}) {
-  return Bytes(
+  return alignPoolBytes(Bytes(
       stagedOperandView(f, rows, cols, elemBytes, pad, traffic).cosizeElems() *
-      elemBytes);
+      elemBytes));
 }
 
 inline TileView stagedAView(const DotFacts &f, bool pad = true) {
@@ -191,10 +229,12 @@ inline TileView stagedBView(const DotFacts &f, bool pad = true) {
 
 inline StageBytes planStageBytes(const DotFacts &f, bool pad = true) {
   StageBytes s;
-  if (!f.aInPlace && !f.aDirect && !f.aFromRegs)
-    s.a = Bytes(stagedAView(f, pad).cosizeElems() * f.aElemBytes);
-  if (!f.bInPlace)
-    s.b = Bytes(stagedBView(f, pad).cosizeElems() * f.bElemBytes);
+  if (f.aSource() == ASource::Staged)
+    s.a =
+        alignPoolBytes(Bytes(stagedAView(f, pad).cosizeElems() * f.aElemBytes));
+  if (f.bSource() == BSource::Staged)
+    s.b =
+        alignPoolBytes(Bytes(stagedBView(f, pad).cosizeElems() * f.bElemBytes));
   return s;
 }
 
@@ -219,26 +259,32 @@ struct Panel {
 // Bytes come from `stagedTileBytes`, the same formula PanelSchedule.h's tile
 // views address through. A device-resident A (`aStaged == false`) costs
 // nothing: its fragments are read where they lie.
-inline Panel panelCost(int64_t m, int64_t n, int64_t k, int64_t elemBytes,
-                       int64_t accBytes, bool aStaged = true, bool pad = true) {
+inline Panel panelCost(int64_t m, int64_t n, int64_t k, int64_t aElemBytes,
+                       int64_t bElemBytes, int64_t accBytes,
+                       bool aStaged = true, bool pad = true) {
   Panel p;
   p.mp = m;
   p.np = n;
   p.kp = k;
   p.stagePad = pad;
-  p.aBytes = aStaged ? stagedTileBytes(m, k, elemBytes, pad) : Bytes(0);
-  p.bBytes = stagedTileBytes(k, fragAlignedExtent(n), elemBytes, pad);
+  p.aBytes = aStaged ? stagedTileBytes(m, k, aElemBytes, pad) : Bytes(0);
+  p.bBytes = stagedTileBytes(k, fragAlignedExtent(n), bElemBytes, pad);
   p.cBytes = stagedTileBytes(m, fragAlignedExtent(n), accBytes, pad);
   return p;
 }
 
+inline Panel panelCost(int64_t m, int64_t n, int64_t k, int64_t elemBytes,
+                       int64_t accBytes, bool aStaged = true, bool pad = true) {
+  return panelCost(m, n, k, elemBytes, elemBytes, accBytes, aStaged, pad);
+}
+
 // Ordered so `stageB`'s consecutive-tile skip survives the M walk: fewest
 // tiles, then the largest panel, then the wider N.
-inline Panel planPanelAt(int64_t M, int64_t N, int64_t K, int64_t elemBytes,
-                         int64_t accBytes, Bytes budget, bool aStaged,
-                         bool pad) {
+inline Panel planPanelAt(int64_t M, int64_t N, int64_t K, int64_t aElemBytes,
+                         int64_t bElemBytes, int64_t accBytes, Bytes budget,
+                         bool aStaged, bool pad) {
   const auto cost = [&](int64_t m, int64_t n, int64_t k) {
-    return panelCost(m, n, k, elemBytes, accBytes, aStaged, pad);
+    return panelCost(m, n, k, aElemBytes, bElemBytes, accBytes, aStaged, pad);
   };
   int64_t mp = M, np = N;
   if (cost(mp, np, K).cBytes > budget) {
@@ -293,26 +339,34 @@ inline int64_t panelTiles(int64_t M, int64_t N, int64_t K, const Panel &p) {
 // conflict-free reads are certain, a residency gain the register file may cap
 // is not. Where neither pitch fits, answers padded, which is what the strategy
 // was sized against.
-inline bool fusedPadWorthCarrying(Bytes padded, Bytes plain, Bytes budget,
-                                  int64_t threadsPerTG) {
+inline bool fusedPadWorthCarrying(
+    Bytes padded, Bytes plain, Bytes budget, int64_t threadsPerTG,
+    cost::RegisterBand band = {},
+    cost::DeviceProfile prof = cost::DeviceProfile::apple7()) {
   if (padded > budget)
     return !(plain <= budget);
   if (plain > budget)
     return true;
   return !cost::certainlyGainsResidency(padded.count(), plain.count(),
-                                        threadsPerTG);
+                                        threadsPerTG, band, prof);
 }
 
 // The pad, unless it costs whole tiles: an extra tile is a full restage plus
 // barriers.
-inline Panel planPanel(int64_t M, int64_t N, int64_t K, int64_t elemBytes,
-                       int64_t accBytes, Bytes budget, bool aStaged = true) {
-  const Panel padded =
-      planPanelAt(M, N, K, elemBytes, accBytes, budget, aStaged, true);
-  const Panel plain =
-      planPanelAt(M, N, K, elemBytes, accBytes, budget, aStaged, false);
+inline Panel planPanel(int64_t M, int64_t N, int64_t K, int64_t aElemBytes,
+                       int64_t bElemBytes, int64_t accBytes, Bytes budget,
+                       bool aStaged = true) {
+  const Panel padded = planPanelAt(M, N, K, aElemBytes, bElemBytes, accBytes,
+                                   budget, aStaged, true);
+  const Panel plain = planPanelAt(M, N, K, aElemBytes, bElemBytes, accBytes,
+                                  budget, aStaged, false);
   return panelTiles(M, N, K, plain) < panelTiles(M, N, K, padded) ? plain
                                                                   : padded;
+}
+
+inline Panel planPanel(int64_t M, int64_t N, int64_t K, int64_t elemBytes,
+                       int64_t accBytes, Bytes budget, bool aStaged = true) {
+  return planPanel(M, N, K, elemBytes, elemBytes, accBytes, budget, aStaged);
 }
 
 // ── strategy ──────────────────────────────────────────────────────────────
@@ -348,8 +402,6 @@ inline bool liftsToFloatMma(const DotFacts &f) {
 
 // Integer accumulator: a per-thread K loop, no MMA.
 struct ScalarParams {
-  bool intAcc = false;
-
   // What the K loop accumulates in and what both operands widen to before
   // the multiply. An integer dot accumulates at 32 bits.
   ElemType acc = i32();
@@ -361,14 +413,10 @@ struct ScalarParams {
 
 struct PanelParams {
   Panel panel;
-  int64_t panelsM = 0, panelsN = 0, panelsK = 0;
-  int64_t tiles() const { return panelsM * panelsN * panelsK; }
 };
 
 struct DirectParams {
-  int64_t fragsPerWarp = 0;
-  bool disjointC = false; // C does not overlap A/B in the pool
-  int64_t bandRows = 0;   // rows of C read back at a time
+  int64_t bandRows = 0; // rows of C read back at a time
 
   // Dropped when the pad alone flips a whole-tile C into a banded readback.
   // Every staged-tile consumer reads this flag.
@@ -376,7 +424,6 @@ struct DirectParams {
 };
 
 struct FusedParams {
-  int64_t fragsPerWarp = 0;
   bool cDirect = false;
 
   // See `fusedPadWorthCarrying`: C's pitch, and the operands'. The operands
@@ -386,14 +433,15 @@ struct FusedParams {
   bool operandPad = true;
 };
 
-// Zero where every fragment lands whole, since the scratch exists to hold a
-// partial one, and where the operands leave no room: the drain falls back to
-// guarded scalar stores.
-inline Bytes edgeScratchFor(const DotFacts &f, Bytes staged, Bytes budget) {
-  if (!f.ragged())
+// Zero where every fragment lands whole without runtime bounds, since the
+// scratch exists to hold a partial or edge fragment, and where the budget
+// leaves no room: the drain falls back to guarded scalar stores. Overlays the
+// staged operand pool after the K-loop barrier (`EmitDot.h`).
+inline Bytes edgeScratchFor(const DotFacts &f, Bytes /*staged*/, Bytes budget) {
+  if (!f.ragged() && !f.cBounded)
     return Bytes(0);
   const Bytes want(f.numWarps * kSgFragDim * kSgFragDim * kAccBytes);
-  return staged + want <= budget ? want : Bytes(0);
+  return want <= budget ? want : Bytes(0);
 }
 
 // Shared by `Plan::storesCDirect` (what the emitter writes) and `CReserve`
@@ -414,7 +462,10 @@ struct PoolPlan {
   Bytes reserved() const { return cNeed; }
   // C's own reservation beyond the operands, saturating.
   Bytes cReserve() const { return maxBytes(cNeed - stagedAB, Bytes(0)); }
-  int64_t residency() const { return cost::tgResidency(reserved().count()); }
+  int64_t
+  residency(cost::DeviceProfile prof = cost::DeviceProfile::apple7()) const {
+    return cost::tgResidency(reserved().count(), prof);
+  }
 };
 
 // A readback that emits a threadgroup C pointer needs something to name: a
@@ -508,6 +559,16 @@ struct Plan {
     return kind != Kind::Scalar && !storesCDirect() && !facts.cRename;
   }
 
+  ASource aSource() const { return facts.aSource(); }
+  BSource bSource() const { return facts.bSource(); }
+  CDrain cDrain() const {
+    if (storesCDirect())
+      return CDrain::Direct;
+    if (readsBackByRename())
+      return CDrain::Rename;
+    return CDrain::Pool;
+  }
+
   // C's region of the threadgroup pool: how many bytes and whether they
   // overlay the staged operands at the pool base or follow them.
   //
@@ -569,7 +630,7 @@ struct CReserve {
   // drain addresses.
   Bytes operator()(const FusedParams &fp) const {
     if (cDrainSkipsPool(fp, f))
-      return stagedAB + edgeScratchFor(f, stagedAB, budget);
+      return maxBytes(stagedAB, edgeScratchFor(f, stagedAB, budget));
     if (f.cRename)
       return stagedAB;
     return maxBytes(stagedAB, cFull(fp.stagePad));
@@ -623,7 +684,6 @@ struct PoolDependent {
   void operator()(FusedParams &) const {}
 
   void operator()(DirectParams &dp) const {
-    dp.disjointC = pool.cReserve() > Bytes(0);
     // Asked as bytes: the whole tile's last row is short of the pad, so the
     // row division would come out one row shy.
     const Bytes full = cTileBytes(f, dp.stagePad);
@@ -633,12 +693,6 @@ struct PoolDependent {
                                     pool.cReserve(), kAccBytes);
   }
 };
-
-inline int64_t fragsPerWarpFor(const DotFacts &f) {
-  // effectiveWarps floors at 1, so the divide is always safe.
-  const int64_t nw = warpsFor(f);
-  return (f.nFrag() + nw - 1) / nw;
-}
 
 // Read off the plan.
 inline WarpGrid gridOf(const Plan &p) {
@@ -691,9 +745,11 @@ inline WarpCover panelRenameWarps(const DotFacts &f, const Panel &pn) {
 // The cover C's layout wants, taken only while its extra operand loads stay
 // within the round trip a rename removes. An idle warp forbids it: its lanes
 // hold duplicate coordinates and would store unassigned registers.
-inline CoverChoice planCover(const DotFacts &f) {
+inline CoverChoice planCover(const DotFacts &f,
+                             const std::vector<LayoutBasis> &cDims,
+                             int64_t cRegs) {
   CoverChoice c;
-  if (f.cDims.empty() || f.cRegs <= 0 || f.numWarps <= 0)
+  if (cDims.empty() || cRegs <= 0 || f.numWarps <= 0)
     return c;
   const WarpGrid g = warpGridFor(f, false);
   if (g.guardsIdleWarps())
@@ -716,8 +772,8 @@ inline CoverChoice planCover(const DotFacts &f) {
     wp.form = WarpForm::Parameterised;
     wp.miCount = cand.mi;
     wp.niCount = cand.ni;
-    ReadbackPlan rb = planReadback(f.cDims, wp.slots(0, g.mT, g.nT, g.numWarps),
-                                   f.cRegs, g.numWarps);
+    ReadbackPlan rb = planReadback(cDims, wp.slots(0, g.mT, g.nT, g.numWarps),
+                                   cRegs, g.numWarps);
     if (!rb.rename())
       continue;
     bestPenalty = penalty;
@@ -726,6 +782,10 @@ inline CoverChoice planCover(const DotFacts &f) {
     c.readback = std::move(rb);
   }
   return c;
+}
+
+inline CoverChoice planCover(const DotFacts &f) {
+  return planCover(f, f.cDims, f.cRegs);
 }
 
 // Which lowering a dot takes. Rows are checked in priority order.
@@ -793,7 +853,9 @@ inline Decision dotDecision(const Plan &p) {
 
 // Staging is decided before anything asks whether it fits, so a shape cannot
 // be judged to fit unpadded and then overflow once staged.
-inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
+inline Plan
+planDotAs(const DotFacts &facts, Bytes budget,
+          cost::DeviceProfile prof = cost::DeviceProfile::apple7()) {
   Plan p;
   DotFacts f = facts;
 
@@ -812,45 +874,50 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
     f.aElemBytes = 4;
     f.bElemBytes = 4;
     f.aDirect = false;
+    f.bDirect = false;
     f.cDirect = false;
-    f.cFallback = false;
   }
 
-  // The device-window proofs behind `aDirect` and `cDirect` describe a 2-D
-  // window with no batch axis, so honouring either would address slice 0 for
-  // every slice.
+  // The device-window proofs behind `aDirect`, `bDirect` and `cDirect`
+  // describe a 2-D window with no batch axis, so honouring any would address
+  // slice 0 for every slice.
   if (f.batched())
-    f.aDirect = f.cDirect = false;
+    f.aDirect = f.bDirect = f.cDirect = false;
 
   // The direct drain stores fragments only, so an addend has nowhere to land.
   // Continued fragments already hold it.
-  if (f.cInitNonzero && !f.cInitContinues) {
+  if (f.cInitNonzero && !f.cInitContinues)
     f.cDirect = false;
-    f.cFallback = false;
-  }
 
-  // Staged fragments measured faster than device-resident ones, so A stages
-  // whenever the whole dot still fits. Not for a loop-carried dot, nor for a
-  // loop-invariant A the loop keeps no resident copy of: either would repeat
-  // the scatter and a barrier every trip (attention's Q at 64x32 tiles: 0.79 ->
-  // 0.58 ms direct).
-  if (f.aDirect && !f.carriedAcc && !f.aRestagedEachTrip) {
+  // Staged fragments beat device-resident ones when the whole dot fits, so A
+  // and B stage unless carried or restaged every trip.
+  if ((f.aDirect || f.bDirect) && !f.carriedAcc && !f.aRestagedEachTrip) {
     DotFacts staged = f;
     staged.aDirect = false;
+    staged.bDirect = false;
     const bool wholePadded =
         planStageBytes(staged).ab() + cTileBytes(f) <= budget;
     const bool wholePlain =
         planStageBytes(staged, false).ab() + cTileBytes(f, false) <= budget;
-    if (wholePadded || wholePlain)
+    if (wholePadded || wholePlain) {
       f.aDirect = false;
+      f.bDirect = false;
+    }
   }
 
-  CoverChoice chosen;
-  if (!f.batched() && !f.intAcc)
-    chosen = planCover(f);
-  if (f.fusedAcc && chosen.penalty != 0)
-    chosen = {};
-  const bool mayRename = chosen.readback.rename();
+  CoverChoice directChosen, fusedChosen;
+  if (!f.batched() && !f.intAcc) {
+    directChosen = planCover(f, f.cDims, f.cRegs);
+    if (f.fusedAcc) {
+      const bool hasFused = !f.fusedCDims.empty();
+      fusedChosen = planCover(f, hasFused ? f.fusedCDims : f.cDims,
+                              hasFused ? f.fusedCRegs : f.cRegs);
+      if (fusedChosen.penalty != 0)
+        fusedChosen = {};
+    }
+  }
+  const bool directMayRename = directChosen.readback.rename();
+  const bool fusedMayRename = fusedChosen.readback.rename();
   p.facts = f;
 
   // 1. What the operands cost, padding included.
@@ -862,7 +929,8 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
   //    can emit unpadded, so a shape only the plain pitch admits must not
   //    panel.
   const auto bandBytes = [&](bool pad) {
-    return f.cCostsPoolNothing() || mayRename ? Bytes(0) : cBandBytes(f, pad);
+    return f.cCostsPoolNothing() || directMayRename ? Bytes(0)
+                                                    : cBandBytes(f, pad);
   };
   const bool fitsPadded = p.stage.ab() + bandBytes(true) <= budget;
   const bool fitsPlain =
@@ -873,8 +941,9 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
   // the overlay's max because C shares the pool's bytes with the operands.
   // Asked at both pitches.
   const auto wholeCBytes = [&](bool operandPad, bool cPad) {
-    const Bytes cWhole =
-        f.cCostsPoolNothing() || mayRename ? Bytes(0) : cTileBytes(f, cPad);
+    const Bytes cWhole = f.cCostsPoolNothing() || fusedMayRename
+                             ? Bytes(0)
+                             : cTileBytes(f, cPad);
     return maxBytes(planStageBytes(f, operandPad).ab(), cWhole);
   };
   const auto wholeCFits = [&](bool pad) {
@@ -884,10 +953,13 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
   p.fit = fit;
   p.kind = selectKind(f, fit);
 
-  if ((p.kind == Plan::Kind::Direct || p.kind == Plan::Kind::Fused) &&
-      mayRename) {
-    p.cover = chosen.cover;
-    p.readback = std::move(chosen.readback);
+  if (p.kind == Plan::Kind::Fused && fusedMayRename) {
+    p.cover = fusedChosen.cover;
+    p.readback = std::move(fusedChosen.readback);
+    f.cRename = p.facts.cRename = true;
+  } else if (p.kind == Plan::Kind::Direct && directMayRename) {
+    p.cover = directChosen.cover;
+    p.readback = std::move(directChosen.readback);
     f.cRename = p.facts.cRename = true;
   }
 
@@ -895,7 +967,6 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
   switch (p.kind) {
   case Plan::Kind::Scalar: {
     ScalarParams sp;
-    sp.intAcc = f.intAcc;
     // The pad, unless only the plain pitch fits.
     if (p.stage.ab() > budget) {
       const StageBytes plain = planStageBytes(f, /*pad=*/false);
@@ -909,14 +980,15 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
   }
 
   case Plan::Kind::Panel: {
-    // Panels address the pool directly: the panel is the staging.
+    // Panels address the pool directly: the panel is the staging. Panel tiles
+    // always stage B into poolB and never read A/B in place from a live TG buf.
+    f.aInPlace = p.facts.aInPlace = false;
+    f.bInPlace = p.facts.bInPlace = false;
+    f.bDirect = p.facts.bDirect = false;
     p.stage = StageBytes{};
     PanelParams pp;
-    pp.panel = planPanel(f.M, f.N, f.K, f.aElemBytes, kAccBytes, budget,
-                         /*aStaged=*/!f.aDirect);
-    pp.panelsM = (f.M + pp.panel.mp - 1) / pp.panel.mp;
-    pp.panelsN = (f.N + pp.panel.np - 1) / pp.panel.np;
-    pp.panelsK = (f.K + pp.panel.kp - 1) / pp.panel.kp;
+    pp.panel = planPanel(f.M, f.N, f.K, f.aElemBytes, f.bElemBytes, kAccBytes,
+                         budget, /*aStaged=*/!f.aDirect);
     pp.panel.renameWarps = panelRenameWarps(f, pp.panel);
     if (pp.panel.renameWarps.set())
       f.cRename = p.facts.cRename = true;
@@ -926,15 +998,16 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
 
   case Plan::Kind::Fused: {
     FusedParams fp;
-    fp.fragsPerWarp = fragsPerWarpFor(f);
     fp.cDirect = f.cDirect;
     const Bytes plain = wholeCBytes(false, false);
     const int64_t threads = threadsFor(f.numWarps);
-    if (!fusedPadWorthCarrying(wholeCBytes(true, true), plain, budget,
-                               threads)) {
+    const cost::RegisterBand band =
+        cost::RegisterBand::forFragments(f.nFrag(), f.numWarps);
+    if (!fusedPadWorthCarrying(wholeCBytes(true, true), plain, budget, threads,
+                               band, prof)) {
       fp.stagePad = false;
       if (!fusedPadWorthCarrying(wholeCBytes(true, false), plain, budget,
-                                 threads)) {
+                                 threads, band, prof)) {
         fp.operandPad = false;
         p.stage = planStageBytes(f, false);
       }
@@ -945,7 +1018,6 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
 
   case Plan::Kind::Direct: {
     DirectParams dp;
-    dp.fragsPerWarp = fragsPerWarpFor(f);
 
     // Keep the pad if the padded pitch fits whole. Drop it if unpadded fits
     // whole where padded bands, or if the padded pitch does not fit at all,
@@ -984,14 +1056,15 @@ inline Plan planDotAs(const DotFacts &facts, Bytes budget) {
 // only under a cover where each warp multiplies the rows it holds. Free when
 // the staged dot takes that cover anyway, keeps C's rename and leaves K
 // unrolled; otherwise only where the kernel grants it the residency it buys.
-inline Plan planDot(const DotFacts &facts, Bytes budget) {
-  Plan staged = planDotAs(facts, budget);
+inline Plan planDot(const DotFacts &facts, Bytes budget,
+                    cost::DeviceProfile prof = cost::DeviceProfile::apple7()) {
+  Plan staged = planDotAs(facts, budget, prof);
   if (facts.aDims.empty() || facts.aRegs <= 0 || facts.aDirect ||
       staged.intThroughFloat)
     return staged;
   DotFacts sf = facts;
   sf.aFromRegs = true;
-  Plan seeded = planDotAs(sf, budget);
+  Plan seeded = planDotAs(sf, budget, prof);
   if ((seeded.kind != Plan::Kind::Direct && seeded.kind != Plan::Kind::Fused) ||
       seeded.cBandRows() < seeded.cStagedView().extentAt(0))
     return staged;
@@ -1032,6 +1105,7 @@ inline std::string dotPlanReport(const DotFacts &f, const DotFit &fit) {
   out += " intAcc=" + std::string(f.intAcc ? "y" : "n");
   out += " carriedAcc=" + std::string(f.carriedAcc ? "y" : "n");
   out += " aDirect=" + std::string(f.aDirect ? "y" : "n");
+  out += " bDirect=" + std::string(f.bDirect ? "y" : "n");
   out += " aFromRegs=" + std::string(f.aFromRegs ? "y" : "n");
   out += " cDirect=" + std::string(f.cDirect ? "y" : "n") + "]";
   return out;
