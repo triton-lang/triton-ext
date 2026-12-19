@@ -27,8 +27,10 @@ DEVICE = triton.runtime.driver.active.get_active_torch_device()
 @triton.jit
 def add_2d_kernel(x_ptr, y_ptr, output_ptr, M, N, BLOCK_M: tl.constexpr,
                   BLOCK_N: tl.constexpr):
-    offs_m = tl.program_id(axis=0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = tl.program_id(axis=1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    # Axis 0 of the grid advances fastest. Moving along a row first keeps
+    # consecutive programs close in memory.
+    offs_m = tl.program_id(axis=1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.program_id(axis=0) * BLOCK_N + tl.arange(0, BLOCK_N)
     # Broadcast the row and column offsets to a BLOCK_M x BLOCK_N tile.
     offsets = offs_m[:, None] * N + offs_n[None, :]
     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
@@ -43,8 +45,8 @@ def add_2d(x: torch.Tensor, y: torch.Tensor):
     M, N = x.shape
 
     def grid(meta):
-        return (triton.cdiv(M,
-                            meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK_N']))
+        return (triton.cdiv(N,
+                            meta['BLOCK_N']), triton.cdiv(M, meta['BLOCK_M']))
 
     add_2d_kernel[grid](x, y, output, M, N, BLOCK_M=64, BLOCK_N=64)
     return output
